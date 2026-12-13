@@ -8,6 +8,13 @@ export function sidebarGuideAdapter(bundle) {
     const entryClass = 'className:GuideBody_module_css_default.entryCell,';
     const described = 'const described=visibleEntries.length<=MAX_DESCRIBED_ENTRIES;';
     const declaration = 'key:GUIDE_ID,locale:NS,children:{';
+    // The stored guide tab title reflects the language at creation, even after a restart.
+    const titleRegistration = 'name:`sidebar.right.pane.tab.title`,key:GUIDE_ID},GuideTitle';
+    const titleComponent = 'function GuideTitle({useTabInfo}){const{tab}=useTabInfo();';
+    const titleText = 'GuideBody_module_css_default.titleIcon}),tab.title';
+    if (![titleRegistration, titleComponent, titleText].every(part => source.includes(part))) {
+      throw new Error('DSH sidebar guide title contract changed');
+    }
     const start = source.indexOf(render);
     const end = source.indexOf(entryEnd, start + render.length);
     const entry = source.slice(start + render.length, end);
@@ -39,6 +46,9 @@ export function sidebarGuideAdapter(bundle) {
         ];
       })(${renderEntry})`;
     return (source.slice(0, start) + guide + source.slice(end + 1))
+      .replace(titleRegistration, 'name:`sidebar.right.pane.tab.title`,key:GUIDE_ID,locale:NS},GuideTitle')
+      .replace(titleComponent, 'function GuideTitle({t}){')
+      .replace(titleText, 'GuideBody_module_css_default.titleIcon}),t(`tab.guide.title`)')
       .replace(declaration, `${declaration}"${guideSlot}":{kind:\`list\`,scope:\`session\`,inject:{hooks:{tabInfo:guideTabInfoFactory}}},`);
   };
 }

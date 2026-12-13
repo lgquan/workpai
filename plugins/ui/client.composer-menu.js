@@ -1,6 +1,6 @@
 window.__ModuleLoader__.load({
   id: 'ui', chunk: 'client.composer-menu.js',
-  factory: require => {
+  factory: require => ({ uiText, useUiLocale }) => {
     const { createElement: h, useId, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } = require('react');
     const { createPortal } = require('react-dom');
     const { IconChevronRightOutlineRegular, IconCodeOutlineRegular, IconCordisPluginOutlineRegular,
@@ -197,10 +197,10 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const missing = query.trim() ? '没有匹配结果' : category?.empty ?? '暂无可用选项';
+      const missing = query.trim() ? uiText('没有匹配结果', 'No matches') : category?.empty ?? uiText('暂无可用选项', 'No options available');
       return createPortal(h('div', { ref: root, className: 'workpai-composer-menu', onKeyDown },
         h(MenuSurface, { className: 'workpai-composer-menu-categories' },
-          h('div', { ref: main, role: 'group', 'aria-label': '添加分类',
+          h('div', { ref: main, role: 'group', 'aria-label': uiText('添加分类', 'Add menu categories'),
             onPointerLeave: () => clearTimeout(hoverTimer.current),
           }, categories.map(({ id, label, Icon }) =>
             h('button', { key: id, type: 'button', className: 'workpai-composer-menu-row', 'data-category': id,
@@ -214,16 +214,16 @@ window.__ModuleLoader__.load({
           role: 'group', 'aria-label': category.label, tabIndex: -1 },
           category.search && h('label', { className: 'workpai-composer-menu-search' },
             h(IconSearchOutlineRegular, { size: 16, 'aria-hidden': true }),
-            h('input', { ref: search, type: 'search', value: query, 'aria-label': `搜索${category.label}`,
-              placeholder: `搜索${category.label}`, onChange: event => setQuery(event.target.value) })),
+            h('input', { ref: search, type: 'search', value: query, 'aria-label': uiText('搜索{0}', 'Search {0}', category.label),
+              placeholder: uiText('搜索{0}', 'Search {0}', category.label), onChange: event => setQuery(event.target.value) })),
           h('div', { className: 'workpai-composer-menu-list' },
-            group?.status === 'pending' ? h('p', { role: 'status' }, '正在加载…')
+            group?.status === 'pending' ? h('p', { role: 'status' }, uiText('正在加载…', 'Loading…'))
               : group?.status === 'failed' ? h('div', { className: 'workpai-composer-menu-error' },
-                h('p', { role: 'status' }, '加载失败'),
+                h('p', { role: 'status' }, uiText('加载失败', 'Could not load')),
                 h('button', { type: 'button', onClick: () => {
                   (search.current ?? child.current)?.focus({ preventScroll: true });
                   controller.refreshOpenMenu();
-                } }, '重试'))
+                } }, uiText('重试', 'Retry')))
               : options.length ? options.map(({ item, index }) => {
                 const Icon = typeof item.icon === 'function' ? item.icon : category.Icon;
                 const label = item.label ?? item.name;
@@ -246,7 +246,19 @@ window.__ModuleLoader__.load({
               }) : h('p', { role: 'status' }, missing)))), document.body);
     }
 
-    function ComposerMenu({ controller, focusComposer, categories }) {
+    function ComposerMenu({ controller, focusComposer, commands, KnowledgeIcon }) {
+      useUiLocale();
+      const add = commands('section.add');
+      const instructions = commands('section.commands');
+      const categories = [
+        { id: 'add', label: add, source: 'command', section: add, Icon: IconPaperclipOutlineRegular },
+        { id: 'commands', label: instructions, source: 'command', section: instructions, Icon: IconCodeOutlineRegular },
+        { id: 'skills', label: uiText('技能', 'Skills'), source: 'skill', Icon: IconCordisPluginOutlineRegular, search: true },
+        { id: 'connectors', label: uiText('连接器', 'Connectors'), source: 'workpai-connector', Icon: IconLinkOutlineRegular, search: true,
+          empty: uiText('还没有已安装的连接器', 'No connectors installed yet') },
+        { id: 'knowledge', label: uiText('知识库', 'Knowledge base'), source: 'workpai-knowledge', Icon: KnowledgeIcon, search: true,
+          empty: uiText('当前项目暂无已授权的知识库', 'No knowledge bases are available to this project') },
+      ];
       const state = useSyncExternalStore(controller.menu.subscribe, controller.menu.getSnapshot);
       const anchor = state.hit?.composerAnchor;
       return anchor && h(ComposerCards, { anchor, state, controller, focusComposer, categories });
@@ -258,21 +270,11 @@ window.__ModuleLoader__.load({
         name: 'conversation.input.overlay', id: 'workpai-composer-menu', order: 1,
         inject(sessionId) {
           const scope = ctx.sessions.scope(sessionId);
-          if (!scope) throw new Error('找不到输入框所属会话。');
-          const add = commands('section.add');
-          const instructions = commands('section.commands');
+          if (!scope) throw new Error(uiText('找不到输入框所属会话。', 'Could not find the chat for this input.'));
           return {
+            commands, KnowledgeIcon,
             controller: ctx.inputTriggers.sessionOf(scope),
             focusComposer: () => ctx.conversation.input.for(scope).focus(),
-            categories: [
-              { id: 'add', label: add, source: 'command', section: add, Icon: IconPaperclipOutlineRegular },
-              { id: 'commands', label: instructions, source: 'command', section: instructions, Icon: IconCodeOutlineRegular },
-              { id: 'skills', label: '技能', source: 'skill', Icon: IconCordisPluginOutlineRegular, search: true },
-              { id: 'connectors', label: '连接器', source: 'workpai-connector', Icon: IconLinkOutlineRegular, search: true,
-                empty: '还没有已安装的连接器' },
-              { id: 'knowledge', label: '知识库', source: 'workpai-knowledge', Icon: KnowledgeIcon, search: true,
-                empty: '当前项目暂无已授权的知识库' },
-            ],
           };
         },
       }, ComposerMenu));

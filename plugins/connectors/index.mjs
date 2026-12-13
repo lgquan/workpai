@@ -30,12 +30,24 @@ export async function apply(ctx, { dataRoot, diagnostics, githubOAuthDependencie
     if (error.code === 'ENOENT') return [];
     throw error;
   });
-  const clean = saved.map(({ enabled, projects, selected, selectionSet, ...entry }) => [entry.id, entry]);
+  const clean = saved.map(({ enabled, projects, selected, selectionSet, ...entry }) => {
+    if (entry.id !== github.id) {
+      // Legacy records only distinguished a successful connection from a subsequent disconnect.
+      if (entry.autoConnect === undefined && (entry.connected || entry.lastTest?.ok)) {
+        entry.autoConnect = Boolean(entry.connected);
+      }
+      entry.connected = false;
+      entry.tools = [];
+    }
+    return [entry.id, entry];
+  });
   let entries = new Map([[github.id, github], ...clean]);
   let tail = Promise.resolve();
   const lifetime = new AbortController();
   const oauthAttempts = new Map();
   const callQueues = new Map();
+  const pendingProbes = new Map();
+  const runningProbes = new Map();
   const localOnly = request => request.headers.get('sec-fetch-site') !== 'cross-site';
 
   function serialize(operation) {
@@ -96,18 +108,18 @@ export async function apply(ctx, { dataRoot, diagnostics, githubOAuthDependencie
         ...(env && { env: await seal(env, previous?.env) }),
         ...(config.auth === 'oauth' && { oauthRef: keepValues && previous.oauthRef || 'WORKPAI_CONNECTOR_OAUTH_' + randomUUID() }),
         connected: false, tools: [] };
-      if (previous && sameConnection(previous, entry)) {
-        Object.assign(entry, { connected: previous.connected, tools: previous.tools, lastTest: previous.lastTest });
-      }
+      // Only reuse OAuth consent for the same saved authorization.
+      if (!entry.oauthRef) entry.autoConnect = previous?.autoConnect !== false;
+      else if (entry.oauthRef === previous?.oauthRef) entry.autoConnect = previous.autoConnect;
       await commit(new Map(entries).set(id, entry));
     } catch (error) {
       await Promise.allSettled(created.map(ref => credentials.unset(ref)));
       throw error;
     }
-    if (previous && !sameConnection(previous, entry)) {
-      oauthAttempts.get(id)?.controller.abort();
-      oauthAttempts.delete(id);
-    }
+    cancelProbe(id);
+    oauthAttempts.get(id)?.controller.abort();
+    oauthAttempts.delete(id);
+    scheduleProbe(entry);
     await forgetSecrets(previous, entry);
     return get(id);
   }
@@ -158,6 +170,39 @@ export async function apply(ctx, { dataRoot, diagnostics, githubOAuthDependencie
     await commit(entries);
   }
   auth.restore();
+  for (const entry of entries.values()) scheduleProbe(entry);
+
+  function cancelProbe(id) {
+    pendingProbes.get(id)?.controller.abort();
+    pendingProbes.delete(id);
+  }
+
+  function scheduleProbe(entry) {
+    if (entry.id === github.id || !entry.autoConnect || entry.paused || entry.connected || lifetime.signal.aborted) return;
+    pendingProbes.set(entry.id, { entry, controller: new AbortController() });
+    startProbes();
+  }
+
+  function startProbes() {
+    // Bound simultaneous process launches and remote handshakes for bulk imports.
+    for (const job of pendingProbes.values()) {
+      if (runningProbes.size >= 4 || lifetime.signal.aborted) break;
+      if (runningProbes.has(job)) continue;
+      const { entry, controller } = job;
+      const signal = AbortSignal.any([lifetime.signal, controller.signal]);
+      const done = probe(entry, signal).catch(() => {
+        // An unchanged entry means persisting the probe result failed.
+        if (!signal.aborted && entries.get(entry.id) === entry) {
+          diagnostic(entry, 'probe', 'failed', { stage: 'save' });
+        }
+      }).finally(() => {
+        runningProbes.delete(job);
+        if (pendingProbes.get(entry.id) === job) pendingProbes.delete(entry.id);
+        startProbes();
+      });
+      runningProbes.set(job, done);
+    }
+  }
 
   async function probe(entry, signal) {
     if (entry.id === github.id) {
@@ -176,13 +221,14 @@ export async function apply(ctx, { dataRoot, diagnostics, githubOAuthDependencie
       const oauth = entry.oauthRef && oauthFor(entry, signal);
       tools = await withTransport(await connectionFor(entry), signal, discoverTools, oauth);
     } catch (error) {
+      signal.throwIfAborted();
       diagnostic(entry, 'probe', 'failed');
-      if (!signal.aborted) await serialize(async () => {
-        if (entries.get(entry.id) === entry) {
-          await commit(new Map(entries).set(entry.id, {
-            ...entry, connected: false, lastTest: { at: new Date().toISOString(), ok: false },
-          }));
-        }
+      await serialize(async () => {
+        if (signal.aborted || entries.get(entry.id) !== entry) return;
+        const message = inputErrorMessages.has(error.message) ? error.message : '连接失败，请检查配置后重试。';
+        await commit(new Map(entries).set(entry.id, {
+          ...entry, connected: false, tools: [], lastTest: { at: new Date().toISOString(), ok: false, error: message },
+        }), signal);
       });
       throw error;
     }
@@ -194,7 +240,7 @@ export async function apply(ctx, { dataRoot, diagnostics, githubOAuthDependencie
       signal.throwIfAborted();
       const current = get(entry.id);
       if (current !== entry) throw failure(409, '连接器已修改，请重新测试。');
-      await commit(new Map(entries).set(entry.id, { ...current, connected: true, tools,
+      await commit(new Map(entries).set(entry.id, { ...current, autoConnect: true, connected: true, tools,
         lastTest: { at: new Date().toISOString(), ok: true } }), signal);
     });
     diagnostic(entry, 'probe', 'completed');
@@ -208,7 +254,8 @@ export async function apply(ctx, { dataRoot, diagnostics, githubOAuthDependencie
       url: id === github.id ? githubMcpUrl : url, transportType: entry.transportType ?? 'http',
       command, args, auth, toolFilter, supportsParallelToolCalls, env: env?.map(({ name }) => ({ name })),
       oauth: attempt && { status: attempt.status, url: attempt.url, error: attempt.error },
-      lastTest, connected: connected(entry), installed: installed(entry), enabled: !entry.paused,
+      lastTest, autoConnect: entry.autoConnect, connecting: pendingProbes.get(id)?.entry === entry,
+      connected: connected(entry), installed: installed(entry), enabled: !entry.paused,
       tools: tools.map(({ name, description }) => ({ name, description })), headers: headers.map(({ name }) => ({ name })) };
   }
 
@@ -319,6 +366,9 @@ export async function apply(ctx, { dataRoot, diagnostics, githubOAuthDependencie
         if (raw.length > 256_000) throw failure(413, '连接器配置过大。');
         const input = JSON.parse(raw);
         const signal = AbortSignal.any([request.signal, lifetime.signal]);
+        if (['oauth-start', 'probe'].includes(input.action) && pendingProbes.get(input.id)?.entry === get(input.id)) {
+          throw failure(409, '正在连接，请稍后重试。');
+        }
         if (input.action === 'oauth-start') {
           authorize(get(input.id));
           return Response.json({ ok: true });
@@ -368,8 +418,11 @@ export async function apply(ctx, { dataRoot, diagnostics, githubOAuthDependencie
           const entry = get(input.id);
           if (input.action === 'set-enabled') {
             if (!installed(entry) || typeof input.enabled !== 'boolean') throw failure(400, '请先安装连接器。');
+            if (input.enabled === !entry.paused) return present(entry);
             const next = { ...entry, paused: !input.enabled };
             await commit(new Map(entries).set(entry.id, next));
+            cancelProbe(entry.id);
+            scheduleProbe(next);
             return present(next);
           }
           if (input.action === 'disconnect' || input.action === 'delete') {
@@ -377,8 +430,10 @@ export async function apply(ctx, { dataRoot, diagnostics, githubOAuthDependencie
             if (input.action === 'delete' && entry.id === github.id) next.set(entry.id, github);
             else if (input.action === 'delete') next.delete(entry.id);
             else next.set(entry.id, { ...entry, connected: false,
+              ...(entry.id !== github.id && { autoConnect: false, tools: [], lastTest: undefined }),
               ...(entry.oauthRef && { oauthRef: 'WORKPAI_CONNECTOR_OAUTH_' + randomUUID() }) });
             await commit(next);
+            cancelProbe(entry.id);
             await forgetSecrets(entry, input.action === 'delete' || entry.id === github.id ? undefined : next.get(entry.id));
             return { ok: true };
           }
@@ -395,11 +450,12 @@ export async function apply(ctx, { dataRoot, diagnostics, githubOAuthDependencie
   ctx.effect(() => async () => {
     lifetime.abort();
     await auth.cancel();
+    await Promise.allSettled(runningProbes.values());
     await Promise.allSettled([...oauthAttempts.values()].map(attempt => attempt.done));
     await tail;
   });
 }
 
 const inputErrorMessages = new Set(['JSON 格式无效。', '请输入以服务名称为键的 JSON 对象。', '每次可导入 1 到 50 个服务。',
-  '认证失败，请检查凭据或重新授权。', '连接器请求超时。', 'MCP 请求失败，请检查服务地址、凭据和网络连接。',
+  '连接器缺少已保存的凭据。', '认证失败，请检查凭据或重新授权。', '连接器请求超时。', 'MCP 请求失败，请检查服务地址、凭据和网络连接。',
   'MCP 进程连接失败，请检查启动命令、参数和环境变量。']);

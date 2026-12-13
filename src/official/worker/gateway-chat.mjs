@@ -46,6 +46,10 @@ function textOf(block) {
   return block.text;
 }
 
+function systemTexts(content) {
+  return blocksOf(content).map(textOf).filter(text => !/^x-anthropic-billing-header:(?:\s*\w+=[^;\s]*;)*\s*$/.test(text));
+}
+
 function assistantMessage(blocks, reasoningReplay, requiresReasoning) {
   const text = [];
   const calls = [];
@@ -150,28 +154,41 @@ export function toChatRequest(body, model, endpoint, maxTokens, acceptsImages, {
   const messages = [];
   let pendingImages = acceptsImages ? [] : undefined;
   // Chat Completions accepts images in user messages. Keep parallel tool replies contiguous first.
+  const pendingInstructions = [];
   function append(message) {
     if (message?.role !== 'tool' && pendingImages?.length) {
       messages.push({ role: 'user', content: pendingImages });
       pendingImages = [];
     }
+    // Inline reminders must never split a parallel tool result group or its images.
+    if (message?.role !== 'tool' && pendingInstructions.length) {
+      messages.push(...pendingInstructions);
+      pendingInstructions.length = 0;
+    }
     if (message) messages.push(message);
   }
-  const instructions = body.system === undefined ? [] : blocksOf(body.system).map(textOf);
-  for (const message of body.messages) {
+  const instructions = body.system === undefined ? [] : systemTexts(body.system);
+  for (const [index, message] of body.messages.entries()) {
     if (message?.role === 'assistant') {
       append(assistantMessage(blocksOf(message.content), replayThinking ? reasoningReplay : undefined, xiaomi && reasoning !== 'off'));
     } else if (message?.role === 'user') {
       for (const userMessage of userMessages(blocksOf(message.content), pendingImages)) append(userMessage);
     } else if (message?.role === 'system') {
-      // Claude Code can append provider instructions as an inline system message.
-      instructions.push(...blocksOf(message.content).map(textOf));
+      const parts = systemTexts(message.content);
+      // The SDK emits the fixed environment just after the initial user message.
+      const environment = index === 1 && body.messages[0].role === 'user' && /^# Environment\r?\n/u.test(parts[0]);
+      if (!messages.length || environment) {
+        instructions.push(...parts);
+      } else {
+        const content = parts.join('\n\n');
+        if (content) pendingInstructions.push({ role: 'system', content });
+      }
     } else {
       throw new GatewayInputError('消息角色无效。');
     }
   }
   append();
-  const system = instructions.filter(text => !/^x-anthropic-billing-header:(?:\s*\w+=[^;\s]*;)*\s*$/.test(text)).join('\n\n');
+  const system = instructions.join('\n\n');
   if (system) messages.unshift({ role: 'system', content: system });
 
   const stream = body.stream === true;
@@ -217,7 +234,7 @@ export function chatUsage(usage) {
     inputTokens: tokenCount(usage?.prompt_tokens),
     outputTokens: tokenCount(usage?.completion_tokens),
     cacheReadTokens: tokenCount(usage?.prompt_tokens_details?.cached_tokens ?? usage?.prompt_cache_hit_tokens),
-    cacheWriteTokens: tokenCount(usage?.prompt_tokens_details?.cache_write_tokens),
+    cacheWriteTokens: tokenCount(usage?.prompt_tokens_details?.cache_write_tokens ?? usage?.prompt_tokens_details?.cache_creation_tokens),
     reasoningTokens: tokenCount(usage?.completion_tokens_details?.reasoning_tokens),
   };
   const result = Object.fromEntries(Object.entries(counts).filter(([, value]) => value !== undefined));

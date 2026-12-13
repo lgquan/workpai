@@ -45,6 +45,9 @@ if (process.isMainFrame) {
     desktop.openKnowledgeFolder = (library, kind, id) => ipcRenderer.invoke('official:open-knowledge-folder', library, kind, id);
     desktop.skillFile = (id, action) => ipcRenderer.invoke('official:skill-file', id, action);
     desktop.settings = (action, arg, value) => ipcRenderer.invoke('official:desktop-settings', action, arg, value);
+    ipcRenderer.on('official:update-available', (_event, available) => {
+      document.documentElement?.toggleAttribute('data-workpai-update-available', available);
+    });
     desktop.openVoice = sessionId => ipcRenderer.invoke('official:voice-open', sessionId);
     desktop.browserHistory = () => ipcRenderer.invoke('official:browser-history');
     desktop.removeBrowserHistory = url => ipcRenderer.invoke('official:browser-history-remove', url);

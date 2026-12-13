@@ -1,5 +1,23 @@
 # 更新记录
 
+## 0.1.1 Windows release
+
+- Fix an intermittent local Worker gateway failure when Windows assigns a port blocked by Fetch.
+- Improve project memory, live task tracking, English localization and browser permission handling.
+- Automatically connect newly added custom MCP connectors and restore their connection after restart.
+- Improve model prompt ordering for cache reuse and record provider-reported cache creation usage.
+- Open conversation web links in the built-in browser by default for new users.
+- Show a round update badge on Settings and About after a new version is found.
+
+### 简体中文
+
+- 修复 Windows 临时分配到 Fetch 禁用端口时，本地 Worker 网关偶发连接失败的问题。
+- 优化项目记忆、实时任务跟踪、英文界面和浏览器权限处理。
+- 新增的自定义 MCP 连接器会自动连接，重启应用后也会自动恢复连接。
+- 优化模型上下文排序以复用缓存，并补齐服务商返回的缓存创建 Token 统计。
+- 新用户点击会话网页链接时默认使用内置浏览器。
+- 发现新版后，设置齿轮和「关于」页会同步显示圆形红点。
+
 ## 0.1.0 源码预览
 
 - 桌面端采用 WorkPai 名称和海獭图标，反馈入口、Windows 安装包与更新清单使用新名称。

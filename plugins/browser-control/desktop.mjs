@@ -120,7 +120,7 @@ export function createBrowserControl(owner, resolveGuest) {
       image: { data: image.toJPEG(82).toString('base64'), mimeType: 'image/jpeg' } };
   }
 
-  async function runSteps(guest, origin, input, signal, confirmAction) {
+  async function runSteps(guest, origin, input, signal, confirmAction, fullAccess) {
     const completed = [];
     for (const [index, step] of input.steps.entries()) {
       try {
@@ -136,7 +136,7 @@ export function createBrowserControl(owner, resolveGuest) {
           completed.push({ index, action: step.action });
           continue;
         }
-        const plan = await evaluate(guest, origin, 'plan', { step }, signal);
+        const plan = await evaluate(guest, origin, 'plan', { step, fullAccess }, signal);
         if (plan.status === 'needs_user') return { ...plan, completed };
         if (plan.confirm) {
           const page = await evaluate(guest, origin, 'inspect', {}, signal);
@@ -146,7 +146,7 @@ export function createBrowserControl(owner, resolveGuest) {
           })) throw new Error('用户取消了此步骤。');
         }
         const result = await evaluate(guest, origin, 'act', {
-          step, expected: plan.ref, approved: plan.confirm, destination: plan.destination,
+          step, fullAccess, expected: plan.ref, approved: plan.confirm, destination: plan.destination,
         }, signal);
         if (result.status === 'needs_user') return { ...result, completed };
         completed.push({ index, action: step.action, target: result.label });
@@ -158,7 +158,7 @@ export function createBrowserControl(owner, resolveGuest) {
     return { status: 'completed', completed };
   }
 
-  async function handle({ operation, sessionId, runId, target, input }, signal, confirmAction) {
+  async function handle({ operation, sessionId, runId, target, input, access }, signal, confirmAction) {
     if (operation === 'capture') {
       const { lease } = await renderer('capture', sessionId, {}, signal) ?? {};
       const url = lease && address(getGuest(lease).getURL());
@@ -230,10 +230,11 @@ export function createBrowserControl(owner, resolveGuest) {
       }
       if (status === 'needs_user') return { status, tab: lease, origin };
 
-      const canRead = inspected === origin || (operation === 'open' && run.tabs.get(lease) === origin)
+      if (operation === 'act' && inspected !== origin) throw new Error('请先查看当前页面，再操作其中的控件。');
+      const canRead = ['read-only', 'workspace-write', 'full-access'].includes(access) || inspected === origin
+        || (operation === 'open' && run.tabs.get(lease) === origin)
         || (operation === 'resume' && (handoff.origin === origin || run.tabs.get(lease) === origin));
       if (!canRead) {
-        if (operation === 'act') throw new Error('请先查看当前页面，再操作其中的控件。');
         const action = operation === 'screenshot' ? 'screenshot' : 'read';
         if (!await confirm(guest, currentPage, action, confirmAction, signal)) throw new Error('用户取消了网页读取。');
       }
@@ -241,7 +242,7 @@ export function createBrowserControl(owner, resolveGuest) {
       if (operation === 'screenshot') return { tab: lease, origin, ...await screenshot(guest, origin, signal) };
       let action;
       if (operation === 'act') {
-        action = await runSteps(guest, origin, input, signal, confirmAction);
+        action = await runSteps(guest, origin, input, signal, confirmAction, access === 'full-access');
         if (action.status === 'needs_user') return { tab: lease, origin, ...action };
         const next = await inspectPage(guest, signal).catch(() => undefined);
         signal.throwIfAborted();

@@ -2,6 +2,14 @@ window.__ModuleLoader__.load({
   id: 'ui',
   factory: require => {
     const { Component, Fragment, createContext, createElement: h, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = require('react');
+    let uiLocale;
+    const subscribeLanguage = notify => uiLocale.subscribe(notify);
+    const currentLanguage = () => uiLocale.getSnapshot().active;
+    const useUiLocale = () => useSyncExternalStore(subscribeLanguage, currentLanguage);
+    function uiText(zh, en, ...values) {
+      const text = uiLocale.resolveText({ zh, en });
+      return values.length ? text.replace(/\{(\d+)\}/gu, (_, index) => String(values[Number(index)])) : text;
+    }
     const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
     const {
       Button, IconChecklistOutlineRegular, IconCheckOutlineRegular, IconChevronDownOutlineRegular, IconClockOutlineRegular, IconCodeOutlineRegular,
@@ -31,18 +39,26 @@ window.__ModuleLoader__.load({
     const taskReferenceType = 'plugin:workpai/task-question-references';
     const taskReferenceKind = 'workpai-task-question-references';
     const statusLabels = {
-      queued: '排队中',
-      starting: '正在启动',
-      running: '执行中',
-      completed: '已完成',
-      failed: '失败',
-      cancelled: '已取消',
-      transferred: '已转交',
-      interrupted: '已中断',
+      get queued() { return uiText('排队中', 'Queued'); },
+      get starting() { return uiText('正在启动', 'Starting'); },
+      get running() { return uiText('执行中', 'Running'); },
+      get completed() { return uiText('已完成', 'Completed'); },
+      get failed() { return uiText('失败', 'Failed'); },
+      get cancelled() { return uiText('已取消', 'Cancelled'); },
+      get transferred() { return uiText('已转交', 'Transferred'); },
+      get interrupted() { return uiText('已中断', 'Interrupted'); },
     };
     const markdownLabels = {
-      code: { copyLabel: '复制', copiedLabel: '已复制', toolbarLabels: { codeLabel: '代码', wrapLabel: '换行', unwrapLabel: '取消换行' } },
-      footnotes: '脚注',
+      code: {
+        get copyLabel() { return uiText('复制', 'Copy'); },
+        get copiedLabel() { return uiText('已复制', 'Copied'); },
+        toolbarLabels: {
+          get codeLabel() { return uiText('代码', 'Code'); },
+          get wrapLabel() { return uiText('换行', 'Wrap lines'); },
+          get unwrapLabel() { return uiText('取消换行', 'Unwrap lines'); },
+        },
+      },
+      get footnotes() { return uiText('脚注', 'Footnotes'); },
     };
     const emptySnapshot = { skills: [], tasks: [], models: [] };
     const emptyConversation = { data: emptySnapshot, loaded: false, error: '' };
@@ -59,7 +75,7 @@ window.__ModuleLoader__.load({
       }
       const response = await fetch(`${route}${path}`, options);
       const payload = await response.json().catch(() => null);
-      if (!response.ok) throw new Error(payload?.error || '暂时无法完成此操作，请重试。');
+      if (!response.ok) throw new Error(payload?.error || uiText('暂时无法完成此操作，请重试。', 'Could not complete this action. Try again.'));
       return payload;
     }
 
@@ -88,7 +104,7 @@ window.__ModuleLoader__.load({
           async serialize(id, signal) {
             const { skills } = await request('/skill-market', 'GET', undefined, signal);
             if (!skills.some(skill => skill.id === id && skill.installed && skill.enabled)) {
-              throw new Error('此技能当前不可用，请启用技能或移除标签后再发送。');
+              throw new Error(uiText('此技能当前不可用，请启用技能或移除标签后再发送。', 'This skill is unavailable. Enable it or remove the tag before sending.'));
             }
             return ' @技能:' + id + ' ';
           },
@@ -99,7 +115,7 @@ window.__ModuleLoader__.load({
     async function projectKnowledgeLibraries(sessionId, signal) {
       const response = await fetch('/api/project-composer/knowledge?sessionId=' + encodeURIComponent(sessionId), { signal });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error || '暂时无法读取当前项目的知识库。');
+      if (!response.ok) throw new Error(data.error || uiText('暂时无法读取当前项目的知识库。', 'Could not load knowledge bases for this project.'));
       return data.libraries;
     }
 
@@ -109,8 +125,8 @@ window.__ModuleLoader__.load({
         async candidates({ sessionId }, { signal }) {
           const libraries = await projectKnowledgeLibraries(sessionId, signal);
           return libraries.map(library => ({
-            name: library.name, description: library.description, detail: `${library.count} 篇笔记`,
-            section: '知识库', value: library.id,
+            name: library.name, description: library.description, detail: uiText('{0} 篇笔记', library.count === 1 ? '{0} note' : '{0} notes', library.count),
+            section: uiText('知识库', 'Knowledge base'), value: library.id,
           }));
         },
         onPick({ candidate }) {
@@ -124,7 +140,7 @@ window.__ModuleLoader__.load({
           async serialize(ref, signal, { sessionId }) {
             const libraries = await projectKnowledgeLibraries(sessionId, signal);
             const library = libraries.find(item => item.id === ref);
-            if (!library) throw new Error('此知识库已删除或授权已撤销，请移除标签后再发送。');
+            if (!library) throw new Error(uiText('此知识库已删除或授权已撤销，请移除标签后再发送。', 'This knowledge base was deleted or access was revoked. Remove the tag before sending.'));
             return `\n请优先查阅知识库 ${JSON.stringify(library.name)}，检索或读取时使用 libraryId ${library.id}。\n`;
           },
         },
@@ -132,6 +148,7 @@ window.__ModuleLoader__.load({
     }
 
     function SkillMarket({ startTrial, catalog }) {
+      useUiLocale();
       const { Catalog, CatalogCard, CatalogSwitch, useCatalogView } = catalog;
       const view = useCatalogView();
       const [skills, setSkills] = useState(null);
@@ -146,7 +163,16 @@ window.__ModuleLoader__.load({
       const market = skills?.filter(skill => skill.marketplace) ?? [];
       const installed = skills?.filter(skill => skill.installed) ?? [];
       const categoryOf = skill => skill.marketplace ? skill.category : 'custom';
-      const categories = [...new Set(market.map(categoryOf))].map(label => ({ id: label, label }));
+      const categoryNames = {
+        '搜索与调研': 'Search and research',
+        '协作与写作': 'Collaboration and writing',
+        '审查与测试': 'Review and testing',
+        '开发与架构': 'Development and architecture',
+        '需求与规划': 'Requirements and planning',
+        '开发中': 'In development',
+        '专项工具': 'Specialized tools',
+      };
+      const categories = [...new Set(market.map(categoryOf))].map(id => ({ id, label: uiText(id, categoryNames[id] ?? id) }));
 
       async function load(signal) {
         setError('');
@@ -208,9 +234,9 @@ window.__ModuleLoader__.load({
             setDeleteSkill(skill);
           } else if (action === 'copy') {
             await navigator.clipboard.writeText(markdown);
-            setStatus('已复制 Markdown。');
+            setStatus(uiText('已复制 Markdown。', 'Markdown copied.'));
           } else if (action === 'try') {
-            if (!skill.enabled) throw new Error('先启用该技能，再试用。');
+            if (!skill.enabled) throw new Error(uiText('先启用该技能，再试用。', 'Enable this skill before trying it.'));
             const { workspaces } = await request();
             await startTrial(workspaces, skillReference(skill));
             closeDetails();
@@ -228,8 +254,8 @@ window.__ModuleLoader__.load({
         return h(CatalogCard, { key: skill.id, item: skill, view: view.tab,
           mark: h('span', { className: 'workpai-connector-mark', 'aria-hidden': true }, h(IconCordisPluginOutlineRegular, { size: 22 })),
           description: skill.description, pending: working, disabled: Boolean(pending),
-          available: skill.enabled && !working, pendingLabel: working ? (pending.installing ? '安装中' : '处理中') : undefined,
-          marketStatus: skill.installed ? '已安装' : undefined, marketAction: '安装',
+          available: skill.enabled && !working, pendingLabel: working ? (pending.installing ? uiText('安装中', 'Installing') : uiText('处理中', 'Working')) : undefined,
+          marketStatus: skill.installed ? uiText('已安装', 'Installed') : undefined, marketAction: uiText('安装', 'Install'),
           onOpen: () => { setError(''); setDetailId(skill.id); },
           onMarketAction: () => changeSkill(skill, 'PUT', { enabled: true }),
           onToggle: enabled => changeSkill(skill, 'PUT', { enabled }),
@@ -238,23 +264,23 @@ window.__ModuleLoader__.load({
       }
 
       return h('div', { className: 'workpai-catalog-page' },
-        h(Catalog, { id: 'workpai-skill', label: '技能', description: '发现和管理项目中可使用的技能',
+        h(Catalog, { id: 'workpai-skill', label: uiText('技能', 'Skills'), description: uiText('发现和管理项目中可使用的技能', 'Discover and manage skills for your projects'),
           view, market, installed, categories, categoryOf,
           searchFields: skill => [skill.name, skill.id, skill.description], renderCard: card, ready: Boolean(skills),
           error: !detail && !deleteSkill && error && h('p', { role: 'alert', className: 'workpai-connector-error' }, error),
           onRetry: () => load() }),
-        detail && h(Modal, { open: true, onClose: closeDetails, title: detail.name + ' 详情',
+        detail && h(Modal, { open: true, onClose: closeDetails, title: detail.name + uiText(' 详情', ' details'),
           headless: true, className: 'workpai-glass-dialog workpai-skill-dialog' + (detail.installed ? '' : ' workpai-skill-preview') },
           h('div', { className: 'workpai-skill-dialog-top' },
             h('span', { className: 'workpai-connector-mark', 'aria-hidden': true }, h(IconCordisPluginOutlineRegular, { size: 22 })),
             h('div', { className: 'workpai-skill-dialog-controls' },
               detail.installed && skillSwitch(detail),
-              detail.installed && h(SkillMenu, { label: '详情更多操作', onSelect: action => runAction(action, detail), items: [
-                { id: 'open', label: '打开' },
-                { id: 'reveal', label: '在文件资源管理器中显示' },
-                { id: 'copy', label: '复制 Markdown', disabled: markdown === null },
+              detail.installed && h(SkillMenu, { label: uiText('详情更多操作', 'More options'), onSelect: action => runAction(action, detail), items: [
+                { id: 'open', label: uiText('打开', 'Open') },
+                { id: 'reveal', label: uiText('在文件资源管理器中显示', 'Show in File Explorer') },
+                { id: 'copy', label: uiText('复制 Markdown', 'Copy Markdown'), disabled: markdown === null },
               ] }),
-              h('button', { type: 'button', className: 'workpai-skill-icon-button', 'aria-label': '关闭详情',
+              h('button', { type: 'button', className: 'workpai-skill-icon-button', 'aria-label': uiText('关闭详情', 'Close details'),
                 onClick: closeDetails, 'data-modal-autofocus': true },
               h(IconCloseOutlineRegular, { size: 18, 'aria-hidden': true })),
             ),
@@ -263,13 +289,13 @@ window.__ModuleLoader__.load({
             h('h2', null, detail.name, ' ', h('span', null, 'Skill')),
             h('p', null, detail.description),
             detail.marketplace && detail.installed && !detail.complete && h('button', { type: 'button', disabled: Boolean(pending),
-              onClick: () => changeSkill(detail, 'POST', undefined, '/skill-market/repair') }, pending ? '正在补齐…' : '补齐官方文件'),
+              onClick: () => changeSkill(detail, 'POST', undefined, '/skill-market/repair') }, pending ? uiText('正在补齐…', 'Restoring…') : uiText('补齐官方文件', 'Restore official files')),
           ),
-          detail.installed && h('section', { className: 'workpai-skill-markdown', 'aria-label': '技能说明', tabIndex: 0 },
+          detail.installed && h('section', { className: 'workpai-skill-markdown', 'aria-label': uiText('技能说明', 'Skill instructions'), tabIndex: 0 },
             markdown !== null
               ? h(MarkdownText, { text: markdown.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---[^\S\r\n]*(?:\r?\n|$)/, ''),
                 labels: markdownLabels, omitHtml: true })
-              : !error && h('p', { role: 'status' }, '正在读取技能说明…'),
+              : !error && h('p', { role: 'status' }, uiText('正在读取技能说明…', 'Loading skill instructions…')),
           ),
           error && h('p', { className: 'workpai-skill-message workpai-worker-error', role: 'alert' }, error),
           status && h('p', { className: 'workpai-skill-message', role: 'status' }, status),
@@ -277,18 +303,18 @@ window.__ModuleLoader__.load({
             detail.installed
               ? h(Fragment, null,
                 h('button', { type: 'button', className: 'workpai-skill-uninstall', disabled: Boolean(pending),
-                  onClick: () => runAction('delete', detail) }, '删除'),
+                  onClick: () => runAction('delete', detail) }, uiText('删除', 'Delete')),
                 h('button', { type: 'button', className: 'workpai-skill-try', disabled: !detail.enabled || Boolean(pending),
-                  onClick: () => runAction('try', detail) }, h(IconNewChatOutlineRegular, { size: 17, 'aria-hidden': true }), '试用'))
+                  onClick: () => runAction('try', detail) }, h(IconNewChatOutlineRegular, { size: 17, 'aria-hidden': true }), uiText('试用', 'Try')))
               : h('button', { type: 'button', className: 'workpai-skill-try', disabled: Boolean(pending),
-                onClick: () => changeSkill(detail, 'PUT', { enabled: true }) }, pending ? '安装中…' : '安装')),
+                onClick: () => changeSkill(detail, 'PUT', { enabled: true }) }, pending ? uiText('安装中…', 'Installing…') : uiText('安装', 'Install'))),
         ),
-        deleteSkill && h(Modal, { open: true, className: 'workpai-glass-dialog', title: '删除技能？', closeLabel: '关闭', onClose: cancelDelete },
+        deleteSkill && h(Modal, { open: true, className: 'workpai-glass-dialog', title: uiText('删除技能？', 'Delete skill?'), closeLabel: uiText('关闭', 'Close'), onClose: cancelDelete },
           h('div', { className: 'workpai-connector-dialog' },
-            h('p', null, deleteSkill.name + ' 将从已安装列表中移除，项目会话将无法继续使用此技能。'),
+            h('p', null, deleteSkill.name + uiText(' 将从已安装列表中移除，项目会话将无法继续使用此技能。', ' will be removed from installed skills and will no longer be available in project chats.')),
             error && h('p', { role: 'alert', className: 'workpai-connector-error' }, error),
-            h('footer', null, h(Button, { onClick: cancelDelete, disabled: Boolean(pending) }, '取消'),
-              h(Button, { onClick: () => changeSkill(deleteSkill, 'DELETE'), disabled: Boolean(pending) }, '删除')))));
+            h('footer', null, h(Button, { onClick: cancelDelete, disabled: Boolean(pending) }, uiText('取消', 'Cancel')),
+              h(Button, { onClick: () => changeSkill(deleteSkill, 'DELETE'), disabled: Boolean(pending) }, uiText('删除', 'Delete'))))));
 
       function cancelDelete() {
         if (pending) return;
@@ -437,7 +463,7 @@ window.__ModuleLoader__.load({
         setPending(true);
         setError('');
         try { await action(); }
-        catch (failure) { setError(failure.message || '操作失败，请重试。'); }
+        catch (failure) { setError(failure.message || uiText('操作失败，请重试。', 'Action failed. Try again.')); }
         finally { setPending(false); }
       }
 
@@ -483,15 +509,21 @@ window.__ModuleLoader__.load({
       return ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
         name: 'settings.section.icon', id,
       }, ({ size }) => h('svg', {
+        className: id === 'workpai-about' ? 'workpai-about-icon' : undefined,
         width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
         strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
       }, h('path', { d: settingsGlyphs[id] }))));
     }
 
     const knowledgeProjectLabels = {
-      heading: 'WorkPai Worker 可检索的项目', add: '添加项目', search: '搜索项目',
-      assigned: '已授权的项目', candidates: '可添加的项目', empty: '尚未授权任何项目。',
-      noMatches: '未找到匹配的项目。', noCandidates: '暂无可添加的项目。',
+      get heading() { return uiText('WorkPai Worker 可检索的项目', 'Projects with Worker search access'); },
+      get add() { return uiText('添加项目', 'Add project'); },
+      get search() { return uiText('搜索项目', 'Search projects'); },
+      get assigned() { return uiText('已授权的项目', 'Authorized projects'); },
+      get candidates() { return uiText('可添加的项目', 'Available projects'); },
+      get empty() { return uiText('尚未授权任何项目。', 'No projects have access yet.'); },
+      get noMatches() { return uiText('未找到匹配的项目。', 'No matching projects.'); },
+      get noCandidates() { return uiText('暂无可添加的项目。', 'No projects available to add.'); },
     };
 
     function KnowledgeAccessPicker({ items, selectedIds, setSelectedIds, labels, renderIdentity, pending }) {
@@ -525,7 +557,7 @@ window.__ModuleLoader__.load({
           ? h('ul', { className: 'workpai-knowledge-access-list', 'aria-label': labels.assigned }, assigned.map(item =>
             h('li', { key: item.id },
               renderIdentity(item),
-              h('button', { type: 'button', title: '移除 ' + item.name, 'aria-label': '移除 ' + item.name, disabled: pending,
+              h('button', { type: 'button', title: uiText('移除 ', 'Remove ') + item.name, 'aria-label': uiText('移除 ', 'Remove ') + item.name, disabled: pending,
                 onClick() {
                   setSelectedIds(previous => previous.filter(id => id !== item.id));
                   addButton.current?.focus();
@@ -539,7 +571,7 @@ window.__ModuleLoader__.load({
           }),
           matches.length ? h('ul', { className: 'workpai-knowledge-access-list', 'aria-label': labels.candidates }, matches.map(item =>
             h('li', { key: item.id },
-              h('button', { type: 'button', disabled: pending, 'aria-label': '添加 ' + item.name, onClick: () => addItem(item.id) },
+              h('button', { type: 'button', disabled: pending, 'aria-label': uiText('添加 ', 'Add ') + item.name, onClick: () => addItem(item.id) },
                 renderIdentity(item),
                 h(IconPlusOutlineRegular, { size: 14, 'aria-hidden': true })))))
             : h('p', { className: 'workpai-worker-muted', role: 'status' },
@@ -571,30 +603,30 @@ window.__ModuleLoader__.load({
             renderIdentity: project => h('span', { className: 'workpai-knowledge-access-worker' },
               h(IconFolderOpenOutlineRegular, { size: 18, 'aria-hidden': true }), project.name),
           })
-          : moving ? h(Field, { label: '目标文件夹' }, h('select', {
+          : moving ? h(Field, { label: uiText('目标文件夹', 'Destination folder') }, h('select', {
             value: name, disabled: pending, 'data-modal-autofocus': true, onChange: event => setName(event.target.value),
-          }, h('option', { value: '' }, '根目录'), action.folders.map(folder =>
+          }, h('option', { value: '' }, uiText('根目录', 'Root folder')), action.folders.map(folder =>
             h('option', { key: folder.id, value: folder.id }, folder.label))))
-          : h(Field, { label: '名称' }, h('input', {
+          : h(Field, { label: uiText('名称', 'Name') }, h('input', {
             required: true, value: name, maxLength: action.maxLength ?? 80,
             disabled: pending, 'data-modal-autofocus': true, onChange: event => setName(event.target.value),
           })),
-        action.kind === 'library' && h(Field, { label: '简介（可选）' }, h('textarea', {
+        action.kind === 'library' && h(Field, { label: uiText('简介（可选）', 'Description (optional)') }, h('textarea', {
           value: description, maxLength: 300, rows: 3, disabled: pending,
           onChange: event => setDescription(event.target.value),
         })),
         h(ErrorMessage, null, error)),
         h('footer', { className: 'workpai-worker-edit-footer' },
-          h('button', { type: 'button', disabled: pending, onClick: close, 'data-modal-autofocus': deleting || undefined }, '取消'),
+          h('button', { type: 'button', disabled: pending, onClick: close, 'data-modal-autofocus': deleting || undefined }, uiText('取消', 'Cancel')),
           h('button', { type: 'submit', form: formId, disabled: pending || (!settings && !deleting && !moving && !name.trim()),
             className: deleting ? 'workpai-worker-remove-confirm' : 'workpai-worker-primary' },
-          pending ? '处理中…' : deleting ? '删除' : moving ? '移动' : '保存')));
+          pending ? uiText('处理中…', 'Working…') : deleting ? uiText('删除', 'Delete') : moving ? uiText('移动', 'Move') : uiText('保存', 'Save'))));
     }
 
-    const knowledgeNameOrder = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+    const knowledgeNameOrder = { zh: new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' }), en: new Intl.Collator('en-US', { numeric: true, sensitivity: 'base' }) };
     const knowledgeSortOptions = [
-      { id: 'ascending', label: '名称升序' },
-      { id: 'descending', label: '名称降序' },
+      { id: 'ascending', get label() { return uiText('名称升序', 'Name A–Z'); } },
+      { id: 'descending', get label() { return uiText('名称降序', 'Name Z–A'); } },
     ];
 
     function KnowledgeFileTree({ detail, documentId, noteAncestors, expanded, sort, disabled, onFolder, onDocument, onMenu }) {
@@ -608,8 +640,8 @@ window.__ModuleLoader__.load({
       const direction = sort === 'descending' ? -1 : 1;
       function rows(id, depth = 0) {
         const { folders, documents } = branch(id);
-        folders.sort((a, b) => direction * knowledgeNameOrder.compare(a.name, b.name));
-        documents.sort((a, b) => direction * knowledgeNameOrder.compare(a.title, b.title));
+        folders.sort((a, b) => direction * knowledgeNameOrder[uiText('zh', 'en')].compare(a.name, b.name));
+        documents.sort((a, b) => direction * knowledgeNameOrder[uiText('zh', 'en')].compare(a.title, b.title));
         return h('ul', { className: 'workpai-knowledge-tree', style: { '--knowledge-tree-indent': depth * 12 + 'px' } },
           ...folders.map(folder => {
             const open = expanded.has(folder.id);
@@ -664,9 +696,9 @@ window.__ModuleLoader__.load({
       }, [cached, attempt]);
       return h(Fragment, null,
         h('div', { className: 'workpai-knowledge-editor', ref: parent, 'data-ready': status === 'ready' }),
-        status === 'loading' && h('p', { className: 'workpai-worker-muted', role: 'status' }, '正在载入编辑器…'),
-        status === 'error' && h('div', { role: 'alert' }, '编辑器加载失败。 ',
-          h('button', { type: 'button', onClick: () => setAttempt(count => count + 1) }, '重试')));
+        status === 'loading' && h('p', { className: 'workpai-worker-muted', role: 'status' }, uiText('正在载入编辑器…', 'Loading editor…')),
+        status === 'error' && h('div', { role: 'alert' }, uiText('编辑器加载失败。 ', 'Could not load editor. '),
+          h('button', { type: 'button', onClick: () => setAttempt(count => count + 1) }, uiText('重试', 'Retry'))));
     }
 
     function ResizableDivider({ side, width, min, max, onResize, label, controls }) {
@@ -709,6 +741,7 @@ window.__ModuleLoader__.load({
     }
 
     function KnowledgePage() {
+      useUiLocale();
       const [catalog, setCatalog] = useState(null);
       const [selectedId, setSelectedId] = useState();
       const [detail, setDetail] = useState(null);
@@ -972,8 +1005,8 @@ window.__ModuleLoader__.load({
       function newFile(targetFolder = folderId) {
         void run(async () => {
           const names = new Set(tree.documents.filter(item => item.folderId === targetFolder).map(item => item.title));
-          let title = '未命名';
-          for (let index = 2; names.has(title); index++) title = '未命名 ' + index;
+          let title = uiText('未命名', 'Untitled');
+          for (let index = 2; names.has(title); index++) title = uiText('未命名 ', 'Untitled ') + index;
           showDocument(await request(path + '/documents', 'POST', { title, text: '', folderId: targetFolder }), 'edit');
           await refreshTree();
         });
@@ -996,21 +1029,21 @@ window.__ModuleLoader__.load({
       function selectLibraryAction(action) {
         setLibraryActionsOpen(false);
         if (action === 'edit') {
-          setDialog({ kind: 'library', title: '编辑知识库', name: selected.name, description: selected.description,
+          setDialog({ kind: 'library', title: uiText('编辑知识库', 'Edit knowledge base'), name: selected.name, description: selected.description,
             path, method: 'PUT', after: refreshCatalog });
         } else if (action === 'access') {
           void run(async () => {
             const accessPath = path + '/access';
             const { projects } = await request(accessPath);
-            setDialog({ kind: 'access', title: '项目授权', projects, path: accessPath, method: 'PUT' });
+            setDialog({ kind: 'access', title: uiText('项目授权', 'Project access'), projects, path: accessPath, method: 'PUT' });
           });
         } else if (action === 'delete') {
-          removeDialog('删除知识库', '删除「' + selected.name + '」及其中的所有文件夹和笔记？', path,
+          removeDialog(uiText('删除知识库', 'Delete knowledge base'), uiText('删除「{0}」及其中的所有文件夹和笔记？', 'Delete “{0}” and all its folders and notes?', selected.name), path,
             async () => { switchLibrary(undefined); await refreshCatalog(); });
         }
       }
       function folderDialog(folder, parentId = folderId) {
-        setDialog({ title: folder ? '重命名文件夹' : '新建文件夹', name: folder?.name,
+        setDialog({ title: folder ? uiText('重命名文件夹', 'Rename folder') : uiText('新建文件夹', 'New folder'), name: folder?.name,
           path: path + '/folders' + (folder ? '/' + folder.id : ''), method: folder ? 'PUT' : 'POST',
           payload: name => ({ name, parentId }),
           after: async result => {
@@ -1021,7 +1054,7 @@ window.__ModuleLoader__.load({
         });
       }
       function removeFolder(folder) {
-        removeDialog('删除文件夹', '删除「' + folder.name + '」及其中的所有子文件夹和资料？', path + '/folders/' + folder.id,
+        removeDialog(uiText('删除文件夹', 'Delete folder'), uiText('删除「{0}」及其中的所有子文件夹和资料？', 'Delete “{0}” and all its subfolders and files?', folder.name), path + '/folders/' + folder.id,
           async () => {
             const library = await request(path);
             setDetail(library);
@@ -1032,7 +1065,7 @@ window.__ModuleLoader__.load({
       function editDocument(item, moving = false) {
         setDialog({
           kind: moving ? 'move' : 'rename',
-          title: moving ? '移动笔记' : '重命名笔记',
+          title: moving ? uiText('移动笔记', 'Move note') : uiText('重命名笔记', 'Rename note'),
           name: moving ? item.folderId ?? '' : item.title,
           maxLength: 160,
           folders: moving ? tree.folders.map(folder => ({
@@ -1062,22 +1095,22 @@ window.__ModuleLoader__.load({
         const rect = anchor.getBoundingClientRect();
         const point = event.clientX || event.clientY
           ? { x: event.clientX, y: event.clientY } : { x: rect.left, y: rect.bottom };
-        const reveal = window.officialDesktop?.openKnowledgeFolder ? [{ id: 'reveal', label: '在文件夹中打开' }] : [];
+        const reveal = window.officialDesktop?.openKnowledgeFolder ? [{ id: 'reveal', label: uiText('在文件夹中打开', 'Open in folder') }] : [];
         const items = kind === 'document' ? [
-          { id: 'open', label: '在标签页打开' },
+          { id: 'open', label: uiText('在标签页打开', 'Open in tab') },
           ...reveal,
-          { id: 'rename', label: '重命名' },
-          { id: 'move', label: '移动到文件夹', disabled: !tree.folders.length },
+          { id: 'rename', label: uiText('重命名', 'Rename') },
+          { id: 'move', label: uiText('移动到文件夹', 'Move to folder'), disabled: !tree.folders.length },
           { id: 'divider', type: 'separator' },
-          { id: 'delete', label: '删除笔记', danger: true },
+          { id: 'delete', label: uiText('删除笔记', 'Delete note'), danger: true },
         ] : [
-          { id: 'new-note', label: '新建 Markdown' },
-          { id: 'new-folder', label: kind === 'root' ? '新建文件夹' : '新建子文件夹' },
+          { id: 'new-note', label: uiText('新建 Markdown', 'New Markdown file') },
+          { id: 'new-folder', label: kind === 'root' ? uiText('新建文件夹', 'New folder') : uiText('新建子文件夹', 'New subfolder') },
           ...reveal,
           ...(kind === 'folder' ? [
-            { id: 'rename', label: '重命名' },
+            { id: 'rename', label: uiText('重命名', 'Rename') },
             { id: 'divider', type: 'separator' },
-            { id: 'delete', label: '删除文件夹', danger: true },
+            { id: 'delete', label: uiText('删除文件夹', 'Delete folder'), danger: true },
           ] : []),
         ];
         setFileMenu({ anchor, point, items, kind, item });
@@ -1102,7 +1135,7 @@ window.__ModuleLoader__.load({
           case 'move': editDocument(item, true); break;
           case 'delete':
             if (kind === 'folder') removeFolder(item);
-            else removeDialog('删除笔记', '删除「' + item.title + '」？', path + '/documents/' + item.id, async () => {
+            else removeDialog(uiText('删除笔记', 'Delete note'), uiText('删除「{0}」？', 'Delete “{0}”?', item.title), path + '/documents/' + item.id, async () => {
               closeTabs(tabs.filter(tab => tab.id === item.id).map(tab => tab.key));
               await refreshTree();
             });
@@ -1121,17 +1154,17 @@ window.__ModuleLoader__.load({
         return h('button', { type: 'button', title: label, 'aria-label': label, onClick, ...options }, h(Icon, { size: 17 }));
       }
 
-      return h('section', { className: 'workpai-knowledge', 'aria-label': '知识库' },
+      return h('section', { className: 'workpai-knowledge', 'aria-label': uiText('知识库', 'Knowledge base') },
         h('div', {
           ref: layout, className: 'workpai-knowledge-layout', 'data-outline': outlineOpen, 'data-files': filesOpen,
           style: { '--knowledge-files-width': `${filesWidth}px`, '--knowledge-outline-width': `${outlineWidth}px` },
         },
-          h('aside', { id: 'workpai-knowledge-files', className: 'workpai-knowledge-files', 'aria-label': '文件和文件夹' },
+          h('aside', { id: 'workpai-knowledge-files', className: 'workpai-knowledge-files', 'aria-label': uiText('文件和文件夹', 'Files and folders') },
             h('header', { className: 'workpai-knowledge-toolbar workpai-knowledge-file-tools' },
-              selected && iconAction('新建 Markdown', IconEditOutlineRegular, () => newFile(), { disabled: locked || !tree }),
-              selected && iconAction('新建文件夹', IconFolderOpenOutlineRegular, () => folderDialog(), { disabled: locked || !tree }),
-              selected && iconAction('导入 Markdown', IconUploadOutlineRegular, () => upload.current?.click(), { disabled: locked || !tree }),
-              selected && iconAction('搜索文件', IconSearchOutlineRegular, toggleFileSearch, {
+              selected && iconAction(uiText('新建 Markdown', 'New Markdown file'), IconEditOutlineRegular, () => newFile(), { disabled: locked || !tree }),
+              selected && iconAction(uiText('新建文件夹', 'New folder'), IconFolderOpenOutlineRegular, () => folderDialog(), { disabled: locked || !tree }),
+              selected && iconAction(uiText('导入 Markdown', 'Import Markdown'), IconUploadOutlineRegular, () => upload.current?.click(), { disabled: locked || !tree }),
+              selected && iconAction(uiText('搜索文件', 'Search files'), IconSearchOutlineRegular, toggleFileSearch, {
                 ref: fileSearchButton, disabled: locked || !tree, 'aria-expanded': fileSearchOpen,
               }),
               selected && h(Menu, {
@@ -1141,18 +1174,18 @@ window.__ModuleLoader__.load({
                 items: knowledgeSortOptions, selectedId: fileSort,
                 onClose: () => setFileSortOpen(false),
                 onSelect(id) { setFileSort(id); setFileSortOpen(false); },
-                anchor: iconAction('排序', IconFlatListOutlineRegular, () => setFileSortOpen(open => !open), {
+                anchor: iconAction(uiText('排序', 'Sort'), IconFlatListOutlineRegular, () => setFileSortOpen(open => !open), {
                   disabled: locked || !tree, 'aria-haspopup': 'menu', 'aria-expanded': fileSortOpen && !locked,
                 }),
               }),
-              selected && iconAction(allExpanded ? '全部收起' : '全部展开',
+              selected && iconAction(allExpanded ? uiText('全部收起', 'Collapse all') : uiText('全部展开', 'Expand all'),
                 allExpanded ? IconChevronUpOutlineRegular : IconChevronDownOutlineRegular,
                 () => setOpenFolders(new Set(allExpanded ? [] : visibleFolderIds)),
                 { disabled: locked || !visibleFolderIds.length }),
               h('input', { type: 'file', ref: upload, hidden: true, accept: '.md,.markdown', onChange: importFile })),
             fileSearchOpen && h('div', { className: 'workpai-knowledge-file-search' },
               h('input', {
-                ref: fileSearch, type: 'search', 'aria-label': '搜索笔记或文件夹', placeholder: '搜索笔记或文件夹', value: fileQuery,
+                ref: fileSearch, type: 'search', 'aria-label': uiText('搜索笔记或文件夹', 'Search notes or folders'), placeholder: uiText('搜索笔记或文件夹', 'Search notes or folders'), value: fileQuery,
                 onChange: event => updateFileQuery(event.target.value),
                 onKeyDown(event) {
                   if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
@@ -1164,7 +1197,7 @@ window.__ModuleLoader__.load({
               })),
             h('div', {
               className: 'workpai-knowledge-file-scroll',
-              role: 'group', 'aria-label': '知识库文件列表', tabIndex: tree ? 0 : undefined,
+              role: 'group', 'aria-label': uiText('知识库文件列表', 'Knowledge base files'), tabIndex: tree ? 0 : undefined,
               onClick(event) {
                 if (!locked && !event.target.closest('.workpai-knowledge-tree-row')) setFolderId(null);
               },
@@ -1173,7 +1206,7 @@ window.__ModuleLoader__.load({
               },
             },
               searchTerm && visibleTree && !visibleTree.folders.length && !visibleTree.documents.length
-                ? h('p', { className: 'workpai-knowledge-file-search-empty workpai-worker-muted', role: 'status' }, '没有匹配的笔记或文件夹。')
+                ? h('p', { className: 'workpai-knowledge-file-search-empty workpai-worker-muted', role: 'status' }, uiText('没有匹配的笔记或文件夹。', 'No matching notes or folders.'))
                 : visibleTree && h(KnowledgeFileTree, {
                   detail: visibleTree, documentId: document?.id, noteAncestors, expanded: openFolders, sort: fileSort, disabled: locked,
                   onFolder(id, open) {
@@ -1194,13 +1227,13 @@ window.__ModuleLoader__.load({
                 open: libraryMenuOpen && !locked, portal: true, autoFocus: true, side: 'top', dense: true,
                 items: catalog?.map(library => ({ id: library.id, label: h('span', { title: library.name }, library.name) })),
                 selectedId: selected?.id,
-                footer: [{ id: 'new-library', label: '新建知识库', icon: h(IconPlusOutlineRegular, { 'aria-hidden': true }) }],
+                footer: [{ id: 'new-library', label: uiText('新建知识库', 'New knowledge base'), icon: h(IconPlusOutlineRegular, { 'aria-hidden': true }) }],
                 onClose: () => setLibraryMenuOpen(false),
                 onSelect(id) {
                   setLibraryMenuOpen(false);
                   if (id === 'new-library') {
                     setDialog({
-                      kind: 'library', title: '新建知识库', path: '/knowledge', method: 'POST',
+                      kind: 'library', title: uiText('新建知识库', 'New knowledge base'), path: '/knowledge', method: 'POST',
                       after: async result => { switchLibrary(result.id); await refreshCatalog(); },
                     });
                   } else if (id !== selected?.id) {
@@ -1212,67 +1245,67 @@ window.__ModuleLoader__.load({
                 },
                 anchor: h('button', {
                   type: 'button', className: 'workpai-knowledge-switcher-button', disabled: locked || !catalog,
-                  'aria-label': '切换知识库', 'aria-haspopup': 'menu', 'aria-expanded': libraryMenuOpen && !locked,
-                  title: selected?.name ?? '切换知识库', onClick: () => setLibraryMenuOpen(open => !open),
+                  'aria-label': uiText('切换知识库', 'Switch knowledge base'), 'aria-haspopup': 'menu', 'aria-expanded': libraryMenuOpen && !locked,
+                  title: selected?.name ?? uiText('切换知识库', 'Switch knowledge base'), onClick: () => setLibraryMenuOpen(open => !open),
                 }, h(IconChevronsUpDownOutlineRegular, { size: 16, 'aria-hidden': true }),
-                h('span', null, selected?.name ?? '切换知识库')),
+                h('span', null, selected?.name ?? uiText('切换知识库', 'Switch knowledge base'))),
               }),
               selected && h(Menu, {
                 listClassName: 'workpai-glass-menu',
                 open: libraryActionsOpen && !locked, portal: true, autoFocus: true, side: 'top', align: 'end', dense: true,
                 items: [
-                  { id: 'edit', label: '编辑知识库', icon: h(IconEditOutlineRegular) },
-                  { id: 'access', label: '项目授权', icon: h(IconFolderOpenOutlineRegular) },
-                  { id: 'delete', label: '删除知识库', icon: h(IconTrashOutlineRegular), danger: true },
+                  { id: 'edit', label: uiText('编辑知识库', 'Edit knowledge base'), icon: h(IconEditOutlineRegular) },
+                  { id: 'access', label: uiText('项目授权', 'Project access'), icon: h(IconFolderOpenOutlineRegular) },
+                  { id: 'delete', label: uiText('删除知识库', 'Delete knowledge base'), icon: h(IconTrashOutlineRegular), danger: true },
                 ],
                 onClose: () => setLibraryActionsOpen(false),
                 onSelect: selectLibraryAction,
-                anchor: iconAction('知识库操作', IconEllipsisOutlineRegular, () => setLibraryActionsOpen(open => !open), {
+                anchor: iconAction(uiText('知识库操作', 'Knowledge base actions'), IconEllipsisOutlineRegular, () => setLibraryActionsOpen(open => !open), {
                   disabled: locked, 'aria-haspopup': 'menu', 'aria-expanded': libraryActionsOpen && !locked,
                 }),
               }))),
           splitFiles && h(ResizableDivider, { side: 'left', width: filesWidth, min: minFiles,
-            label: '调整文件栏宽度', controls: 'workpai-knowledge-files',
+            label: uiText('调整文件栏宽度', 'Resize file pane'), controls: 'workpai-knowledge-files',
             max: sideSpace - (splitOutline ? outlineWidth : 0), onResize: setPreferredFilesWidth }),
-          h('section', { className: 'workpai-knowledge-workspace', 'aria-label': 'Markdown 文档' },
+          h('section', { className: 'workpai-knowledge-workspace', 'aria-label': uiText('Markdown 文档', 'Markdown document') },
             h('header', { className: 'workpai-knowledge-toolbar workpai-knowledge-tabs-bar' },
-              iconAction(filesOpen ? '收起文件栏' : '展开文件栏', IconPanelLeftOutlineRegular, () => setFilesOpen(!filesOpen), {
+              iconAction(filesOpen ? uiText('收起文件栏', 'Collapse file pane') : uiText('展开文件栏', 'Expand file pane'), IconPanelLeftOutlineRegular, () => setFilesOpen(!filesOpen), {
                 className: 'workpai-knowledge-files-toggle', 'aria-expanded': filesOpen,
               }),
-              h('div', { ref: tabList, className: 'workpai-knowledge-tabs', role: 'tablist', 'aria-label': '笔记标签页' },
+              h('div', { ref: tabList, className: 'workpai-knowledge-tabs', role: 'tablist', 'aria-label': uiText('笔记标签页', 'Note tabs') },
                 tabs.map((tab, index) => h('div', { key: tab.key, className: 'workpai-knowledge-tab', 'data-active': tab.key === activeTab },
                   h('button', { type: 'button', role: 'tab', id: 'knowledge-tab-' + tab.key, 'aria-controls': tab.key === activeTab ? 'knowledge-note' : undefined,
-                    title: tab.title ?? '新标签页', 'aria-selected': tab.key === activeTab, tabIndex: tab.key === activeTab ? 0 : -1,
+                    title: tab.title ?? uiText('新标签页', 'New tab'), 'aria-selected': tab.key === activeTab, tabIndex: tab.key === activeTab ? 0 : -1,
                     disabled: locked, onClick: () => selectTab(tab), onKeyDown: event => navigateTabs(event, index),
-                  }, h('span', null, tab.title ?? '新标签页')),
-                  iconAction('关闭 ' + (tab.title ?? '新标签页'), IconCloseOutlineRegular, () => closeTab(tab), { disabled: locked, tabIndex: -1 })))),
-              iconAction('新建标签页', IconPlusOutlineRegular, newTab, { disabled: locked || !tree }),
+                  }, h('span', null, tab.title ?? uiText('新标签页', 'New tab'))),
+                  iconAction(uiText('关闭 ', 'Close ') + (tab.title ?? uiText('新标签页', 'New tab')), IconCloseOutlineRegular, () => closeTab(tab), { disabled: locked, tabIndex: -1 })))),
+              iconAction(uiText('新建标签页', 'New tab'), IconPlusOutlineRegular, newTab, { disabled: locked || !tree }),
               h('div', { className: 'workpai-knowledge-tabs-spacer' }),
-              iconAction(outlineOpen ? '收起目录' : '展开目录', IconFlatListOutlineRegular, () => setOutlinePreference(!outlineOpen), {
+              iconAction(outlineOpen ? uiText('收起目录', 'Collapse outline') : uiText('展开目录', 'Expand outline'), IconFlatListOutlineRegular, () => setOutlinePreference(!outlineOpen), {
                 'aria-expanded': outlineOpen, 'aria-controls': 'workpai-knowledge-outline',
               })),
             h(ErrorMessage, null, error),
             saveError && h('div', { className: 'workpai-knowledge-save-error', role: 'alert' },
-              h('span', null, '笔记未保存。' + saveError),
-              h('button', { type: 'button', onClick: () => saveNotes() }, '重试保存')),
-            !catalog && !error && h('p', { className: 'workpai-knowledge-empty', role: 'status' }, '正在载入知识库…'),
-            !catalog && error && h('button', { type: 'button', onClick: () => void run(refreshCatalog) }, '重试'),
+              h('span', null, uiText('笔记未保存。', 'Note not saved.') + saveError),
+              h('button', { type: 'button', onClick: () => saveNotes() }, uiText('重试保存', 'Retry save'))),
+            !catalog && !error && h('p', { className: 'workpai-knowledge-empty', role: 'status' }, uiText('正在载入知识库…', 'Loading knowledge base…')),
+            !catalog && error && h('button', { type: 'button', onClick: () => void run(refreshCatalog) }, uiText('重试', 'Retry')),
             catalog && h('div', { key: document?.key, id: document ? 'knowledge-note' : undefined, role: document ? 'tabpanel' : undefined,
               'aria-labelledby': document ? 'knowledge-tab-' + document.key : undefined, className: 'workpai-knowledge-note' },
               document?.id ? h(Fragment, null,
                 h('header', { className: 'workpai-knowledge-toolbar workpai-knowledge-note-tools' },
-                  editing && iconAction(document.sourceMode ? '实时预览' : 'Markdown 源码', IconCodeOutlineRegular,
+                  editing && iconAction(document.sourceMode ? uiText('实时预览', 'Live preview') : uiText('Markdown 源码', 'Markdown source'), IconCodeOutlineRegular,
                     () => updateTab(document.key, { sourceMode: !document.sourceMode }), {
                       disabled: locked, 'aria-pressed': Boolean(document.sourceMode),
                     }),
-                  iconAction(editing ? '预览 Markdown' : '编辑 Markdown',
+                  iconAction(editing ? uiText('预览 Markdown', 'Preview Markdown') : uiText('编辑 Markdown', 'Edit Markdown'),
                     editing ? IconEyeOutlineRegular : IconEditOutlineRegular, () => {
                       if (editing) saveNotes(document.id);
                       focusEditor.current = editing ? null : document.id;
                       updateTab(document.key, { mode: editing ? 'preview' : 'edit' });
                     }, { disabled: locked })),
                 h('div', { className: 'workpai-knowledge-paper', 'data-editing': editing },
-                  h('h1', null, h('button', { type: 'button', disabled: locked, title: '重命名笔记', onClick: () => editDocument(document) }, document.title)),
+                  h('h1', null, h('button', { type: 'button', disabled: locked, title: uiText('重命名笔记', 'Rename note'), onClick: () => editDocument(document) }, document.title)),
                   editing ? h(KnowledgeEditor, {
                     text: document.text, cached: editorCache(document.id), source: Boolean(document.sourceMode), readOnly: locked,
                     onChange: writeMarkdown, onSave: () => saveNotes(document.id),
@@ -1285,15 +1318,15 @@ window.__ModuleLoader__.load({
                     document.text && h(MarkdownText, { text: document.text, labels: markdownLabels, omitHtml: true }))))
                 : h('div', { className: 'workpai-knowledge-empty workpai-worker-muted' },
                   h(KnowledgeBookIcon, { size: 36 }),
-                  selected ? h(Fragment, null, h('p', null, '从左侧打开笔记'),
-                    h('button', { type: 'button', disabled: locked || !tree, onClick: () => newFile() }, '新建笔记'))
-                    : h('p', null, '从左下角新建知识库')))),
+                  selected ? h(Fragment, null, h('p', null, uiText('从左侧打开笔记', 'Open a note on the left')),
+                    h('button', { type: 'button', disabled: locked || !tree, onClick: () => newFile() }, uiText('新建笔记', 'New note')))
+                    : h('p', null, uiText('从左下角新建知识库', 'Create a knowledge base at the bottom left'))))),
           splitOutline && h(ResizableDivider, { side: 'right', width: outlineWidth, min: minOutline,
-            label: '调整目录栏宽度', controls: 'workpai-knowledge-outline',
+            label: uiText('调整目录栏宽度', 'Resize outline'), controls: 'workpai-knowledge-outline',
             max: sideSpace - filesWidth, onResize: setPreferredOutlineWidth }),
-          outlineOpen && h('aside', { id: 'workpai-knowledge-outline', className: 'workpai-knowledge-outline', 'aria-label': '文档目录' },
-            h('header', { className: 'workpai-knowledge-toolbar' }, h('h2', null, '目录')),
-            headings.length ? h('nav', { 'aria-label': '章节' }, headings.map(({ element, level, label }, index) =>
+          outlineOpen && h('aside', { id: 'workpai-knowledge-outline', className: 'workpai-knowledge-outline', 'aria-label': uiText('文档目录', 'Document outline') },
+            h('header', { className: 'workpai-knowledge-toolbar' }, h('h2', null, uiText('目录', 'Outline'))),
+            headings.length ? h('nav', { 'aria-label': uiText('章节', 'Sections') }, headings.map(({ element, level, label }, index) =>
               h('button', { type: 'button', key: index, style: { paddingInlineStart: 8 + (level - 1) * 10 },
                 onClick() {
                   if (compact) setOutlinePreference(false);
@@ -1301,9 +1334,9 @@ window.__ModuleLoader__.load({
                   element.tabIndex = -1;
                   element.focus({ preventScroll: true });
                 },
-              }, label || '未命名章节')))
-              : h('p', { className: 'workpai-worker-muted' }, editing ? '切换到预览可跳转章节。'
-                : document?.id ? '这篇笔记暂无章节。' : '打开笔记后显示章节。'))),
+              }, label || uiText('未命名章节', 'Untitled section'))))
+              : h('p', { className: 'workpai-worker-muted' }, editing ? uiText('切换到预览可跳转章节。', 'Switch to preview to jump to a section.')
+                : document?.id ? uiText('这篇笔记暂无章节。', 'This note has no sections.') : uiText('打开笔记后显示章节。', 'Open a note to see its sections.')))),
         fileMenu && h(Menu, {
           listClassName: 'workpai-glass-menu',
           open: true, contextual: true, portal: true, autoFocus: true, anchor: null, anchorPoint: fileMenu.point,
@@ -1398,7 +1431,7 @@ window.__ModuleLoader__.load({
         return function AssistantComposer(props) {
           const taskChat = useContext(TaskReferenceContext);
           if (taskChat) return h(original, {
-            ...props, placeholder: '查询项目对话和任务进度',
+            ...props, placeholder: uiText('查询项目对话和任务进度', 'Search project chats and task progress'),
             addFiles: undefined, toggleCommandMenu: undefined,
             singleSubmitAction: true,
             renderSlot: (name, ...args) => taskChatInputSlots.has(name) ? null : props.renderSlot(name, ...args),
@@ -1426,7 +1459,7 @@ window.__ModuleLoader__.load({
             try {
               await window.workPaiCreateChatBranch(project.sessionId, messageId);
             } catch (error) {
-              ctx.get('contextMenus')?.notify(error.message || '无法创建聊天分支。');
+              ctx.get('contextMenus')?.notify(error.message || uiText('无法创建聊天分支。', 'Could not branch this chat.'));
             } finally {
               branching.current = false;
             }
@@ -1470,7 +1503,7 @@ window.__ModuleLoader__.load({
         }
         return function ProjectTrajectory(props) {
           return useContext(DirectProjectContext) ? h(WorkerTrajectory, {
-            ...props, t: (key, params) => key === 'toolbar.aria' ? '项目会话轨迹' : props.t(key, params),
+            ...props, t: (key, params) => key === 'toolbar.aria' ? uiText('项目会话轨迹', 'Project chat trace') : props.t(key, params),
           }) : h(original, props);
         };
       });
@@ -1529,6 +1562,7 @@ window.__ModuleLoader__.load({
     });
 
     function ProcessingStatus({ startTime, paused, holding, waitingForWrite }) {
+      useUiLocale();
       const [now, setNow] = useState(Date.now);
       const mountedAt = useRef(now);
       useEffect(() => {
@@ -1545,7 +1579,7 @@ window.__ModuleLoader__.load({
         h('span', { className: 'workpai-processing-grid', 'aria-hidden': true },
           processingCellDelays.map((animationDelay, index) => h('span', { key: index, style: { animationDelay } }))),
         h('span', { className: 'workpai-processing-label', role: holding ? undefined : 'status' },
-          waitingForWrite ? '等待工作区写入' : 'Processing'),
+          waitingForWrite ? uiText('等待工作区写入', 'Waiting for workspace write access') : 'Processing'),
         h('span', { className: 'workpai-processing-elapsed' }, elapsed));
     }
 
@@ -1588,13 +1622,14 @@ window.__ModuleLoader__.load({
           const worker = useContext(WorkerControlsContext);
           const count = props.node.data.subagentCount;
           if (!worker || !count) return h(original, props);
-          const t = (key, params) => processLabels.has(key) ? `${count} 个子 Agent · ${props.t(key, params)}` : props.t(key, params);
+          const t = (key, params) => processLabels.has(key) ? uiText('{0} 个子 Agent · {1}', '{0} subagents · {1}', count, props.t(key, params)) : props.t(key, params);
           return h(original, { ...props, t });
         };
       });
     }
 
     function WorkerSubagentCount({ useProjection }) {
+      useUiLocale();
       const agents = Object.values(useProjection('workPaiWorkerSubagents') ?? {});
       if (!agents.length) return null;
       const counts = new Map();
@@ -1602,18 +1637,23 @@ window.__ModuleLoader__.load({
       const summary = ['running', 'completed', 'failed', 'interrupted'].filter(state => counts.has(state))
         .map(state => `${counts.get(state)} ${statusLabels[state]}`).join(' · ');
       return h('div', { className: 'workpai-worker-subagent-count', role: 'status' },
-        h(IconUsersOutlineRegular, { size: 14, 'aria-hidden': true }), h('span', null, `${agents.length} 个子 Agent`),
+        h(IconUsersOutlineRegular, { size: 14, 'aria-hidden': true }), h('span', null, uiText('{0} 个子 Agent', '{0} subagents', agents.length)),
         summary && h('span', null, `· ${summary}`));
     }
 
     const subagentDots = { running: 'ongoing', completed: 'done', failed: 'error', interrupted: 'warning' };
     const subagentPhases = {
-      'waiting-model': '等待模型输出', reasoning: '正在推理', 'receiving-text': '正在接收回复',
-      'preparing-tool': '正在生成工具调用',
-      'running-tool': '正在调用工具', 'retrying-model': '正在重试模型', 'waiting-next': '等待下一步',
+      get 'waiting-model'() { return uiText('等待模型输出', 'Waiting for model output'); },
+      get reasoning() { return uiText('正在推理', 'Reasoning'); },
+      get 'receiving-text'() { return uiText('正在接收回复', 'Receiving reply'); },
+      get 'preparing-tool'() { return uiText('正在生成工具调用', 'Preparing tool call'); },
+      get 'running-tool'() { return uiText('正在调用工具', 'Using tool'); },
+      get 'retrying-model'() { return uiText('正在重试模型', 'Retrying model request'); },
+      get 'waiting-next'() { return uiText('等待下一步', 'Waiting for next step'); },
     };
 
     function WorkerSubagent({ source, callId, phase, block }) {
+      useUiLocale();
       const live = useSyncExternalStore(source.subscribe, source.getSnapshot);
       // DSH can synthesize a result at step end while the SDK child is still running.
       const result = phase === 'result' ? block.meta : undefined;
@@ -1621,7 +1661,7 @@ window.__ModuleLoader__.load({
       const fallback = phase !== 'result' ? 'running'
         : block.error?.code === 'interrupted' ? 'interrupted' : block.isError ? 'failed' : 'completed';
       const state = progress.state ?? fallback;
-      const label = progress.label ?? progress.agentType ?? '子 Agent';
+      const label = progress.label ?? progress.agentType ?? uiText('子 Agent', 'Subagent');
       const liveLabel = state === 'running' && subagentPhases[progress.phase];
       const [expanded, setExpanded] = useState(false);
       const [now, setNow] = useState(Date.now);
@@ -1637,7 +1677,7 @@ window.__ModuleLoader__.load({
         ? Math.max(progress.durationMs ?? 0, endTime - startedAt) : progress.durationMs ?? endTime - startedAt;
       const duration = milliseconds => {
         const seconds = Math.max(0, Math.floor(milliseconds / 1000));
-        return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+        return seconds < 60 ? uiText('{0} 秒', '{0}s', seconds) : uiText('{0} 分 {1} 秒', '{0}m {1}s', Math.floor(seconds / 60), seconds % 60);
       };
       const phaseSince = Date.parse(progress.phaseSince);
       const lastActivityAt = Date.parse(progress.lastActivityAt);
@@ -1652,20 +1692,20 @@ window.__ModuleLoader__.load({
           h(StateDot, { state: subagentDots[state], size: 10 }), liveLabel || statusLabels[state]),
         h(IconChevronDownOutlineRegular, { size: 12, 'aria-hidden': true })),
       h('div', { className: 'workpai-worker-subagent-details' },
-        progress.agentType && progress.agentType !== label && h('div', null, `类型 ${progress.agentType}`),
-        progress.parentLabel && h('div', null, `上级 Agent ${progress.parentLabel}`),
-        liveLabel && Number.isFinite(phaseSince) && h('div', null, `当前阶段持续 ${duration(now - phaseSince)}`),
-        state === 'running' && Number.isFinite(lastActivityAt) && h('div', null, `最近活动 ${duration(now - lastActivityAt)}前`),
+        progress.agentType && progress.agentType !== label && h('div', null, uiText('类型 {0}', 'Type: {0}', progress.agentType)),
+        progress.parentLabel && h('div', null, uiText('上级 Agent {0}', 'Parent agent: {0}', progress.parentLabel)),
+        liveLabel && Number.isFinite(phaseSince) && h('div', null, uiText('当前阶段持续 {0}', 'Current stage: {0}', duration(now - phaseSince))),
+        state === 'running' && Number.isFinite(lastActivityAt) && h('div', null, uiText('最近活动 {0}前', 'Last active {0} ago', duration(now - lastActivityAt))),
         state === 'running' && progress.phase === 'retrying-model' && progress.retryAttempt !== undefined
-          && h('div', null, `重试 ${progress.retryAttempt}${progress.retryLimit ? ` / ${progress.retryLimit}` : ''}`),
+          && h('div', null, uiText('重试 {0}{1}', 'Retry {0}{1}', progress.retryAttempt, progress.retryLimit ? ` / ${progress.retryLimit}` : '')),
         state === 'running' && progress.activeTool && progress.activeTool !== progress.lastTool
-          && h('div', null, `当前工具 ${progress.activeTool}`),
+          && h('div', null, uiText('当前工具 {0}', 'Current tool: {0}', progress.activeTool)),
         progress.lastTool && h('div', { 'data-field': 'last-tool' }, [
-          `最近工具 ${progress.lastTool}`, progress.toolTarget, statusLabels[progress.toolState],
+          uiText('最近工具 {0}', 'Last tool: {0}', progress.lastTool), progress.toolTarget, statusLabels[progress.toolState],
         ].filter(Boolean).join(' · ')),
-        progress.toolCount !== undefined && h('div', null, `调用工具 ${progress.toolCount} 次`),
-        Number.isFinite(startedAt) && h('div', null, `开始于 ${new Date(startedAt).toLocaleTimeString('zh-CN')}`),
-        Number.isFinite(elapsed) && h('div', null, `用时 ${duration(elapsed)}`),
+        progress.toolCount !== undefined && h('div', null, uiText('调用工具 {0} 次', 'Tool calls: {0}', progress.toolCount)),
+        Number.isFinite(startedAt) && h('div', null, uiText('开始于 {0}', 'Started {0}', new Date(startedAt).toLocaleTimeString(uiText('zh-CN', 'en-US')))),
+        Number.isFinite(elapsed) && h('div', null, uiText('用时 {0}', 'Elapsed: {0}', duration(elapsed))),
         progress.summary && h('div', { 'data-field': 'summary' }, progress.summary)));
     }
 
@@ -1697,18 +1737,23 @@ window.__ModuleLoader__.load({
     };
 
     const executionLabels = {
-      'waiting-workspace-write': '等待工作区写入',
-      'waiting-model': '等待模型响应', 'receiving-model': '正在接收模型输出',
-      'receiving-reasoning': '正在接收推理', 'receiving-text': '正在接收回复正文', 'receiving-tool': '正在接收工具调用参数',
-      'retrying-model': '等待模型重试', compacting: '正在压缩上下文', stopping: '正在停止任务',
-      continuing: '正在接续会话',
+      get 'waiting-workspace-write'() { return uiText('等待工作区写入', 'Waiting for workspace write access'); },
+      get 'waiting-model'() { return uiText('等待模型响应', 'Waiting for model response'); },
+      get 'receiving-model'() { return uiText('正在接收模型输出', 'Receiving model output'); },
+      get 'receiving-reasoning'() { return uiText('正在接收推理', 'Receiving reasoning'); },
+      get 'receiving-text'() { return uiText('正在接收回复正文', 'Receiving response text'); },
+      get 'receiving-tool'() { return uiText('正在接收工具调用参数', 'Receiving tool arguments'); },
+      get 'retrying-model'() { return uiText('等待模型重试', 'Waiting to retry'); },
+      get compacting() { return uiText('正在压缩上下文', 'Compacting context'); },
+      get stopping() { return uiText('正在停止任务', 'Stopping task'); },
+      get continuing() { return uiText('正在接续会话', 'Resuming chat'); },
     };
 
     function executionLabel(task) {
       const stage = task.execution?.stage;
       if ((stage === 'stopping' || stage === 'continuing') && isActive(task)) return executionLabels[stage];
       if (taskPhase(task) !== 'running') return undefined;
-      if (task.toolRunning ?? task.activity?.some(entry => entry.state === 'running')) return '正在调用工具';
+      if (task.toolRunning ?? task.activity?.some(entry => entry.state === 'running')) return uiText('正在调用工具', 'Using tool');
       return Object.hasOwn(executionLabels, stage) ? executionLabels[stage] : undefined;
     }
 
@@ -1717,17 +1762,17 @@ window.__ModuleLoader__.load({
       if (taskPhase(task) === 'running' && stage !== 'stopping' && stage !== 'continuing') {
         if (stage === 'retrying-model') return executionLabels[stage];
         const progress = task.subagentProgress;
-        if (progress?.phase === 'waiting' && progress.running > 0) return `等待子 Agent · 还有 ${progress.running} 个在执行`;
-        if (progress?.phase === 'summarizing') return '正在汇总结果';
+        if (progress?.phase === 'waiting' && progress.running > 0) return uiText('等待子 Agent · 还有 {0} 个在执行', 'Waiting for subagents · {0} running', progress.running);
+        if (progress?.phase === 'summarizing') return uiText('正在汇总结果', 'Summarizing results');
       }
       return executionLabel(task);
     }
 
     function duration(seconds) {
-      if (seconds < 60) return `${seconds} 秒`;
+      if (seconds < 60) return uiText('{0} 秒', '{0}s', seconds);
       const minutes = Math.floor(seconds / 60);
-      if (minutes < 60) return `${minutes} 分 ${seconds % 60} 秒`;
-      return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+      if (minutes < 60) return uiText('{0} 分 {1} 秒', '{0}m {1}s', minutes, seconds % 60);
+      return uiText('{0} 小时 {1} 分', '{0}h {1}m', Math.floor(minutes / 60), minutes % 60);
     }
 
     function TaskStatusSymbol({ phase }) {
@@ -1738,13 +1783,14 @@ window.__ModuleLoader__.load({
     }
 
     function WorkerApprovalCard({ approval, sessionId, renderFactorySlot }) {
+      useUiLocale();
       const [error, setError] = useState('');
       async function decide(decision) {
         setError('');
         try {
           await update(`/approvals/${encodeURIComponent(approval.id)}`, 'POST', { decision, conversationId: sessionId }, sessionId);
         } catch (failure) {
-          setError(failure.message || '提交审批失败，请重试。');
+          setError(failure.message || uiText('提交审批失败，请重试。', 'Could not submit approval. Try again.'));
           void refreshConversationSnapshot(sessionId);
           throw failure;
         }
@@ -1758,27 +1804,30 @@ window.__ModuleLoader__.load({
       const terminal = approval.tool === 'WorkspaceCommand';
       const windowsDiagnosis = approval.tool === 'WindowsSandboxDiagnosis';
       const webAction = sidebarBrowser && {
-        read: '查看网页', screenshot: '截取网页', click: '点击网页控件', fill: '填写网页控件', press: '在网页按键',
+        read: uiText('查看网页', 'read the page'), screenshot: uiText('截取网页', 'capture a screenshot'), click: uiText('点击网页控件', 'click a page control'), fill: uiText('填写网页控件', 'fill in a field'), press: uiText('在网页按键', 'press a key on the page'),
       }[approval.browserAction];
-      const action = windowsDiagnosis ? '检查并修复 Windows 目录权限' : terminal ? '在沙箱外运行这条命令' : windowScreenshot ? '截取测试窗口' : playwright ? '在后台验收项目网页' : browserCheck ? '运行浏览器验收'
-        : sidebarBrowser ? webAction : approval.overwrite ? '覆盖已有文件' : approvalActions[approval.tool] ?? approval.tool;
+      const action = windowsDiagnosis ? uiText('检查并修复 Windows 目录权限', 'check and repair Windows folder permissions') : terminal ? uiText('在沙箱外运行这条命令', 'run this command outside the sandbox') : windowScreenshot ? uiText('截取测试窗口', 'capture the test window') : playwright ? uiText('在后台验收项目网页', 'check the project website in the background') : browserCheck ? uiText('运行浏览器验收', 'run browser checks')
+        : sidebarBrowser ? webAction : approval.overwrite ? uiText('覆盖已有文件', 'overwrite an existing file') : approvalActions[approval.tool] ?? approval.tool;
       return h('section', {
-        className: 'workpai-worker-approval', 'data-worker-approval-id': approval.id, 'aria-label': 'Worker 权限审批',
+        className: 'workpai-worker-approval', 'data-worker-approval-id': approval.id, 'aria-label': uiText('Worker 权限审批', 'Worker approval'),
       },
       renderFactorySlot('conversation.approval.card', {
         requestKey: approval.id,
         subject: { name: approval.workerName },
-        title: `允许 Worker ${action}？`,
+        title: uiText('允许 Worker {0}？', 'Allow the Worker to {0}?', action),
         description: windowsDiagnosis
-          ? `检查目标 ${approval.path}\n可修改范围 ${approval.scope}\n脚本可能为当前 Windows 用户补充目录控制权限，也可能移除造成冲突的应用访问条目。改动前会保存恢复记录。`
+          ? uiText('检查目标 {0}\n可修改范围 {1}\n脚本可能为当前 Windows 用户补充目录控制权限，也可能移除造成冲突的应用访问条目。改动前会保存恢复记录。',
+            'Target: {0}\nAllowed scope: {1}\nThe script may grant the current Windows user folder access or remove conflicting app permissions. A recovery record will be saved before changes.', approval.path, approval.scope)
           : terminal
-          ? `工作目录 ${approval.path}\n${approval.justification}\n本次命令以当前系统用户权限运行。\n\n${approval.command}` : browserCheck
-          ? `${approval.path} · ${approval.widths.join('、')} px · 检查布局并保存截图`
+          ? uiText('工作目录 {0}\n{1}\n本次命令以当前系统用户权限运行。\n\n{2}',
+            'Working directory: {0}\n{1}\nThis command runs with the current user’s permissions.\n\n{2}', approval.path, approval.justification, approval.command) : browserCheck
+          ? uiText('{0} · {1} px · 检查布局并保存截图', '{0} · {1} px · Check layout and save screenshot', approval.path, approval.widths.join(uiText('、', ', ')))
           : windowScreenshot ? `${approval.path} · ${region
-            ? `${region.anchor === 'top-right' ? '右上角' : '左上角'}偏移 (${region.x}, ${region.y}) · ${region.width} × ${region.height} px` : '整个窗口'}`
-          : playwright ? [approval.path, approval.viewports.map(({ width, height }) => `${width} × ${height}`).join('、') + ' px',
-            approval.stepCount ? `每个视口执行 ${approval.stepCount} 步交互` : '检查页面布局', approval.screenshot?.target ? '截取指定元素'
-              : approval.screenshot?.region ? `截取 ${approval.screenshot.region.width} × ${approval.screenshot.region.height} px 区域` : approval.screenshot && '保存截图'].filter(Boolean).join(' · ')
+            ? uiText('{0}偏移 ({1}, {2}) · {3} × {4} px',
+              '{0} offset ({1}, {2}) · {3} × {4} px', region.anchor === 'top-right' ? uiText('右上角', 'Top right') : uiText('左上角', 'Top left'), region.x, region.y, region.width, region.height) : uiText('整个窗口', 'Entire window')}`
+          : playwright ? [approval.path, approval.viewports.map(({ width, height }) => `${width} × ${height}`).join(uiText('、', ', ')) + ' px',
+            approval.stepCount ? uiText('每个视口执行 {0} 步交互', '{0} steps per viewport', approval.stepCount) : uiText('检查页面布局', 'Check page layout'), approval.screenshot?.target ? uiText('截取指定元素', 'Capture selected element')
+              : approval.screenshot?.region ? uiText('截取 {0} × {1} px 区域', 'Capture {0} × {1} px region', approval.screenshot.region.width, approval.screenshot.region.height) : approval.screenshot && uiText('保存截图', 'Save screenshot')].filter(Boolean).join(' · ')
           : sidebarBrowser ? [approval.path, approval.browserTitle, approval.browserLabel, approval.preview].filter(Boolean).join(' · ')
           : approval.path,
         canAnswer: () => true,
@@ -1824,14 +1873,14 @@ window.__ModuleLoader__.load({
       });
 
       return h('section', {
-        className: 'workpai-worker-question', 'data-worker-question-id': question.id, 'aria-label': `${question.workerName}的问题`,
+        className: 'workpai-worker-question', 'data-worker-question-id': question.id, 'aria-label': uiText('{0}的问题', 'Questions from {0}', question.workerName),
       }, question.projectInstructionsPatch && h('details', { className: 'workpai-project-instructions-review', open: true },
-        h('summary', null, '项目约定变更'),
+        h('summary', null, uiText('项目约定变更', 'Project instruction changes')),
         h('pre', null, question.projectInstructionsPatch)),
         NativeQuestion ? h(NativeQuestion, { ...adapter, t })
         : h('div', { className: 'workpai-worker-question-unavailable' },
-          h('p', { role: 'status' }, '原生问答卡暂时无法加载。'),
-          h(Button, { variant: 'outline', size: 'sm', disabled: pending, onClick: () => void run(adapter.matched.dismiss) }, '放弃整组问题'),
+          h('p', { role: 'status' }, uiText('原生问答卡暂时无法加载。', 'The question card is temporarily unavailable.')),
+          h(Button, { variant: 'outline', size: 'sm', disabled: pending, onClick: () => void run(adapter.matched.dismiss) }, uiText('放弃整组问题', 'Dismiss all questions')),
           h(ErrorMessage, null, error)));
     }
 
@@ -1852,6 +1901,7 @@ window.__ModuleLoader__.load({
     }
 
     function GroupWorkerInteractionDock({ sessionId, directProject, WorkerQuestionCard, renderFactorySlot }) {
+      useUiLocale();
       const { data } = useConversationSnapshot(sessionId);
       const store = conversationStore(sessionId);
       const anchored = useSyncExternalStore(store.subscribe, store.interactionAnchors);
@@ -1863,7 +1913,7 @@ window.__ModuleLoader__.load({
       const approvals = requests('approvals', 'workerApprovals');
       const questions = requests('questions', 'workerQuestions');
       if (approvals.length === 0 && questions.length === 0) return null;
-      return h('section', { className: 'workpai-worker-interaction-dock', 'aria-label': '等待处理' },
+      return h('section', { className: 'workpai-worker-interaction-dock', 'aria-label': uiText('等待处理', 'Pending') },
         ...approvals.map(approval => h(WorkerApprovalCard, { key: approval.id, approval, sessionId, renderFactorySlot })),
         ...questions.map(question => h('div', { key: question.id },
           !directProject && h('div', { className: 'workpai-worker-interaction-author' }, question.workerName),
@@ -1888,13 +1938,14 @@ window.__ModuleLoader__.load({
 
     function WorkerTaskRow({ task, current, taskId, sessionId, prompt, title, lookupError,
       jumpToTask, WorkerQuestionCard, renderFactorySlot }) {
+      useUiLocale();
       const phase = taskPhase(task);
       const active = isActive(task);
       const approvals = groupTaskInteractions(task, 'approvals');
       const questions = groupTaskInteractions(task, 'questions');
-      const liveStage = approvals.length ? '等待权限确认' : questions.length ? '等待用户回答' : groupTaskExecutionLabel(task);
+      const liveStage = approvals.length ? uiText('等待权限确认', 'Waiting for approval') : questions.length ? uiText('等待用户回答', 'Waiting for your answer') : groupTaskExecutionLabel(task);
       const label = liveStage ?? statusLabel(task);
-      const taskTitle = task.title || title || '任务';
+      const taskTitle = task.title || title || uiText('任务', 'Task');
       const { pending, error, run } = useAction();
 
       const card = h('details', {
@@ -1919,10 +1970,10 @@ window.__ModuleLoader__.load({
             current && active && h('button', {
               type: 'button', disabled: pending,
               onClick: () => void run(() => update(`${taskPath(taskId)}/cancel`, 'POST', undefined, sessionId)),
-            }, '取消任务'),
+            }, uiText('取消任务', 'Cancel task')),
             h(TaskJumpButton, {
               className: 'workpai-worker-task-conversation-link', sessionId, taskId, jumpToTask,
-            }, '查看执行记录'),
+            }, uiText('查看执行记录', 'View execution history')),
           ),
         ),
       );
@@ -1949,7 +2000,7 @@ window.__ModuleLoader__.load({
                   return h(Fragment, null,
                     h(Button, { type: 'button', size: 'sm', 'aria-expanded': project.assistantOpen,
                       'data-project-assistant-toggle': '', onClick: project.assistantOpen ? project.closeAssistant
-                        : project.openAssistant }, '项目助手'),
+                        : project.openAssistant }, uiText('项目助手', 'Project assistant')),
                     h(WorktreeReviewButton, { useProjection: props.useProjection }),
                     project.owner && h(props.SessionProvider, { session: project.owner }, props.renderSlot(name, owner, options)));
                 }
@@ -1962,10 +2013,11 @@ window.__ModuleLoader__.load({
     }
 
     function WorktreeReviewButton({ useProjection }) {
+      useUiLocale();
       const project = useContext(DirectProjectContext);
       const worktree = useProjection('workPaiWorktreeDirectory');
       if (!project || !worktree) return null;
-      return h(Button, { type: 'button', size: 'sm', onClick: project.openWorktreeReview, 'data-worktree-review': '' }, '审阅改动');
+      return h(Button, { type: 'button', size: 'sm', onClick: project.openWorktreeReview, 'data-worktree-review': '' }, uiText('审阅改动', 'Review changes'));
     }
 
     function WorktreeReview({ sessionId, onClose }) {
@@ -1991,38 +2043,39 @@ window.__ModuleLoader__.load({
         if (!response.ok) throw new Error(value.error);
         setResult(value);
       }
-      return h(Modal, { open: true, title: '审阅工作树改动', closeLabel: '关闭',
-        description: preview ? `目标分支 ${preview.target} · 应用后在项目目录保留为本地改动` : undefined,
+      return h(Modal, { open: true, title: uiText('审阅工作树改动', 'Review worktree changes'), closeLabel: uiText('关闭', 'Close'),
+        description: preview ? uiText('目标分支 {0} · 应用后在项目目录保留为本地改动', 'Target branch: {0} · Applied changes will remain local in the project folder', preview.target) : undefined,
         onClose: () => { if (!pending) onClose(); },
         footer: h(Fragment, null,
-          h(Button, { variant: 'outline', disabled: pending, onClick: onClose }, result ? '完成' : '关闭'),
+          h(Button, { variant: 'outline', disabled: pending, onClick: onClose }, result ? uiText('完成', 'Done') : uiText('关闭', 'Close')),
           (loadError || (error && !pending)) && h(Button, { variant: 'outline', onClick: () => {
             setLoadError(''); setPreview(null); void run(async () => reload(value => value + 1));
-          } }, '重新审阅'),
+          } }, uiText('重新审阅', 'Review again')),
           preview?.diff && !result && !error && h(Button, { variant: 'primary', disabled: pending,
-            onClick: () => void run(applyChanges) }, pending ? '正在应用…' : '应用到项目')) },
+            onClick: () => void run(applyChanges) }, pending ? uiText('正在应用…', 'Applying…') : uiText('应用到项目', 'Apply to project'))) },
       h(ErrorMessage, null, error || loadError),
       result ? h('p', { role: 'status' }, result.verificationQueued
-        ? '已应用到项目，整体验证已交给原会话。'
-        : '已应用到项目。')
+        ? uiText('已应用到项目，整体验证已交给原会话。', 'Applied to project. The original chat will handle verification.')
+        : uiText('已应用到项目。', 'Applied to project.'))
         : preview ? preview.diff ? h('pre', { className: 'workpai-worktree-diff', tabIndex: 0 }, preview.diff)
-          : h('p', { role: 'status' }, '没有待应用的改动。')
-        : !loadError && h('p', { role: 'status' }, '正在读取改动…'));
+          : h('p', { role: 'status' }, uiText('没有待应用的改动。', 'No changes to apply.'))
+        : !loadError && h('p', { role: 'status' }, uiText('正在读取改动…', 'Loading changes…')));
     }
 
     function WorkerConversationContent({ renderFactorySlot }) {
       return renderFactorySlot('conversation.content', { variant: 'embedded', phase: 'active', hero: false });
     }
 
-    function ToolImageResult({ phase, block, useDisclosure, loadImage, renderFactorySlot, emptyTitle = '截取应用窗口', hideSuccessfulDetails = false }) {
+    function ToolImageResult({ phase, block, useDisclosure, loadImage, renderFactorySlot, emptyTitle = uiText('截取应用窗口', 'Capture app window'), hideSuccessfulDetails = false }) {
+      useUiLocale();
       const { expanded, toggle } = useDisclosure();
       const content = phase === 'result' ? block.content ?? [] : [];
       const images = content.filter(part => part.type === 'image').map(({ attachment }) => ({ attachment }));
       const text = content.find(part => part.type === 'text')?.text;
       const imageCount = images.length;
-      const title = imageCount ? `${block.meta?.workPaiImagesOnlySaved ? '已保存' : '已查看'} ${imageCount} 张图像`
+      const title = imageCount ? uiText('{0} {1} 张图像', '{0} {1} images', block.meta?.workPaiImagesOnlySaved ? uiText('已保存', 'Saved') : uiText('已查看', 'Viewed'), imageCount)
         : emptyTitle;
-      const status = phase !== 'result' ? '进行中' : block.isError ? '失败' : '已完成';
+      const status = phase !== 'result' ? uiText('进行中', 'In progress') : block.isError ? uiText('失败', 'Failed') : uiText('已完成', 'Completed');
       return h('div', { className: 'workpai-desktop-step' },
         h('button', { type: 'button', className: 'workpai-desktop-step-toggle', 'aria-expanded': expanded,
           disabled: phase !== 'result', onClick: toggle },
@@ -2058,14 +2111,14 @@ window.__ModuleLoader__.load({
           try {
             const result = await request(`${path}/native`, 'POST', {}, signal);
             signal.throwIfAborted();
-            if (typeof result?.sessionId !== 'string' || !result.sessionId) throw new Error('会话未登记。');
+            if (typeof result?.sessionId !== 'string' || !result.sessionId) throw new Error(uiText('会话未登记。', 'Chat not registered.'));
             const target = projectRecord ? result.sessionId
               : { parentSessionId: sessionId, childSessionId: result.sessionId, mode: 'continuable' };
             retained = sessions.retain(target, { source: 'sidebarChat', signal });
             const { session } = await retained.ready;
             signal.throwIfAborted();
             const { openState, openError } = session.getSnapshot();
-            if (openState === 'error') throw new Error(openError?.message || '无法打开会话历史。');
+            if (openState === 'error') throw new Error(openError?.message || uiText('无法打开会话历史。', 'Could not open chat history.'));
             setReference(retained);
           } catch (error) {
             if (!signal.aborted) onFailure(error);
@@ -2136,13 +2189,13 @@ window.__ModuleLoader__.load({
         const { draftRev, occurrences } = input.state.getSnapshot();
         if (!occurrences.some(item => item.source === trial.source && item.ref === trial.ref)
           && !input.insertReference(trial, { start: 0, end: 0, draftRev })) {
-          input.notify('error', '当前草稿正在处理，请稍后再试。');
+          input.notify('error', uiText('当前草稿正在处理，请稍后再试。', 'This draft is being processed. Try again later.'));
           return;
         }
         input.focus();
       }, [conversation, projectTrials, sessionId, reference]);
       if (error) return h('div', { className: 'workpai-worker-notice', role: 'alert' },
-        error.message, h(Button, { onClick: retry }, '重试'));
+        error.message, h(Button, { onClick: retry }, uiText('重试', 'Retry')));
       if (!reference) return null;
       const views = uiConversation.binding(reference.binding).snapshot;
       return h('div', { className: 'workpai-direct-project-chat', 'data-project-session': sessionId,
@@ -2172,13 +2225,13 @@ window.__ModuleLoader__.load({
         });
         return () => cancelAnimationFrame(frame);
       }, [source]);
-      return h(Modal, { open: true, title: '来源会话历史', closeLabel: '返回当前对话', onClose: () => historicalMemorySource.set(null) },
+      return h(Modal, { open: true, title: uiText('来源会话历史', 'Source chat history'), closeLabel: uiText('返回当前对话', 'Back to current chat'), onClose: () => historicalMemorySource.set(null) },
         h('div', { className: 'workpai-memory-history-window' }, source.context.map(turn => h('section', { key: turn.id },
           turn.messages.map(row => {
             const selected = row.id === source.messageId;
             return h('article', { key: row.id, ref: selected ? target : null, tabIndex: selected ? -1 : undefined,
               'data-memory-source-target': selected || undefined },
-            h('small', null, row.role === 'user' ? '我' : 'Worker'),
+            h('small', null, row.role === 'user' ? uiText('我', 'Me') : 'Worker'),
             h('p', { className: 'workpai-memory-text' }, row.text));
           })))));
     }
@@ -2217,7 +2270,7 @@ window.__ModuleLoader__.load({
 
     function TaskQuestionReferences({ node }) {
       const locate = useContext(TaskReferenceContext);
-      return locate && h('ul', { className: 'workpai-task-answer-references', 'aria-label': '引用任务' },
+      return locate && h('ul', { className: 'workpai-task-answer-references', 'aria-label': uiText('引用任务', 'Referenced tasks') },
         node.data.map(item => h('li', { key: item.id },
           h(Button, { type: 'button', size: 'sm', onClick: () => locate(item.id) }, item.title))));
     }
@@ -2226,8 +2279,8 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(null);
       const path = `/projects/${encodeURIComponent(workspaceId)}/assistant`;
       const reference = useNativeChildChat(sessions, undefined, path, setError, true);
-      if (error) return h(ErrorMessage, null, error.message || '无法打开项目助手。');
-      if (!reference) return h('p', { role: 'status' }, '正在打开项目助手…');
+      if (error) return h(ErrorMessage, null, error.message || uiText('无法打开项目助手。', 'Could not open the project assistant.'));
+      if (!reference) return h('p', { role: 'status' }, uiText('正在打开项目助手…', 'Opening project assistant…'));
       return h('div', { className: 'workpai-worker-native workpai-native-task-chat', 'data-task-question-session': reference.sessionId },
         h(WorkerChatBoundary, { onFailure: setError },
           h(TaskReferenceContext.Provider, { value: locate },
@@ -2237,7 +2290,7 @@ window.__ModuleLoader__.load({
     function ConversationSidePane({ area, shown = true, drawer, label, className, onClose, children }) {
       return h(Fragment, null,
         shown && drawer && h('button', { className: 'workpai-worker-backdrop', type: 'button',
-          'aria-label': '返回主会话', tabIndex: -1, onClick: onClose }),
+          'aria-label': uiText('返回主会话', 'Back to main chat'), tabIndex: -1, onClick: onClose }),
         h('aside', { ref: area, className: `workpai-worker-pane${className ? ` ${className}` : ''}`,
           'data-workpai-worker-pane': '', hidden: !shown, 'aria-label': label,
           onKeyDown(event) {
@@ -2255,31 +2308,32 @@ window.__ModuleLoader__.load({
       const [confirmClear, setConfirmClear] = useState(false);
       const clear = useAction();
       return h(Fragment, null,
-        h(ConversationSidePane, { drawer, label: '项目助手侧栏', className: 'workpai-project-assistant', onClose },
+        h(ConversationSidePane, { drawer, label: uiText('项目助手侧栏', 'Project assistant sidebar'), className: 'workpai-project-assistant', onClose },
           h(ProjectAssistantHeader, { onClose, onClear: () => setConfirmClear(true) }),
           h(ProjectAssistantChat, { key: revision, workspaceId, sessions, SessionProvider, renderFactorySlot, locate })),
-        h(Modal, { open: confirmClear, title: '清空项目助手对话？', closeLabel: '关闭', tone: 'warning',
-          description: '将删除此工作区的问答记录。',
+        h(Modal, { open: confirmClear, title: uiText('清空项目助手对话？', 'Clear project assistant chat?'), closeLabel: uiText('关闭', 'Close'), tone: 'warning',
+          description: uiText('将删除此工作区的问答记录。', 'This deletes the Q&A history for this workspace.'),
           onClose: () => { if (!clear.pending) setConfirmClear(false); },
           footer: h(Fragment, null,
-            h(Button, { variant: 'outline', disabled: clear.pending, 'data-modal-autofocus': '', onClick: () => setConfirmClear(false) }, '取消'),
+            h(Button, { variant: 'outline', disabled: clear.pending, 'data-modal-autofocus': '', onClick: () => setConfirmClear(false) }, uiText('取消', 'Cancel')),
             h(Button, { variant: 'primary', disabled: clear.pending, onClick: () => void clear.run(async () => {
               await request(`/projects/${encodeURIComponent(workspaceId)}/assistant/native`, 'DELETE');
               setRevision(value => value + 1);
               setConfirmClear(false);
-            }) }, '清空对话')) }, h(ErrorMessage, null, clear.error)));
+            }) }, uiText('清空对话', 'Clear chat'))) }, h(ErrorMessage, null, clear.error)));
     }
 
     function ProjectAssistantHeader({ onClose, onClear }) {
+      useUiLocale();
       const [menuOpen, setMenuOpen] = useState(false);
-      return h('header', { className: 'workpai-task-ask-header' }, h('strong', null, '项目助手'),
+      return h('header', { className: 'workpai-task-ask-header' }, h('strong', null, uiText('项目助手', 'Project assistant')),
         h(Menu, { open: menuOpen, align: 'end', portal: true, autoFocus: true,
-          items: [{ id: 'clear', label: '清空对话', danger: true, icon: h(IconTrashOutlineRegular, { 'aria-hidden': true }) }],
+          items: [{ id: 'clear', label: uiText('清空对话', 'Clear chat'), danger: true, icon: h(IconTrashOutlineRegular, { 'aria-hidden': true }) }],
           onClose: () => setMenuOpen(false), onSelect: () => { setMenuOpen(false); onClear(); },
-          anchor: h('button', { type: 'button', className: 'workpai-session-workers-trigger', 'aria-label': '项目助手菜单',
+          anchor: h('button', { type: 'button', className: 'workpai-session-workers-trigger', 'aria-label': uiText('项目助手菜单', 'Project assistant menu'),
             'aria-haspopup': 'menu', 'aria-expanded': menuOpen, onClick: () => setMenuOpen(!menuOpen) },
           h(IconEllipsisOutlineRegular, { size: 16, 'aria-hidden': true })) }),
-        h('button', { type: 'button', className: 'workpai-session-workers-trigger', 'aria-label': '收起项目助手侧栏', onClick: onClose },
+        h('button', { type: 'button', className: 'workpai-session-workers-trigger', 'aria-label': uiText('收起项目助手侧栏', 'Collapse project assistant sidebar'), onClick: onClose },
           h(IconCloseOutlineRegular, { size: 16, 'aria-hidden': true })));
     }
 
@@ -2331,11 +2385,11 @@ window.__ModuleLoader__.load({
             'data-read-only': historic || pending ? '' : undefined,
             style: { '--workpai-assistant-name': JSON.stringify(window.workPaiGlobalRouterName) } },
           historic && h('div', { className: 'workpai-global-history-banner' },
-            h('span', null, '与 Marina 的早期对话 · 只读'),
+            h('span', null, uiText('与 Marina 的早期对话 · 只读', 'Earlier chat with Marina · Read-only')),
             h(Button, { variant: 'outline', size: 'sm', disabled: !state || state.pending, onClick: () => {
               ctx.uiWorkspace.openSession(state.sessionId);
-            } }, '返回 Marina')),
-          pending && h('p', { className: 'workpai-global-history-banner', role: 'status' }, '正在切换 Marina 的聊天上下文…'),
+            } }, uiText('返回 Marina', 'Back to Marina'))),
+          pending && h('p', { className: 'workpai-global-history-banner', role: 'status' }, uiText('正在切换 Marina 的聊天上下文…', 'Switching Marina’s chat context…')),
           children));
       }
 
@@ -2397,13 +2451,13 @@ window.__ModuleLoader__.load({
             ? workerId ? h(DirectProjectConversation, { key: id, sessions: ctx.sessions, conversation: ctx.conversation,
               uiConversation: ctx.uiConversation, MainPanel: original, props, sessionId: id, workerId, projectTrials,
               assistant: { assistantOpen, openAssistant, closeAssistant: collapseAssistant, workspaceId, workspaceTitle: data.workspace?.title ?? workspace?.title } })
-              : h('p', { role: 'alert', className: 'workpai-worker-notice' }, '项目工作区当前不可用。')
+              : h('p', { role: 'alert', className: 'workpai-worker-notice' }, uiText('项目工作区当前不可用。', 'Project workspace unavailable.'))
             : h(original, id && !isGlobalChat(id) && !loaded ? {
               ...props,
               renderFactorySlot(name, ...args) {
                 if (name !== 'conversation.content') return props.renderFactorySlot(name, ...args);
                 return error ? h('div', { className: 'workpai-worker-notice', role: 'alert' },
-                  error, h(Button, { onClick: () => void refreshConversationSnapshot(id) }, '重试'))
+                  error, h(Button, { onClick: () => void refreshConversationSnapshot(id) }, uiText('重试', 'Retry')))
                   : null;
               },
             } : props);
@@ -2414,7 +2468,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'workpai-conversation-main', inert: openPane && drawer ? '' : undefined }, mainChat),
           openPane && !drawer && h('div', {
             className: 'workpai-worker-divider', role: 'separator', tabIndex: 0, 'aria-orientation': 'vertical',
-            'aria-label': '调整主会话与项目助手侧栏宽度',
+            'aria-label': uiText('调整主会话与项目助手侧栏宽度', 'Resize chat and project assistant panes'),
             'aria-valuemin': minPane, 'aria-valuemax': maxPane, 'aria-valuenow': paneWidth,
             onPointerDown(event) {
               if (event.button !== 0 || drag.current) return;
@@ -2457,26 +2511,25 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'uiConversation', 'conversation', 'uiWorkspace', 'workspaces', 'sessions', 'sidebarRight', 'commandUi', 'inputTriggers', 'locale', 'remote', 'remote.session'],
       async apply(ctx) {
+        uiLocale = ctx.locale;
         if (new URLSearchParams(location.hash.slice(1)).has('screenVoiceNative')) return;
         globalThis.workPaiModelProviderOrder?.setLocaleResolver?.(copy => ctx.locale.resolveText(copy));
-        const { PermissionControl } = await require.async('./client.session-controls.js');
-        const catalog = await require.async('./client.catalog.js');
-        const { installComposerMenu } = await require.async('./client.composer-menu.js');
-        const { ConnectorPanel, registerConnectorReferences } = await require.async('./client.connectors.js');
+        const loadUi = path => require.async(path).then(create => create({ uiText, useUiLocale }));
+        const { PermissionControl } = await loadUi('./client.session-controls.js');
+        const catalog = await loadUi('./client.catalog.js');
+        const { installComposerMenu } = await loadUi('./client.composer-menu.js');
+        const { ConnectorPanel, registerConnectorReferences } = await loadUi('./client.connectors.js');
         const { MemoryPage, GlobalMemoryPage, MemoryStatusMonitor, MemoryTabStatus, MemoryToggle, MemorySettings, MemorySettingsBoundary } =
-          await require.async('./client.memory.js');
-        const { ProjectManagementToggle, ProjectTaskBoard } = await require.async('./client.project-tasks.js');
-        const WechatSettings = await require.async('./client.wechat.js')
+          await loadUi('./client.memory.js');
+        const { ProjectManagementToggle, ProjectTaskBoard } = await loadUi('./client.project-tasks.js');
+        const WechatSettings = await loadUi('./client.wechat.js')
           .then(module => module.WechatSettings)
           .catch(error => {
             console.error('WorkPai WeChat settings failed to load', error);
-            return () => h('p', { role: 'alert' }, '机器人设置暂时无法加载，请重启 WorkPai。');
+            return () => h('p', { role: 'alert' }, uiText('机器人设置暂时无法加载，请重启 WorkPai。', 'Could not load bot settings. Restart WorkPai.'));
           });
         const { About, Startup } = await require.async('./client.about.js');
-        const sendLanguage = () => window.officialDesktop?.settings?.('locale', ctx.locale.getSnapshot().active)
-          .catch(() => console.warn('Could not sync the WorkPai update language.'));
-        void sendLanguage();
-        const DiagnosticsSettings = await require.async('./client.diagnostics.js')
+        const DiagnosticsSettings = await loadUi('./client.diagnostics.js')
           .then(module => module.DiagnosticsSettings)
           .catch(error => {
             console.error('WorkPai diagnostics settings failed to load', error);
@@ -2550,7 +2603,7 @@ window.__ModuleLoader__.load({
                 body: JSON.stringify({ sessionId: project.sessionId, source }),
               });
               const result = await reply.json();
-              if (!reply.ok) throw new Error(result.error || '暂时无法打开来源。');
+              if (!reply.ok) throw new Error(result.error || uiText('暂时无法打开来源。', 'Could not open source.'));
               await openMemorySource(source, result);
             },
           });
@@ -2560,12 +2613,13 @@ window.__ModuleLoader__.load({
           return project?.workspaceId && h(MemoryTabStatus, { sessionId: project.sessionId, workspaceId: project.workspaceId });
         }
         function WorkerPermissionControl({ sessionId, workerId, access, disabled }) {
+          useUiLocale();
           const { pending, error, run } = useAction();
           const basePath = `/conversations/${encodeURIComponent(sessionId)}`;
           return h('div', { className: 'workpai-worker-permission' },
             h(ErrorMessage, null, error),
             h(PermissionControl, {
-              label: 'Worker 权限', access, disabled: disabled || pending,
+              label: uiText('Worker 权限', 'Worker permissions'), access, disabled: disabled || pending,
               onSelect(next) {
                 if (next !== access) void run(async () => {
                   await request(`${basePath}/${encodeURIComponent(workerId)}`, 'PATCH', { access: next });
@@ -2614,7 +2668,7 @@ window.__ModuleLoader__.load({
             if (signal.aborted || String(ctx.sidebarRight.mounted.getSnapshot()) !== sessionId) return;
             const target = visibleTarget();
             const scroll = target?.closest('[data-conversation-scroll]');
-            if (!scroll) throw new Error('当前对话中找不到任务卡片。');
+            if (!scroll) throw new Error(uiText('当前对话中找不到任务卡片。', 'Task card not found in this chat.'));
             const focus = target.querySelector('summary') ?? target;
             focus.tabIndex = -1;
             focus.focus({ preventScroll: true });
@@ -2645,7 +2699,7 @@ window.__ModuleLoader__.load({
         const projectTrials = new Map();
         const disposeChatLayout = registerProjectChatLayout(ctx, jumpToTask, projectTrials);
         function trialWorkspace(workspaces) {
-          if (!workspaces.length) throw new Error('请先在侧栏添加一个项目文件夹，再试用。');
+          if (!workspaces.length) throw new Error(uiText('请先在侧栏添加一个项目文件夹，再试用。', 'Add a project folder in the sidebar first.'));
           const byPath = new Map(workspaces.map(workspace => [workspace.path, workspace]));
           const { byId, ids } = ctx.sessions.list.getSnapshot();
           const current = Object.values(byId).find(row => row.retainedBy?.mainView && byPath.has(row.cwd));
@@ -2674,7 +2728,6 @@ window.__ModuleLoader__.load({
           registerSkillTrials(ctx.inputTriggers),
           registerKnowledgePicker(ctx.inputTriggers),
           installComposerMenu(ctx, KnowledgeBookIcon),
-          ctx.locale.subscribe(() => queueMicrotask(sendLanguage)),
           ctx.slots.inject('settings.general.item', () => ctx.slots.register({
             name: 'settings.general.item', id: 'workpai-startup', order: 90,
           }, () => h(Startup, { ctx }))),
@@ -2686,19 +2739,19 @@ window.__ModuleLoader__.load({
             name: 'settings.general.item', id: 'workpai-general-title', order: -100, locale: 'settings',
           }, ({ t }) => h('h2', { className: 'workpai-general-title' }, t('general.nav')))),
           ctx.slots.inject('settings.section', () => ctx.slots.register({
-            name: 'settings.section', id: 'workpai-memory-settings', order: 40, label: () => '记忆',
+            name: 'settings.section', id: 'workpai-memory-settings', order: 40, label: () => uiText('记忆', 'Memory'),
           }, () => h(MemorySettingsBoundary, null, h(MemorySettings, { ctx })))),
           ctx.slots.inject('settings.section', () => ctx.slots.register({
-            name: 'settings.section', id: 'workpai-robots', order: 65, label: () => '机器人',
+            name: 'settings.section', id: 'workpai-robots', order: 65, label: () => uiText('机器人', 'Bots'),
           }, WechatSettings)),
           ctx.slots.inject('settings.section', () => ctx.slots.register({
-            name: 'settings.section', id: 'workpai-diagnostics', order: 990, label: () => '诊断',
+            name: 'settings.section', id: 'workpai-diagnostics', order: 990, label: () => uiText('诊断', 'Diagnostics'),
           }, DiagnosticsSettings)),
           // Project sessions already have the DSH catalog entry. Embedded subagents have no host catalog.
           ctx.commandUi.decorate({ ...compactWorker, available: ({ sessionId }) => isClaudeSession(sessionId) }),
           ctx.commandUi.register({
-            name: 'init-project', label: () => '初始化项目约定',
-            description: () => '检查项目并生成可审阅的约定和架构说明',
+            name: 'init-project', label: () => uiText('初始化项目约定', 'Initialize project instructions'),
+            description: () => uiText('检查项目并生成可审阅的约定和架构说明', 'Review the project and draft instructions and architecture notes for approval'),
             icon: IconChecklistOutlineRegular,
             available: ({ sessionId }) => isClaudeSession(sessionId),
             ui: { kind: 'action', run: ({ sessionId }) => {
@@ -2713,10 +2766,10 @@ window.__ModuleLoader__.load({
           scopeTaskView(ctx.slots, 'conversation.session.header'),
           scopeTaskView(ctx.slots, 'conversation.session'),
           ctx.slots.inject('conversation.view', () => ctx.slots.register({
-            name: 'conversation.view', id: projectTaskView, label: () => '任务', order: 12,
+            name: 'conversation.view', id: projectTaskView, label: () => uiText('任务', 'Tasks'), order: 12,
           }, WorkspaceTaskBoard)),
           ctx.slots.inject('conversation.view', () => ctx.slots.register({
-            name: 'conversation.view', id: memoryView, label: () => '记忆', order: 11,
+            name: 'conversation.view', id: memoryView, label: () => uiText('记忆', 'Memory'), order: 11,
           }, WorkspaceMemoryView)),
           ctx.slots.inject('workpai.memory.tab-status', () => ctx.slots.register({
             name: 'workpai.memory.tab-status', id: memoryView,
@@ -2742,30 +2795,30 @@ window.__ModuleLoader__.load({
           }, ToolImageResult)),
           ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
             name: 'tool.call.toolview', key: 'mcp__workpai_browser__check_local_page',
-          }, props => h(ToolImageResult, { ...props, emptyTitle: '本地网页检查', hideSuccessfulDetails: true }))),
+          }, props => h(ToolImageResult, { ...props, emptyTitle: uiText('本地网页检查', 'Local page check'), hideSuccessfulDetails: true }))),
           ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
             name: 'tool.call.toolview', key: 'mcp__workpai_playwright__check_site',
-          }, props => h(ToolImageResult, { ...props, emptyTitle: '后台网页验收', hideSuccessfulDetails: true }))),
+          }, props => h(ToolImageResult, { ...props, emptyTitle: uiText('后台网页验收', 'Background website check'), hideSuccessfulDetails: true }))),
           ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
             name: 'tool.call.toolview', key: 'mcp__workpai_playwright__capture_test_window',
-          }, props => h(ToolImageResult, { ...props, emptyTitle: '截取测试窗口', hideSuccessfulDetails: true }))),
+          }, props => h(ToolImageResult, { ...props, emptyTitle: uiText('截取测试窗口', 'Test window capture'), hideSuccessfulDetails: true }))),
           ctx.slots.inject('main', () => ctx.slots.register({
             name: 'main', key: marketPanelId, inject: () => ({ startTrial, catalog }),
           }, SkillMarket)),
           ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-            name: 'sidebar.panellist', id: marketPanelId, order: 21, label: '技能',
+            name: 'sidebar.panellist', id: marketPanelId, order: 21, label: () => uiText('技能', 'Skills'),
           }, ({ size }) => h(IconCordisPluginOutlineRegular, { size }))),
           ctx.slots.inject('main', () => ctx.slots.register({
             name: 'main', key: 'connectors', inject: () => ({ startTrial, catalog }),
           }, ConnectorPanel)),
           ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-            name: 'sidebar.panellist', id: 'connectors', order: 21.5, label: '连接器',
+            name: 'sidebar.panellist', id: 'connectors', order: 21.5, label: () => uiText('连接器', 'Connectors'),
           }, ({ size }) => h(IconLinkOutlineRegular, { size }))),
           ctx.slots.inject('main', () => ctx.slots.register({
             name: 'main', key: knowledgePanelId,
           }, KnowledgePage)),
           ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-            name: 'sidebar.panellist', id: knowledgePanelId, order: 22, label: '知识库',
+            name: 'sidebar.panellist', id: knowledgePanelId, order: 22, label: () => uiText('知识库', 'Knowledge base'),
           }, KnowledgeBookIcon)),
           ctx.slots.inject('conversation.input.permission', () => ctx.slots.register({
             name: 'conversation.input.permission', inject: sessionId => ({ sessionId }),

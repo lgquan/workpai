@@ -2,6 +2,14 @@ window.__ModuleLoader__.load({
   id: 'brand',
   factory: require => {
     const { createElement: h, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } = require('react');
+    let uiLocale;
+    const subscribeLanguage = notify => uiLocale.subscribe(notify);
+    const currentLanguage = () => uiLocale.getSnapshot().active;
+    const useUiLocale = () => useSyncExternalStore(subscribeLanguage, currentLanguage);
+    function uiText(zh, en, ...values) {
+      const text = uiLocale.resolveText({ zh, en });
+      return values.length ? text.replace(/\{(\d+)\}/gu, (_, index) => String(values[Number(index)])) : text;
+    }
     const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
     const { Button, IconBranchOutlineRegular, IconCloseOutlineRegular, IconEditOutlineRegular, IconFolderOpenOutlineRegular, IconGlobeOutlineRegular, IconListPenOutlineRegular, IconNewChatOutlineRegular, IconPanelLeftOutlineRegular,
       IconSearchOutlineRegular, IconTrashOutlineRegular, IconUploadOutlineRegular, IconUserOutlineRegular, LinkIconMedium, Modal, Tooltip } = require('@deepseek-ai/dsh-client-ui-primitives');
@@ -12,8 +20,8 @@ window.__ModuleLoader__.load({
     const profileSection = { id: 'workpai-personal-profile', order: 5 };
     const profilePath = '/api/personal-profile';
     const uploadTypes = 'image/png,image/jpeg,image/webp';
-    const avatarDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
-    const feedbackTitle = '反馈';
+    const avatarDate = { zh: new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }), en: new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short' }) };
+    const feedbackTitle = () => uiText('反馈', 'Feedback');
     const feedbackEmail = 'workpai@qq.com';
     const feedbackRepository = 'lgquan/workpai';
     const feedbackGitHub = `https://github.com/${feedbackRepository}`;
@@ -39,6 +47,7 @@ window.__ModuleLoader__.load({
     }
 
     function SidebarGuideSearch({ sessionId, useTabInfo, searchFiles }) {
+      useUiLocale();
       const { tab } = useTabInfo();
       const { actions } = tab;
       const [value, setValue] = useState('');
@@ -118,14 +127,14 @@ window.__ModuleLoader__.load({
 
       const term = query.toLowerCase();
       const suggestions = [
-        ...(address ? [{ id: 'address', icon: IconGlobeOutlineRegular, title: '打开网址', detail: address, url: address }] : []),
+        ...(address ? [{ id: 'address', icon: IconGlobeOutlineRegular, title: uiText('打开网址', 'Open URL'), detail: address, url: address }] : []),
         ...files.map(({ path }) => ({ id: `file:${path}`, icon: IconFolderOpenOutlineRegular, title: path, path })),
         ...history.filter(({ title, url }) => url !== address && (!term || title.toLowerCase().includes(term) || url.toLowerCase().includes(term)))
           .slice(0, 8).map(({ title, url }) => ({
             id: `history:${url}`, icon: IconGlobeOutlineRegular, title: title || url, detail: title ? url.replace(/^https?:\/\//u, '') : '',
             url, history: true,
           })),
-        ...(query && !address ? [{ id: 'web-search', icon: IconSearchOutlineRegular, title: `用 Bing 搜索「${query}」`, url: bingSearchUrl(query) }] : []),
+        ...(query && !address ? [{ id: 'web-search', icon: IconSearchOutlineRegular, title: uiText('用 Bing 搜索「{0}」', 'Search Bing for “{0}”', query), url: bingSearchUrl(query) }] : []),
       ];
       const selectedIndex = suggestions.findIndex(item => item.id === selected);
       const showResults = expanded && (suggestions.length > 0 || result?.error || historyError);
@@ -165,7 +174,7 @@ window.__ModuleLoader__.load({
           'aria-expanded': Boolean(showResults), 'aria-controls': showResults ? resultsId : undefined,
           'aria-activedescendant': showResults && selectedIndex >= 0 ? `${resultsId}-${selectedIndex}` : undefined,
           value, autoComplete: 'off', spellCheck: false, maxLength: 16384,
-          placeholder: '搜索文件或输入 URL', 'aria-label': '搜索文件或输入 URL',
+          placeholder: uiText('搜索文件或输入 URL', 'Search files or enter a URL'), 'aria-label': uiText('搜索文件或输入 URL', 'Search files or enter a URL'),
           onFocus: () => setExpanded(true),
           onClick: () => setExpanded(true),
           onChange: event => {
@@ -209,10 +218,10 @@ window.__ModuleLoader__.load({
         }),
         cleared && h('span', { className: 'workpai-guide-search-clearing', 'aria-hidden': true,
           onAnimationEnd: () => setCleared('') }, cleared),
-        value && h('button', { type: 'button', className: 'workpai-guide-search-clear', 'aria-label': '清空搜索', onClick: clear },
+        value && h('button', { type: 'button', className: 'workpai-guide-search-clear', 'aria-label': uiText('清空搜索', 'Clear search'), onClick: clear },
           h(IconCloseOutlineRegular, { size: 15, 'aria-hidden': true }))),
       showResults && h('div', { className: 'workpai-guide-search-results' },
-        h('div', { id: resultsId, role: 'listbox', 'aria-label': '搜索建议' },
+        h('div', { id: resultsId, role: 'listbox', 'aria-label': uiText('搜索建议', 'Suggestions') },
           suggestions.map((item, index) => h('div', {
             className: 'workpai-guide-search-row', key: item.id, role: 'presentation',
           }, h('button', {
@@ -222,16 +231,16 @@ window.__ModuleLoader__.load({
           }, h(item.icon, { size: 16, 'aria-hidden': true }),
           h('span', null, item.title), item.detail && h('small', null, item.detail)),
           item.history && bridge?.removeBrowserHistory && h('button', {
-            type: 'button', className: 'workpai-guide-history-remove', 'aria-label': `移除浏览记录 ${item.title}`,
-            title: '移除浏览记录', onClick: () => void removeHistory(item.url),
+            type: 'button', className: 'workpai-guide-history-remove', 'aria-label': uiText('移除浏览记录 {0}', 'Remove history entry for {0}', item.title),
+            title: uiText('移除浏览记录', 'Remove from history'), onClick: () => void removeHistory(item.url),
           }, h(IconCloseOutlineRegular, { size: 12, 'aria-hidden': true }))))),
-        result?.error && h('p', { role: 'status' }, '暂时无法搜索工作区。'),
-        historyError && h('p', { role: 'status' }, '暂时无法更新浏览历史。')));
+        result?.error && h('p', { role: 'status' }, uiText('暂时无法搜索工作区。', 'Workspace search is temporarily unavailable.')),
+        historyError && h('p', { role: 'status' }, uiText('暂时无法更新浏览历史。', 'Could not update browsing history.'))));
     }
 
     function installGlobalHistoryReset(ctx) {
       const pending = createSnapshotStore(null);
-      const label = '删除所有聊天记录';
+      const label = () => uiText('删除所有聊天记录', 'Delete all chat history');
       const icon = 'workpai.global-history-reset';
       function close() {
         if (!pending.getSnapshot()?.deleting) pending.set(null);
@@ -245,7 +254,7 @@ window.__ModuleLoader__.load({
             method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: target.sessionId }),
           });
           const result = await response.json();
-          if (!response.ok || !window.isWorkPaiGlobalRouter?.(result.sessionId)) throw new Error(result.error || '暂时无法删除聊天记录，请重试。');
+          if (!response.ok || !window.isWorkPaiGlobalRouter?.(result.sessionId)) throw new Error(result.error || uiText('暂时无法删除聊天记录，请重试。', 'Could not delete chat history. Try again.'));
           ctx.uiWorkspace.openSession(result.sessionId);
           pending.set(null);
         } catch (error) {
@@ -258,7 +267,7 @@ window.__ModuleLoader__.load({
       const stopMenu = ctx.contextMenus.register({
         id: icon, target: 'sessionHeader', order: 500,
         resolve: ({ sessionId }) => window.isWorkPaiGlobalRouter?.(sessionId) ? [
-          { id: 'delete', label, icon: { key: icon }, danger: true, separatorBefore: true,
+          { id: 'delete', label: label(), icon: { key: icon }, danger: true, separatorBefore: true,
             async run() {
               const response = await fetch('/api/global-router/status', { method: 'POST' });
               const data = await response.json();
@@ -271,11 +280,11 @@ window.__ModuleLoader__.load({
       }, function GlobalHistoryResetDialog() {
         const target = useSyncExternalStore(pending.subscribe, pending.getSnapshot);
         return h(Modal, {
-          open: target !== null, onClose: close, title: `${label}？`, closeLabel: '关闭', tone: 'warning',
-          description: 'Marina 的聊天历史将永久删除，Token 统计从零开始。已保存的 Marina 记忆会保留。',
+          open: target !== null, onClose: close, title: uiText('{0}？', '{0}?', label()), closeLabel: uiText('关闭', 'Close'), tone: 'warning',
+          description: uiText('Marina 的聊天历史将永久删除，Token 统计从零开始。已保存的 Marina 记忆会保留。', 'This permanently deletes Marina’s chat history and resets token usage. Saved memories are kept.'),
           footer: h('div', { className: 'workpai-global-reset-actions' },
-            h(Button, { variant: 'outline', onClick: close, disabled: target?.deleting, 'data-modal-autofocus': '' }, '取消'),
-            h(Button, { variant: 'primary', onClick: confirm, disabled: target?.deleting }, target?.deleting ? '正在删除…' : label)),
+            h(Button, { variant: 'outline', onClick: close, disabled: target?.deleting, 'data-modal-autofocus': '' }, uiText('取消', 'Cancel')),
+            h(Button, { variant: 'primary', onClick: confirm, disabled: target?.deleting }, target?.deleting ? uiText('正在删除…', 'Deleting…') : label())),
         }, target?.error && h('p', { role: 'alert' }, target.error));
       }));
       return () => { stopDialog(); stopMenu(); stopIcon(); };
@@ -298,8 +307,8 @@ window.__ModuleLoader__.load({
     function installChatBranches(ctx) {
       const id = 'workpai.session.chat-branch';
       const localChatIcon = `${id}.local`;
-      const label = '创建聊天分支';
-      const worktreeLabel = '在新工作树中创建聊天分支';
+      const label = () => uiText('创建聊天分支', 'Branch chat');
+      const worktreeLabel = () => uiText('在新工作树中创建聊天分支', 'Branch chat in a new worktree');
       const state = createSnapshotStore(null);
       const lifetime = new AbortController();
       const endpoint = sessionId => `/api/workspace/chat-branch?sessionId=${encodeURIComponent(sessionId)}`;
@@ -307,7 +316,7 @@ window.__ModuleLoader__.load({
       async function request(sessionId, options) {
         const response = await fetch(endpoint(sessionId), { cache: 'no-store', signal: lifetime.signal, ...options });
         const result = await response.json();
-        if (!response.ok) throw new Error(result.error || '无法创建聊天分支。');
+        if (!response.ok) throw new Error(result.error || uiText('无法创建聊天分支。', 'Could not branch this chat.'));
         return result;
       }
       async function branch(sessionId, input) {
@@ -338,9 +347,9 @@ window.__ModuleLoader__.load({
       window.workPaiChatBranchMenu = ({ sessionId }, signal) => {
         const project = projectOf(sessionId);
         if (!project) return;
-        const chat = { id: 'chat', label, icon: { key: localChatIcon }, commandId: 'session.fork',
-          failureLabel: '无法创建聊天分支。', run: () => branch(sessionId, { mode: 'chat' }) };
-        const worktree = { id: 'worktree', label: worktreeLabel, icon: { key: id }, failureLabel: '无法创建工作树聊天分支。',
+        const chat = { id: 'chat', label: label(), icon: { key: localChatIcon }, commandId: 'session.fork',
+          failureLabel: uiText('无法创建聊天分支。', 'Could not branch this chat.'), run: () => branch(sessionId, { mode: 'chat' }) };
+        const worktree = { id: 'worktree', label: worktreeLabel(), icon: { key: id }, failureLabel: uiText('无法创建工作树聊天分支。', 'Could not branch this chat in a worktree.'),
           async run() {
             if (state.getSnapshot()?.running) return;
             try {
@@ -350,25 +359,26 @@ window.__ModuleLoader__.load({
               if (preview.dirty || preview.isolatedSource) state.set(target);
               else await create(target);
             } catch (error) {
-              if (!lifetime.signal.aborted) ctx.contextMenus.notify(error.message || '无法创建工作树聊天分支。', false);
+              if (!lifetime.signal.aborted) ctx.contextMenus.notify(error.message || uiText('无法创建工作树聊天分支。', 'Could not branch this chat in a worktree.'), false);
             }
           },
         };
         return canCreateWorktree(project.workspaceId, signal).then(available => available
-          ? [{ id, label, icon: { key: id }, children: [chat, worktree] }]
+          ? [{ id, label: label(), icon: { key: id }, children: [chat, worktree] }]
           : [{ ...chat, icon: { key: id } }]);
       };
       const stopDialog = ctx.slots.inject('shell.overlay', () => ctx.slots.register({ name: 'shell.overlay', id }, function WorktreeContinuationDialog() {
         const target = useSyncExternalStore(state.subscribe, state.getSnapshot);
         if (!target) return null;
-        const warning = target.isolatedSource ? '来源会话使用另一个工作树。新会话从原项目已提交版本开始。'
-          : target.dirty ? '原项目有未提交的改动，这些文件改动会留在原目录。' : '';
-        return h(Modal, { open: true, title: worktreeLabel, closeLabel: '关闭', onClose: close,
-          description: `新工作树从项目提交 ${target.head.slice(0, 10)} 开始。${warning}`,
+        const warning = target.isolatedSource ? uiText('来源会话使用另一个工作树。新会话从原项目已提交版本开始。',
+          'The source chat uses another worktree. The new chat starts from the original project’s committed version.')
+          : target.dirty ? uiText('原项目有未提交的改动，这些文件改动会留在原目录。', 'Uncommitted changes will stay in the original project folder.') : '';
+        return h(Modal, { open: true, title: worktreeLabel(), closeLabel: uiText('关闭', 'Close'), onClose: close,
+          description: uiText('新工作树从项目提交 {0} 开始。{1}', 'The new worktree starts at commit {0}. {1}', target.head.slice(0, 10), warning),
           footer: h('div', { className: 'workpai-global-reset-actions' },
-            h(Button, { variant: 'outline', onClick: close, disabled: target.running }, '关闭'),
+            h(Button, { variant: 'outline', onClick: close, disabled: target.running }, uiText('关闭', 'Close')),
             !target.error && h(Button, { variant: 'primary', onClick: () => void create(target), disabled: target.running },
-              target.running ? '正在创建…' : '创建并续接')),
+              target.running ? uiText('正在创建…', 'Creating…') : uiText('创建并续接', 'Create and continue'))),
         }, target.error && h('p', { role: 'alert' }, target.error));
       }));
       return () => {
@@ -652,13 +662,14 @@ window.__ModuleLoader__.load({
     }
 
     function BrandMark({ size, wide, openGlobal, globalLabel }) {
+      const language = useUiLocale();
       const mark = useRef(null);
       useLayoutEffect(() => {
         // The titlebar owns sidebar toggling on Windows, including when the rail is collapsed.
         if (openGlobal && !wide && document.documentElement.hasAttribute('data-workpai-titlebar')) {
-          return bindHomeButton(mark.current?.closest('[data-sidebar-toggle]'), openGlobal, globalLabel ?? 'WorkPai 首页');
+          return bindHomeButton(mark.current?.closest('[data-sidebar-toggle]'), openGlobal, globalLabel ?? uiText('WorkPai 首页', 'WorkPai home'));
         }
-      }, [wide, openGlobal, globalLabel]);
+      }, [wide, openGlobal, globalLabel, language]);
       const markSize = size === 24 ? 28 : size;
       const image = h('img', {
         ref: mark, className: 'workpai-brand-mark',
@@ -672,15 +683,16 @@ window.__ModuleLoader__.load({
     }
 
     function BrandName({ layout, openHome, globalLabel }) {
+      const language = useUiLocale();
       const wordmark = useRef(null);
       useLayoutEffect(() => {
         const stopSidebar = enhanceSidebar(wordmark.current, layout);
-        const stopHome = globalLabel ? undefined : bindHomeButton(wordmark.current?.closest('button'), openHome, 'WorkPai 首页');
+        const stopHome = globalLabel ? undefined : bindHomeButton(wordmark.current?.closest('button'), openHome, uiText('WorkPai 首页', 'WorkPai home'));
         return () => {
           stopHome?.();
           stopSidebar?.();
         };
-      }, [layout, openHome, globalLabel]);
+      }, [layout, openHome, globalLabel, language]);
       return globalLabel ? h('button', {
         type: 'button', className: 'workpai-brand-action workpai-brand-name', ref: wordmark, onClick: openHome,
       }, 'WorkPai') : h('span', { className: 'workpai-brand-name', ref: wordmark }, 'WorkPai');
@@ -699,7 +711,7 @@ window.__ModuleLoader__.load({
 
     function ProfileAvatar({ url, large }) {
       return h('span', { className: 'workpai-profile-avatar', 'data-large': large || undefined, 'aria-hidden': true },
-        url ? h('img', { src: url, alt: '', draggable: false }) : '我');
+        url ? h('img', { src: url, alt: '', draggable: false }) : uiText('我', 'Me'));
     }
 
     function ChangeProfileAvatar({ history, update, onClose }) {
@@ -728,12 +740,12 @@ window.__ModuleLoader__.load({
         event.target.value = '';
         if (!selected) return;
         setError('');
-        if (selected.size > 5 * 1024 * 1024) { setError('头像不能超过 5 MB。'); return; }
+        if (selected.size > 5 * 1024 * 1024) { setError(uiText('头像不能超过 5 MB。', 'Choose an image up to 5 MB.')); return; }
         if (!selected.size || (selected.type && !uploadTypes.split(',').includes(selected.type))) {
-          setError('请选择 PNG、JPEG 或 WebP 图片。'); return;
+          setError(uiText('请选择 PNG、JPEG 或 WebP 图片。', 'Choose a PNG, JPEG or WebP image.')); return;
         }
         void perform(async () => {
-          const decoded = await createImageBitmap(selected).catch(() => { throw new Error('无法打开这张图片，请换一张。'); });
+          const decoded = await createImageBitmap(selected).catch(() => { throw new Error(uiText('无法打开这张图片，请换一张。', 'Could not open this image. Choose another one.')); });
           decoded.close();
         }, () => setSelection({ file: selected }));
       }
@@ -748,44 +760,45 @@ window.__ModuleLoader__.load({
         form.set('avatar', file);
         void perform(() => update(profilePath, 'PUT', form), onClose);
       }
-      const back = h(Button, { variant: 'outline', disabled: busy, onClick: backToHistory }, '返回');
+      const back = h(Button, { variant: 'outline', disabled: busy, onClick: backToHistory }, uiText('返回', 'Back'));
       let footer;
       if (confirmDelete) {
         footer = h('div', { className: 'workpai-profile-actions' },
-          h(Button, { variant: 'outline', disabled: busy, onClick: () => { setConfirmDelete(false); setError(''); } }, '取消'),
+          h(Button, { variant: 'outline', disabled: busy, onClick: () => { setConfirmDelete(false); setError(''); } }, uiText('取消', 'Cancel')),
           h(Button, { className: 'workpai-profile-danger', variant: 'outline', disabled: busy,
-            onClick: () => void perform(() => update(selection.url, 'DELETE'), backToHistory) }, '永久删除'));
+            onClick: () => void perform(() => update(selection.url, 'DELETE'), backToHistory) }, uiText('永久删除', 'Delete permanently')));
       } else if (selection) {
         footer = h('div', { className: 'workpai-profile-actions' }, back,
           !file && h(Button, { className: 'workpai-profile-danger', variant: 'ghost', disabled: busy,
-            onClick: () => { setConfirmDelete(true); setError(''); } }, h(IconTrashOutlineRegular, { size: 16, 'aria-hidden': true }), '删除头像'),
-          h(Button, { variant: 'primary', disabled: busy || (file && !preview), onClick: useAvatar }, '设为主头像'));
+            onClick: () => { setConfirmDelete(true); setError(''); } }, h(IconTrashOutlineRegular, { size: 16, 'aria-hidden': true }), uiText('删除头像', 'Delete avatar')),
+          h(Button, { variant: 'primary', disabled: busy || (file && !preview), onClick: useAvatar }, uiText('设为主头像', 'Use as avatar')));
       }
-      const title = confirmDelete ? '永久删除这张头像？' : file ? '预览新头像' : selection ? '查看历史头像' : '更换头像';
-      return h(Modal, { open: true, title, closeLabel: '关闭', footer, contentClassName: 'workpai-avatar-dialog',
-        description: confirmDelete ? '图片将从本机删除，删除后无法恢复。' : undefined,
+      const title = confirmDelete ? uiText('永久删除这张头像？', 'Permanently delete this avatar?') : file ? uiText('预览新头像', 'Preview new avatar') : selection ? uiText('查看历史头像', 'View past avatar') : uiText('更换头像', 'Change avatar');
+      return h(Modal, { open: true, title, closeLabel: uiText('关闭', 'Close'), footer, contentClassName: 'workpai-avatar-dialog',
+        description: confirmDelete ? uiText('图片将从本机删除，删除后无法恢复。', 'This permanently deletes the image from this device.') : undefined,
         onClose: () => { if (!busy) onClose(); },
       }, !selection && h('div', { className: 'workpai-avatar-chooser' },
         h('div', { className: 'workpai-profile-upload' },
-          h('input', { ref: picker, type: 'file', accept: uploadTypes, hidden: true, onChange: selectFile, 'aria-label': '头像图片' }),
+          h('input', { ref: picker, type: 'file', accept: uploadTypes, hidden: true, onChange: selectFile, 'aria-label': uiText('头像图片', 'Avatar image') }),
           h(Button, { variant: 'outline', disabled: busy, onClick: () => picker.current?.click() },
-            h(IconUploadOutlineRegular, { size: 16, 'aria-hidden': true }), '从本地选择'),
-          h('span', null, 'PNG、JPEG 或 WebP，最大 5 MB')),
-        h('section', { className: 'workpai-profile-history', 'aria-label': '历史头像' },
-          h('h3', null, '历史头像'),
+            h(IconUploadOutlineRegular, { size: 16, 'aria-hidden': true }), uiText('从本地选择', 'Choose from device')),
+          h('span', null, uiText('PNG、JPEG 或 WebP，最大 5 MB', 'PNG, JPEG or WebP, up to 5 MB'))),
+        h('section', { className: 'workpai-profile-history', 'aria-label': uiText('历史头像', 'Past avatars') },
+          h('h3', null, uiText('历史头像', 'Past avatars')),
           history.length ? h('ul', { className: 'workpai-profile-list' }, history.map(avatar => {
-            const date = avatarDate.format(new Date(avatar.createdAt));
+            const date = avatarDate[uiText('zh', 'en')].format(new Date(avatar.createdAt));
             return h('li', { key: avatar.id },
               h('button', { type: 'button', className: 'workpai-profile-thumbnail', disabled: busy,
-                onClick: () => { setError(''); setSelection(avatar); }, 'aria-label': `查看头像，${date}` },
+                onClick: () => { setError(''); setSelection(avatar); }, 'aria-label': uiText('查看头像，{0}', 'View avatar from {0}', date) },
               h(ProfileAvatar, { url: avatar.url }), h('time', { dateTime: avatar.createdAt }, date)));
-          })) : h('p', { className: 'workpai-profile-empty' }, '暂无历史头像'))),
+          })) : h('p', { className: 'workpai-profile-empty' }, uiText('暂无历史头像', 'No past avatars')))),
       selection && !confirmDelete && (file ? preview : selection.url) && h('img', { className: 'workpai-profile-preview',
-        src: file ? preview : selection.url, alt: file ? '新头像预览' : '历史头像预览', draggable: false }),
+        src: file ? preview : selection.url, alt: file ? uiText('新头像预览', 'New avatar preview') : uiText('历史头像预览', 'Past avatar preview'), draggable: false }),
       error && h('p', { className: 'workpai-profile-error', role: 'alert' }, error));
     }
 
     function PersonalProfile({ store, load, update }) {
+      useUiLocale();
       const { profile, loadError } = useSyncExternalStore(store.subscribe, store.getSnapshot);
       const [editing, setEditing] = useState(false);
       const [changingAvatar, setChangingAvatar] = useState(false);
@@ -810,48 +823,49 @@ window.__ModuleLoader__.load({
         finally { setBusy(false); }
       }
       return h('section', { className: 'workpai-profile', 'aria-labelledby': 'workpai-profile-title' },
-        h('h2', { id: 'workpai-profile-title' }, '个人资料'),
+        h('h2', { id: 'workpai-profile-title' }, uiText('个人资料', 'Profile')),
         !profile && (loadError
           ? h('div', { role: 'alert', className: 'workpai-profile-empty' }, loadError,
-            h(Button, { variant: 'outline', onClick: load }, '重试'))
-          : h('p', { role: 'status', className: 'workpai-profile-empty' }, '正在读取个人资料…')),
+            h(Button, { variant: 'outline', onClick: load }, uiText('重试', 'Retry')))
+          : h('p', { role: 'status', className: 'workpai-profile-empty' }, uiText('正在读取个人资料…', 'Loading profile…'))),
         profile && h('div', { className: 'workpai-profile-identity' },
           h('div', { className: 'workpai-profile-summary' },
             h(ProfileAvatar, { url: current?.url, large: true }),
             h('div', { className: 'workpai-profile-name' },
-              h('strong', null, profile.nickname || '未设置昵称'),
-              h('p', null, 'WorkPai 的 AI 会在对话中知道你的昵称。')),
+              h('strong', null, profile.nickname || uiText('未设置昵称', 'No nickname set')),
+              h('p', null, uiText('WorkPai 的 AI 会在对话中知道你的昵称。', 'WorkPai’s AI can use your nickname in chats.'))),
             h('div', { className: 'workpai-profile-actions' },
-              h(Button, { variant: 'outline', disabled: busy, onClick: () => setChangingAvatar(true) }, '更换头像'),
+              h(Button, { variant: 'outline', disabled: busy, onClick: () => setChangingAvatar(true) }, uiText('更换头像', 'Change avatar')),
               !editing && h(Button, { variant: 'outline', onClick() {
                 setNickname(profile.nickname);
                 setError('');
                 setEditing(true);
-              } }, h(IconEditOutlineRegular, { size: 16, 'aria-hidden': true }), '编辑昵称'))),
+              } }, h(IconEditOutlineRegular, { size: 16, 'aria-hidden': true }), uiText('编辑昵称', 'Edit nickname')))),
           editing && h('form', { className: 'workpai-profile-edit', onSubmit: saveEdit },
-            h('label', { className: 'workpai-profile-field' }, '昵称',
-              h('input', { ref: nicknameInput, value: nickname, maxLength: 40, disabled: busy, placeholder: '输入你的昵称',
+            h('label', { className: 'workpai-profile-field' }, uiText('昵称', 'Nickname'),
+              h('input', { ref: nicknameInput, value: nickname, maxLength: 40, disabled: busy, placeholder: uiText('输入你的昵称', 'Enter your nickname'),
                 onChange: event => setNickname(event.target.value) })),
             error && h('p', { className: 'workpai-profile-error', role: 'alert' }, error),
             h('div', { className: 'workpai-profile-actions' },
-              h(Button, { type: 'button', variant: 'outline', disabled: busy, onClick: () => { setEditing(false); setError(''); } }, '取消'),
-              h(Button, { type: 'submit', variant: 'primary', disabled: busy || nickname.trim() === profile.nickname }, busy ? '保存中…' : '保存')))),
+              h(Button, { type: 'button', variant: 'outline', disabled: busy, onClick: () => { setEditing(false); setError(''); } }, uiText('取消', 'Cancel')),
+              h(Button, { type: 'submit', variant: 'primary', disabled: busy || nickname.trim() === profile.nickname }, busy ? uiText('保存中…', 'Saving…') : uiText('保存', 'Save'))))),
         changingAvatar && h(ChangeProfileAvatar, { history, update, onClose: () => setChangingAvatar(false) }));
     }
 
     function FeedbackSection() {
+      useUiLocale();
       return h('section', { className: 'workpai-feedback', 'aria-labelledby': 'workpai-feedback-title' },
-        h('h2', { id: 'workpai-feedback-title' }, feedbackTitle),
-        h('p', null, '使用 WorkPai 时遇到问题，或者有想改进的地方，欢迎通过邮件联系我。'),
+        h('h2', { id: 'workpai-feedback-title' }, feedbackTitle()),
+        h('p', null, uiText('使用 WorkPai 时遇到问题，或者有想改进的地方，欢迎通过邮件联系我。', 'Have a question or suggestion about WorkPai? Get in touch by email.')),
         h('dl', null,
-          h('dt', null, '邮箱'),
+          h('dt', null, uiText('邮箱', 'Email')),
           h('dd', null, feedbackEmail),
           h('dt', null, 'GitHub'),
           h('dd', null,
             h('a', { className: 'workpai-feedback-repository', href: feedbackGitHub, target: '_blank', rel: 'noopener noreferrer' },
               h(LinkIconMedium, { kind: 'url', href: feedbackGitHub }),
               h('span', null, feedbackRepository)))),
-        h('p', null, '谢谢你使用 WorkPai，也感谢你愿意花时间留下反馈。'));
+        h('p', null, uiText('谢谢你使用 WorkPai，也感谢你愿意花时间留下反馈。', 'Thanks for using WorkPai and taking the time to share your feedback.')));
     }
 
     function TitlebarToggle({ layout, label }) {
@@ -882,6 +896,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'layout', 'contextMenus', 'locale', 'workspaces', 'uiWorkspace', 'remote', 'remote.workspaceFiles'],
       apply(ctx) {
+        uiLocale = ctx.locale;
         if (new URLSearchParams(location.hash.slice(1)).has('screenVoiceNative')) return;
 
         const stopWorkspacePins = installWorkspacePins(ctx);
@@ -899,7 +914,7 @@ window.__ModuleLoader__.load({
         async function updateProfile(path = profilePath, method = 'GET', body) {
           const response = await fetch(path, { method, body, cache: 'no-store', signal: lifetime.signal });
           const profile = await response.json();
-          if (!response.ok) throw new Error(profile.error || '暂时无法保存个人资料。');
+          if (!response.ok) throw new Error(profile.error || uiText('暂时无法保存个人资料。', 'Could not save your profile.'));
           const avatar = profile.avatars.find(item => item.id === profile.avatarId);
           if (avatar) {
             rootStyle.setProperty('--workpai-user-avatar', `url(${JSON.stringify(avatar.url)})`);
@@ -913,7 +928,7 @@ window.__ModuleLoader__.load({
         function loadProfile() {
           profileStore.set({ profile: null, loadError: '' });
           void updateProfile().catch(() => {
-            if (!lifetime.signal.aborted) profileStore.set({ profile: null, loadError: '无法读取个人资料。' });
+            if (!lifetime.signal.aborted) profileStore.set({ profile: null, loadError: uiText('无法读取个人资料。', 'Could not load your profile.') });
           });
         }
         if (desktop) loadProfile();
@@ -930,7 +945,7 @@ window.__ModuleLoader__.load({
             if (!signal.aborted) ctx.uiWorkspace.openSession(sessionId);
           }).catch(() => {
             if (signal.aborted) return;
-            homeError.set('暂时无法打开 Marina，请再点一次 Logo 重试。');
+            homeError.set(uiText('暂时无法打开 Marina，请再点一次 Logo 重试。', 'Could not open Marina. Click the logo to retry.'));
             ctx.layout.selectPanel(homePanel);
           });
         } : openHome;
@@ -974,7 +989,7 @@ window.__ModuleLoader__.load({
                 });
                 const result = await response.json();
                 if (!response.ok) {
-                  ctx.contextMenus.notify(result.error || '无法新建 Git 工作树会话。', false);
+                  ctx.contextMenus.notify(result.error || uiText('无法新建 Git 工作树会话。', 'Could not create a Git worktree chat.'), false);
                   return;
                 }
                 ctx.uiWorkspace.openSession(result.sessionId);
@@ -1002,13 +1017,13 @@ window.__ModuleLoader__.load({
           name: 'conversation.hero.brand.mark', priority: -10,
         }, BlankDraftHeroMark));
         const stopFeedback = ctx.slots.inject('settings.section', () => ctx.slots.register({
-          ...feedbackSection, name: 'settings.section', label: () => feedbackTitle,
+          ...feedbackSection, name: 'settings.section', label: feedbackTitle,
         }, FeedbackSection));
         const stopFeedbackIcon = ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
           ...feedbackSection, name: 'settings.section.icon',
         }, ({ size }) => h(IconListPenOutlineRegular, { size, 'aria-hidden': true })));
         const stopProfile = desktop && ctx.slots.inject('settings.section', () => ctx.slots.register({
-          ...profileSection, name: 'settings.section', label: () => '个人资料',
+          ...profileSection, name: 'settings.section', label: () => uiText('个人资料', 'Profile'),
           inject: () => ({ store: profileStore, load: loadProfile, update: updateProfile }),
         }, PersonalProfile));
         const stopProfileIcon = desktop && ctx.slots.inject('settings.section.icon', () => ctx.slots.register({

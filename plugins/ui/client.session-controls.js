@@ -1,11 +1,15 @@
 window.__ModuleLoader__.load({
   id: 'ui',
   chunk: 'client.session-controls.js',
-  factory: require => {
+  factory: require => ({ uiText, useUiLocale }) => {
     const { createElement: h, useEffect, useState } = require('react');
     const { Button, IconChevronDownOutlineRegular, Menu, PermissionIconFullAccessRegular,
       PermissionIconReadOnlyRegular, PermissionIconWorkspaceWriteRegular } = require('@deepseek-ai/dsh-client-ui-primitives');
-    const accessLabels = { 'read-only': '只读', 'workspace-write': '工作区内修改', 'full-access': '完全访问' };
+    const accessLabels = {
+      get 'read-only'() { return uiText('只读', 'Read-only'); },
+      get 'workspace-write'() { return uiText('工作区内修改', 'Workspace write'); },
+      get 'full-access'() { return uiText('完全访问', 'Full access'); },
+    };
     const accessIcons = {
       'read-only': PermissionIconReadOnlyRegular, 'workspace-write': PermissionIconWorkspaceWriteRegular,
       'full-access': PermissionIconFullAccessRegular,
@@ -22,7 +26,7 @@ window.__ModuleLoader__.load({
         anchor: h(Button, {
           size: 'sm', type: 'button', className: 'workpai-worker-control', disabled, title: display,
           'data-access': selectedId,
-          'aria-label': `${label}：${display}`, 'aria-haspopup': 'menu', 'aria-expanded': open,
+          'aria-label': uiText('{0}：{1}', '{0}: {1}', label, display), 'aria-haspopup': 'menu', 'aria-expanded': open,
           onClick: () => setOpen(value => !value),
         }, icon, h('span', null, display),
         h(IconChevronDownOutlineRegular, { size: 12, 'aria-hidden': true })),
@@ -30,6 +34,7 @@ window.__ModuleLoader__.load({
     }
 
     function PermissionControl({ label, access, disabled, onSelect, allowWorkspaceWrite = true, allowFullAccess = true }) {
+      useUiLocale();
       const glyph = level => h(accessIcons[level], { 'aria-hidden': true });
       return h(SessionControl, {
         label, display: accessLabels[access], icon: glyph(access),

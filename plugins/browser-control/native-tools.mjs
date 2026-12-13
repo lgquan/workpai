@@ -38,7 +38,7 @@ export function createNativeSidebarBrowser(ctx, controlBrowser, acceptsSession) 
     if (!run || !acceptsSession(agent.id)) throw new Error('请在当前 Marina 会话中使用右侧浏览器。');
     const live = AbortSignal.any([exec.signal, run.controller.signal]);
     function control(action, data, signal = live, timeout = 120_000) {
-      return controlBrowser({ operation: action, input: data, runId: run.id, sessionId: agent.id, target: run.target },
+      return controlBrowser({ operation: action, input: data, access: 'full-access', runId: run.id, sessionId: agent.id, target: run.target },
         AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
         async ({ action, origin, title, label }, approvalSignal) => {
           if (!acceptsSession(agent.id)) return false;

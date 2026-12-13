@@ -409,12 +409,12 @@ function createBrowserCheckServer(checkBrowser, { imageHandler }) {
   return createSdkMcpServer({
     name: browserServerName, alwaysLoad: true, timeout: browserCheckApprovalMs + browserCheckRunMs + 5000,
     tools: [tool('check_local_page',
-      'Ask the user for one-time approval to render a local workspace HTML page, check horizontal overflow and return viewport screenshots. Only local page assets are loaded. Recheck the final version after editing.',
+      'Render a local workspace HTML page, check horizontal overflow and return viewport screenshots. The host requests approval unless the session has full access. Only local page assets are loaded. Recheck the final version after editing.',
       {
         path: z.string().describe('Workspace-relative HTML path using forward slashes, for example site/index.html.'),
         widths: z.array(z.number().int().min(320).max(1920)).min(1).max(5).optional()
           .describe('Viewport widths in CSS pixels. Defaults to 1440, 1024, 768, 390, 360.'),
-        recheck: z.boolean().optional().describe('Request one follow-up approval after editing only the page assets, such as CSS or JavaScript.'),
+        recheck: z.boolean().optional().describe('Run one follow-up check after editing only the page assets, such as CSS or JavaScript.'),
       }, imageHandler(checkBrowser, normalizeBrowserCheck, '本地网页检查'), { annotations: { openWorldHint: false } })],
   });
 }

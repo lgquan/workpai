@@ -9,7 +9,9 @@ test('worker subagent rows retain SDK progress when DSH closes an intermediate t
   const client = readFileSync(new URL('./client.js', import.meta.url), 'utf8');
   const nextDefinition = '    const workerTaskDefinition = {';
   assert.ok(client.includes(nextDefinition));
+  let active = 'zh';
   const window = {
+    locale: { getSnapshot: () => ({ active }), resolveText: labels => labels[active] },
     __ModuleLoader__: {
       load({ factory }) {
         factory(name => name === 'react'
@@ -18,7 +20,7 @@ test('worker subagent rows retain SDK progress when DSH closes an intermediate t
       },
     },
   };
-  runInNewContext(client.replace(nextDefinition, `    window.WorkerSubagent = WorkerSubagent;\n${nextDefinition}`), { window });
+  runInNewContext(client.replace(nextDefinition, `    uiLocale = window.locale;\n    window.WorkerSubagent = WorkerSubagent;\n${nextDefinition}`), { window });
 
   const callId = 'subagent:css';
   const at = '2026-12-04T11:07:52.222Z';
@@ -42,4 +44,7 @@ test('worker subagent rows retain SDK progress when DSH closes an intermediate t
     /等待模型输出.*最近工具 Grep · workpai-v2.html · 已完成/u);
   assert.match(render({ ...running, phase: 'retrying-model', retryAttempt: 1, retryLimit: 2 }),
     /正在重试模型.*重试 1 \/ 2/u);
+  active = 'en';
+  assert.match(render(running), /检查 CSS 横向溢出.*Last tool: Grep/u);
+  assert.match(render({ ...running, phase: 'reasoning', phaseSince: at }), /Reasoning.*Current stage/u);
 });

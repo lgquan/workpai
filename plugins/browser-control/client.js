@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
         const tabs = sidebar.tabsIn(sessionId).filter(tab => tab.kind === 'browser').map(tab => {
           const selector = `[data-sidebar-right-tab="${CSS.escape(tab.id)}"]`;
           const webview = document.querySelector(`${selector} webview[data-sidebar-browser-frame=webview]`);
-          const title = document.querySelector(`span${selector}`)?.textContent.trim() || tab.title || '浏览器';
+          const title = document.querySelector(`span${selector}`)?.textContent.trim() || tab.title || (document.documentElement.lang.startsWith('zh') ? '浏览器' : 'Browser');
           let url;
           try { url = webview?.getURL(); } catch { /* A restored or loading tab may not have a guest. */ }
           return { id: tab.id, lease: webview?.getAttribute('name'), title,

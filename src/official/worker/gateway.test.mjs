@@ -3,7 +3,8 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { reasoningRejectionMessage, startWorkerGateway } from './gateway.mjs';
-import { providerReportedPrice, toChatRequest } from './gateway-chat.mjs';
+import { listenFetchCompatiblePort } from '../fetch-port.mjs';
+import { chatUsage, providerReportedPrice, toChatRequest } from './gateway-chat.mjs';
 
 async function fixture(t, reply, options = {}) {
   const requests = [];
@@ -20,8 +21,7 @@ async function fixture(t, reply, options = {}) {
     requests.push(record);
     await reply(response, record);
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  await listenFetchCompatiblePort(server, '127.0.0.1');
   t.after(() => {
     const stopped = new Promise(resolve => server.close(resolve));
     server.closeAllConnections();
@@ -52,8 +52,7 @@ async function fixture(t, reply, options = {}) {
 test('forwards native Messages to the fixed endpoint and refuses cross-origin redirects', async t => {
   let redirectedRequests = 0;
   const other = createServer((_request, response) => { redirectedRequests++; response.end(); });
-  other.listen(0, '127.0.0.1');
-  await once(other, 'listening');
+  await listenFetchCompatiblePort(other, '127.0.0.1');
   t.after(() => new Promise(resolve => other.close(resolve)));
   const stream = 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
   const { gateway, usages } = await fixture(t, (response, request) => {
@@ -83,6 +82,13 @@ test('forwards native Messages to the fixed endpoint and refuses cross-origin re
   assert.match(await refused.text(), /重定向/);
   assert.equal(redirectedRequests, 0);
   assert.deepEqual(usages, []);
+});
+
+test('Chat records cache creation separately from missing reads and counts each write once', () => {
+  const usage = { prompt_tokens: 8465, prompt_tokens_details: { cache_creation_tokens: 8464 } };
+  assert.deepEqual(chatUsage(usage), { inputTokens: 8465, cacheWriteTokens: 8464 });
+  usage.prompt_tokens_details.cache_write_tokens = 0;
+  assert.deepEqual(chatUsage(usage), { inputTokens: 8465, cacheWriteTokens: 0 });
 });
 
 test('exposes only provider-returned prices and exact token usage for both gateway protocols', async t => {
@@ -325,6 +331,68 @@ test('Chat Completions keeps a tool image from blocking the current turn or resu
   assert.deepEqual(requests[1].body.messages.at(-1), { role: 'user', content: '你好' });
 });
 
+test('Chat preserves the initial environment and the full history prefix when SDK reminders recur', () => {
+  const environment = { role: 'system', content: '# Environment\nProject settings' };
+  const reminder = { role: 'system', content: 'Check the remaining tasks.' };
+  const messages = [{ role: 'user', content: 'Start' }, environment];
+  const input = { system: 'Fixed instructions', max_tokens: 128, messages };
+  const convert = () => toChatRequest(input, 'fixed-model', new URL('https://example.test')).messages;
+  let previous = convert();
+  assert.deepEqual(previous, [{ role: 'system', content: 'Fixed instructions\n\n# Environment\nProject settings' }, messages[0]]);
+  for (const content of ['First step', 'Second step']) {
+    const answer = { role: 'assistant', content };
+    messages.push(answer, { role: 'system', content: [
+      { type: 'text', text: 'x-anthropic-billing-header: cc_version=1.2.3;' },
+      { type: 'text', text: reminder.content },
+    ] });
+    const next = convert();
+    assert.deepEqual(next, [...previous, answer, reminder]);
+    previous = next;
+  }
+});
+
+test('Chat retries only explicit system placement rejections and remembers the compatible format per gateway', async t => {
+  const { gateway, requests, usages } = await fixture(t, (response, record) => {
+    const first = record.body.messages[0].content;
+    if (first === 'Invalid' || first === 'Fixed') {
+      const message = first === 'Invalid' ? 'Invalid tool message' : 'Only one system message is allowed at the beginning.';
+      response.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message } }));
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      choices: [{ message: { content: 'Done' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 1 },
+    }));
+  });
+  const history = [{ role: 'user', content: 'Start' }, { role: 'assistant', content: 'Working' }];
+  const messages = [...history, { role: 'system', content: 'Reminder' }];
+  const request = system => send(gateway, { body: JSON.stringify({ system, messages, max_tokens: 80 }) });
+  assert.equal((await request('Invalid')).status, 400);
+  assert.equal(requests.length, 1);
+  for (let i = 0; i < 2; i++) assert.equal((await request('Fixed')).status, 200);
+  assert.equal(requests.length, 4);
+  assert.deepEqual(requests[1].body.messages, [{ role: 'system', content: 'Fixed' }, ...messages]);
+  assert.deepEqual(requests[2].body.messages, [{ role: 'system', content: 'Fixed\n\nReminder' }, ...history]);
+  assert.deepEqual(requests[3].body, requests[2].body);
+  assert.equal(usages.filter(usage => usage.complete).length, 2);
+});
+
+test('Chat limits a rejected final system message to one retry and keeps the next request independent', async t => {
+  const { gateway, requests } = await fixture(t, response => {
+    response.writeHead(422, { 'content-type': 'application/json' }).end(JSON.stringify({
+      error: { message: 'The last message must be a user message.' },
+    }));
+  });
+  const messages = [{ role: 'user', content: 'Start' }, { role: 'system', content: 'Reminder' }];
+  const request = () => send(gateway, { body: JSON.stringify({ messages, max_tokens: 80 }) });
+  assert.equal((await request()).status, 422);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1].body.messages, [messages[1], messages[0]]);
+  messages.push({ role: 'assistant', content: 'Follow-up' });
+  assert.equal((await request()).status, 422);
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[2].body.messages, messages);
+});
+
 test('Chat Completions sends tool images after all parallel tool results for image-capable models', async t => {
   const { gateway, requests } = await fixture(t, response => {
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
@@ -338,12 +406,13 @@ test('Chat Completions sends tool images after all parallel tool results for ima
       { type: 'text', text: 'image.png' },
       { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
     ] }] },
+    { role: 'system', content: 'Inspect both results.' },
     { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'read_notes', content: '项目说明。' }] },
     { role: 'user', content: '请汇总。' },
   ];
   const response = await send(gateway, { body: JSON.stringify({ messages, max_tokens: 80 }) });
   assert.equal(response.status, 200);
-  const [imageTool, notesTool, attachment, followup] = requests[0].body.messages.slice(2);
+  const [imageTool, notesTool, attachment, reminder, followup] = requests[0].body.messages.slice(2);
   assert.equal(imageTool.role, 'tool');
   assert.equal(imageTool.tool_call_id, 'read_image');
   assert.match(imageTool.content, /^image\.png\n\n.*图片已附在/u);
@@ -353,6 +422,7 @@ test('Chat Completions sends tool images after all parallel tool results for ima
   assert.deepEqual(attachment.content[1], {
     type: 'image_url', image_url: { url: 'data:image/png;base64,aW1hZ2U=' },
   });
+  assert.deepEqual(reminder, { role: 'system', content: 'Inspect both results.' });
   assert.deepEqual(followup, { role: 'user', content: '请汇总。' });
 });
 
@@ -982,11 +1052,12 @@ test('translates streamed text, interleaved tools, round-trip history and termin
   assert.equal(upstream.body.max_tokens, 123);
   assert.deepEqual(upstream.body.stream_options, { include_usage: true });
   assert.deepEqual(upstream.body.messages, [
-    { role: 'system', content: 'Review this workspace.\n\nClaude SDK inline instruction.' },
+    { role: 'system', content: 'Review this workspace.' },
     { role: 'user', content: 'Check README.md' },
     { role: 'assistant', content: null, tool_calls: [{ id: 'earlier_call', type: 'function', function: { name: 'Read', arguments: '{"file_path":"README.md"}' } }] },
     { role: 'tool', tool_call_id: 'earlier_call', content: 'Project text' },
     { role: 'user', content: 'Continue.' },
+    { role: 'system', content: 'Claude SDK inline instruction.' },
   ]);
   assert.deepEqual(upstream.body.tools, [{ type: 'function', function: { name: 'Read', description: 'Read a workspace file', parameters: { type: 'object' } } }]);
   assert.deepEqual(upstream.body.tool_choice, { type: 'function', function: { name: 'Read' } });
@@ -1098,4 +1169,26 @@ test('ends a truncated SSE stream with an Anthropic error event', async t => {
   assert.equal(events.at(-1).type, 'error');
   assert.equal(events.at(-1).error.type, 'api_error');
   assert.deepEqual(usages, [{ complete: false }]);
+});
+
+
+test('local gateway port allocation skips ports blocked by Fetch', async () => {
+  const { EventEmitter } = await import('node:events');
+  const ports = [6667, 45_321];
+  class Server extends EventEmitter {
+    address() { return { port: ports[0] }; }
+    listen() {
+      const port = ports.shift();
+      this.currentPort = port;
+      this.address = () => ({ port });
+      queueMicrotask(() => this.emit('listening'));
+    }
+    close(callback) {
+      this.address = () => ({ port: 0 });
+      callback();
+    }
+  }
+  const server = new Server();
+  assert.equal(await listenFetchCompatiblePort(server, '127.0.0.1', () => server.listen()), 45_321);
+  assert.equal(server.currentPort, 45_321);
 });

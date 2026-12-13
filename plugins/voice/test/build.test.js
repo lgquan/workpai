@@ -53,6 +53,11 @@ async function loadClient(native = false, fixture = {}) {
       queueMicrotask(() => dialogProps?.onClose?.({ currentTarget: this, target: this }));
     },
   };
+  const locale = {
+    getSnapshot: () => ({ active: fixture.language ?? 'zh' }),
+    subscribe: () => () => {},
+    resolveText: labels => labels[fixture.language ?? 'zh'],
+  };
   const react = {
     Fragment: 'fragment',
     createElement(type, props, ...children) {
@@ -71,7 +76,8 @@ async function loadClient(native = false, fixture = {}) {
     },
     useEffect: effectHook, useLayoutEffect: effectHook,
     useRef(initial) { const index = hook++; if (!(index in states)) states[index] = { current: initial }; return states[index]; },
-    useSyncExternalStore: (_subscribe, getSnapshot) => snapshot ?? getSnapshot(),
+    useSyncExternalStore: (_subscribe, getSnapshot, getServerSnapshot) =>
+      getServerSnapshot === getSnapshot ? snapshot ?? getSnapshot() : getSnapshot(),
   };
   let plugin;
   const style = { dataset: {}, isConnected: false };
@@ -151,6 +157,7 @@ async function loadClient(native = false, fixture = {}) {
   let chatEntries = fixture.chatEntries ?? [];
   const chatListeners = new Set();
   const release = plugin.apply({
+    locale,
     uiWorkspace: { openSession() {} },
     remote: { credentials: fixture.credentials },
     contextMenus: fixture.contextMenus,
@@ -260,6 +267,22 @@ test('compiled browser plugin loads through DSH without Node globals and dispose
   assert.equal(native.slots.has(iconKey), false);
   native.dispose();
   assert.equal(native.slots.size, 0);
+});
+
+test('voice settings reflect language changes without reloading the plugin', async () => {
+  const fixture = { language: 'zh' };
+  const client = await loadClient(false, fixture);
+  try {
+    const section = client.slots.get(slotKey('settings.section', 'screen-voice-settings'));
+    for (const [language, title] of [['zh', '语音'], ['en', 'Voice'], ['zh', '语音']]) {
+      fixture.language = language;
+      assert.equal(section.options.label(), title);
+      const headings = findAll(client.renderSettings(), node => hasClass(node, 'dsc-settings-name'));
+      assert.deepEqual(headings.map(textContent), [title]);
+    }
+  } finally {
+    client.dispose();
+  }
 });
 
 test('stock chat renderers receive clean streaming, settled, and copy text without changing host nodes', async () => {

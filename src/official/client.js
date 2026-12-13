@@ -249,7 +249,7 @@
       }
     }, { once: true });
 
-    const [{ injections }] = await Promise.all([
+    const [{ injections, systemLanguage }] = await Promise.all([
       desktop.boot(),
       document.readyState === 'loading'
         ? new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, { once: true }))
@@ -266,6 +266,14 @@
       titleObserver.observe(titleElement, { childList: true, characterData: true, subtree: true });
       window.addEventListener('pagehide', () => titleObserver.disconnect(), { once: true });
     }
+    // Let the DSH settings store adopt the saved choice over the system default.
+    globalThis.__DSH_LOCALE__ = {
+      read: () => ({ languages: [systemLanguage], preference: null }),
+      onChange(language) {
+        void desktop.settings?.('locale', language)
+          .catch(() => console.warn('Could not sync the WorkPai update language.'));
+      },
+    };
     await applyInjections(injections);
     if (document.documentElement.hasAttribute('data-workpai-titlebar')) {
       const updateTitlebar = () => desktop.setTitlebarTheme(document.body.hasAttribute('data-ds-dark-theme'));

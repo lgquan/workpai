@@ -1,12 +1,14 @@
 {
   "name": "workpai",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "private": true,
   "type": "module",
   "productName": "WorkPai",
   "main": "src/main.mjs",
-  "workspaces": ["plugins/voice"],
+  "workspaces": [
+    "plugins/voice"
+  ],
   "engines": {
     "node": ">=24.9.0"
   },

@@ -953,18 +953,17 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     const signal = AbortSignal.any([runtime.controller.signal, lifetime, toolSignal].filter(Boolean));
     const workspace = runtime.cwd ?? await realpath(task.workspace);
     const fingerprint = browserFingerprint(await readBrowserResource(workspace, path, signal));
-    const approvalSignal = AbortSignal.any([signal, AbortSignal.timeout(browserCheckApprovalMs)]);
     const approvalPolicy = interactionPolicy(state, getTask(state, task.id));
     const key = `browser:${browserFingerprint(process.platform === 'win32' ? path.toLowerCase() : path)}`;
     const outcomes = runtime.browserCheckOutcomes ??= new Map();
     const previous = outcomes.get(key);
     const followUp = previous && (previous.failed || previous.fingerprint !== fingerprint || recheck);
-    const request = {
-      toolUseId: followUp ? `${key}:follow-up` : key,
-      signal: approvalSignal,
-    };
-    const approved = await requestWorkerInteraction(task, runtime, lifetime, request, approvalCollection,
-      { tool: browserCheckAction, path, widths }, interactionPolicy);
+    const toolUseId = followUp ? `${key}:follow-up` : key;
+    const approved = runtime.access === 'full-access'
+      ? approvalPolicy && reserveInteraction(task, runtime, toolUseId, signal)
+      : await requestWorkerInteraction(task, runtime, lifetime, {
+        toolUseId, signal: AbortSignal.any([signal, AbortSignal.timeout(browserCheckApprovalMs)]),
+      }, approvalCollection, { tool: browserCheckAction, path, widths }, interactionPolicy);
     if (approved !== true || signal.aborted || approvalPolicy !== interactionPolicy(state, getTask(state, task.id))) {
       return { status: 'skipped', reason: '本次浏览器检查未获批准、已取消或已请求过。请报告验收缺项，避免重复申请。' };
     }
@@ -1090,6 +1089,14 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     return requestWorkerInteraction(task, runtime, lifetime, request, questionCollection, { questions }, interactionPolicy);
   }
 
+  function reserveInteraction(task, runtime, toolUseId, signal) {
+    if (signal.aborted || closed || running.get(task.id) !== runtime) return false;
+    const requestedTools = runtime.requestedInteractionTools ??= new Set();
+    if (requestedTools.has(toolUseId)) return false;
+    requestedTools.add(toolUseId);
+    return true;
+  }
+
   async function requestWorkerInteraction(task, runtime, lifetime, request, collection, payload, getPolicy) {
     const { toolUseId } = request;
     if (typeof toolUseId !== 'string' || !/^[-\w.:]{1,256}$/u.test(toolUseId)) return undefined;
@@ -1100,10 +1107,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     const interaction = await transaction(draft => {
       const record = getTask(draft, task.id);
       const policy = getPolicy(draft, record);
-      if (!policy || signal.aborted || closed || running.get(record.id) !== runtime) return;
-      const requestedTools = runtime.requestedInteractionTools ??= new Set();
-      if (requestedTools.has(toolUseId)) return;
-      requestedTools.add(toolUseId);
+      if (!policy || !reserveInteraction(record, runtime, toolUseId, signal)) return;
       live.policy = policy;
       const entry = { id, taskId: task.id, attemptInputId: runtime.promptId, workerId: task.workerId, workerName: task.workerName,
         toolUseId, ...payload, createdAt: new Date().toISOString(), status: 'pending',
@@ -1868,7 +1872,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
               const activeApprovals = runtime.activeApprovals ??= new Map();
               try {
                 return await controlBrowser({
-                  operation, input, runId: task.id, sessionId: task.conversationId, target: runtime.browserTarget,
+                  operation, input, access: runtime.access, runId: task.id, sessionId: task.conversationId, target: runtime.browserTarget,
                 }, AbortSignal.any([lifetime, controller.signal, AbortSignal.timeout(timeout)]),
                 async ({ action, origin, title, label, preview }, approvalSignal) => {
                   const policy = interactionPolicy(state, getTask(state, task.id));

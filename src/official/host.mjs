@@ -30,6 +30,7 @@ import { createWorkerWorkspaceTools } from './worker/dsh-workspace-tools.mjs';
 import { createExternalFileRecorder, serveFileChanges } from './file-changes.mjs';
 import { adaptFileChangesClient } from './file-changes-client.mjs';
 import { adaptDocumentPreviewClient } from './document-preview.mjs';
+import { adaptLocaleClient } from './locale.mjs';
 import { adaptPreviewSettingsClient, createPreviewPreferences } from './preview-settings.mjs';
 import { adaptModelProviderOrderClient, createModelProviderOrder } from './model-provider-order.mjs';
 import { createWechatBridge } from './wechat.mjs';
@@ -68,8 +69,8 @@ async function initializeChatPreferences(ctx, dataRoot) {
   const chat = ctx.settings.describe().find(section => section.ns === 'ui-chat');
   if (!chat) return;
 
-  // Seed the former launch defaults once in DSH's writable profile layer.
-  const defaults = { transcriptView: 'detailed', linkOpening: 'new-tab' };
+  // Seed missing chat preferences once, respecting any existing user choice.
+  const defaults = { transcriptView: 'detailed', linkOpening: 'sidebar' };
   const missing = Object.entries(defaults).filter(([field]) => !Object.hasOwn(chat.user, field));
   if (missing.length) {
     const edits = missing.map(([field, value]) => ({ op: 'set', path: [field], value }));
@@ -612,7 +613,7 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
         const adaptComposer = workerComposerAdapter(bundle);
         const adaptations = [adaptWorkspace, adaptProjectDialog, adaptComposer, previewNoticeAdapter(bundle), modelSettingsAdapter(bundle),
           globalRouterClientAdapter(bundle), adaptFileChangesClient(bundle), adaptDocumentPreviewClient(bundle),
-          adaptPreviewSettingsClient(bundle), adaptModelProviderOrderClient(bundle),
+          adaptLocaleClient(bundle), adaptPreviewSettingsClient(bundle), adaptModelProviderOrderClient(bundle),
           sidebarGuideAdapter(bundle), worktreeFileSidebarAdapter(bundle),
           memoryTabAdapter(bundle)].filter(Boolean);
         if (!adaptations.length) return response;

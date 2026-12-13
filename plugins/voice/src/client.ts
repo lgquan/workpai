@@ -9,12 +9,25 @@ window.__ModuleLoader__.load({
 
     const React = require('react');
     const { MarkdownText, Tooltip, Switch, IconCopyOutlineRegular, IconCheckOutlineRegular, useClipboardCopy } = require('@deepseek-ai/dsh-client-ui-primitives');
+    let uiLocale: ClientContext['locale'];
+    const subscribeLanguage = (notify: () => void) => uiLocale.subscribe(notify);
+    const currentLanguage = () => uiLocale.getSnapshot().active;
+    const useUiLocale = () => React.useSyncExternalStore(subscribeLanguage, currentLanguage);
+    function uiText(zh: string, en: string, ...values: unknown[]) {
+      const text = uiLocale.resolveText({ zh, en });
+      return values.length ? text.replace(/\{(\d+)\}/gu, (_, index) => String(values[Number(index)])) : text;
+    }
     const markdownLabels: ClientMarkdownProps['labels'] = {
       code: {
-        copyLabel: '复制', copiedLabel: '已复制',
-        toolbarLabels: { codeLabel: '代码', wrapLabel: '自动换行', unwrapLabel: '取消自动换行' },
+        get copyLabel() { return uiText('复制', 'Copy'); },
+        get copiedLabel() { return uiText('已复制', 'Copied'); },
+        toolbarLabels: {
+          get codeLabel() { return uiText('代码', 'Code'); },
+          get wrapLabel() { return uiText('自动换行', 'Wrap lines'); },
+          get unwrapLabel() { return uiText('取消自动换行', 'Unwrap lines'); },
+        },
       },
-      footnotes: '脚注',
+      get footnotes() { return uiText('脚注', 'Footnotes'); },
     };
     const search = new URLSearchParams(window.location.search);
     const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ''));
@@ -193,9 +206,14 @@ window.__ModuleLoader__.load({
     };
 
     const activityLabels: Record<ClientCallActivity['phase'], string> = {
-      queued: '正在等待处理...', thinking: '正在深度求索中...', responding: '正在回复...',
-      tool: '正在调用工具...', approval: '等待权限确认...', completed: '已完成',
-      interrupted: '已中断', failed: '处理失败',
+      get queued() { return uiText('正在等待处理...', 'Waiting…'); },
+      get thinking() { return uiText('正在深度求索中...', 'Thinking…'); },
+      get responding() { return uiText('正在回复...', 'Replying…'); },
+      get tool() { return uiText('正在调用工具...', 'Using a tool…'); },
+      get approval() { return uiText('等待权限确认...', 'Waiting for approval…'); },
+      get completed() { return uiText('已完成', 'Completed'); },
+      get interrupted() { return uiText('已中断', 'Interrupted'); },
+      get failed() { return uiText('处理失败', 'Failed'); },
     };
     function activityBusy(activity: ClientCallActivity) {
       return !['completed', 'interrupted', 'failed'].includes(activity.phase);
@@ -316,7 +334,7 @@ window.__ModuleLoader__.load({
           socket.removeEventListener('close', failed);
         };
         const opened = () => { clean(); resolve(); };
-        const failed = () => { clean(); reject(new Error('无法连接语音服务')); };
+        const failed = () => { clean(); reject(new Error(uiText('无法连接语音服务', 'Could not connect to the voice service'))); };
         socket.addEventListener('open', opened, { once: true });
         socket.addEventListener('error', failed, { once: true });
         socket.addEventListener('close', failed, { once: true });
@@ -331,9 +349,9 @@ window.__ModuleLoader__.load({
           try { event = JSON.parse(String(message.data)); } catch { return; }
           clean();
           if (event?.type === 'ready') resolve(event);
-          else reject(new Error(event?.message || '语音服务启动失败'));
+          else reject(new Error(event?.message || uiText('语音服务启动失败', 'Voice service failed to start')));
         };
-        const closed = () => { clean(); reject(new Error('语音服务在启动前断开')); };
+        const closed = () => { clean(); reject(new Error(uiText('语音服务在启动前断开', 'Voice service disconnected before startup'))); };
         socket.addEventListener('message', received);
         socket.addEventListener('close', closed, { once: true });
       });
@@ -607,7 +625,7 @@ window.__ModuleLoader__.load({
           await waitForSocket(socket);
           const ready = await waitForReady(socket);
           if (!this.isOpenSocket(socket)) return;
-          if (ready?.audio?.inputSampleRate !== 16000 || ready.audio.format !== 'pcm_s16le') throw new Error('语音服务返回了不支持的音频格式');
+          if (ready?.audio?.inputSampleRate !== 16000 || ready.audio.format !== 'pcm_s16le') throw new Error(uiText('语音服务返回了不支持的音频格式', 'Unsupported audio format from the voice service'));
           this.speechSuppressed = ready.speakerEnabled === false;
           this.publish({
             worker: ready.worker === true,
@@ -638,8 +656,8 @@ window.__ModuleLoader__.load({
           socket.addEventListener('close', () => {
             if (this.socket !== socket) return;
             void this.stop(false);
-            this.endActivities('语音连接已断开');
-            this.publish({ state: 'error', manualSubmitEnabled: false, error: disconnectReason ?? '语音连接已断开，请重试。' });
+            this.endActivities(uiText('语音连接已断开', 'Voice disconnected'));
+            this.publish({ state: 'error', manualSubmitEnabled: false, error: disconnectReason ?? uiText('语音连接已断开，请重试。', 'Voice disconnected. Try again.') });
           });
           await player.context.resume().catch(() => {});
           if (!this.isOpenSocket(socket)) return;
@@ -725,7 +743,7 @@ window.__ModuleLoader__.load({
           this.publish({ approvals: this.snapshot.approvals.filter((item) => item.id !== event.approvalId) });
         }
         else if (event.type === 'error') {
-          this.publish({ error: String(event.message || '语音服务发生错误') }, event.recoverable === true);
+          this.publish({ error: String(event.message || uiText('语音服务发生错误', 'Voice service error')) }, event.recoverable === true);
         }
       }
       queueAudio(bytes: ArrayBuffer) {
@@ -746,7 +764,7 @@ window.__ModuleLoader__.load({
         if (!this.snapshot.manualSubmitEnabled || this.snapshot.muted || this.socket?.readyState !== WebSocket.OPEN) return;
         this.publish({ manualSubmitEnabled: false });
         try { this.socket.send(JSON.stringify({ type: 'audio.finish' })); }
-        catch { this.publish({ error: '无法提交本轮语音，请重试。' }); }
+        catch { this.publish({ error: uiText('无法提交本轮语音，请重试。', 'Could not send this voice message. Try again.') }); }
       }
       submitText(text: string) {
         const value = String(text || '').trim();
@@ -760,7 +778,7 @@ window.__ModuleLoader__.load({
         try {
           socket.send(JSON.stringify({ type: 'screen-sharing.set', enabled }));
         } catch {
-          this.publish({ error: '共享屏幕切换失败，请重试。' });
+          this.publish({ error: uiText('共享屏幕切换失败，请重试。', 'Could not switch screen sharing. Try again.') });
           return;
         }
         this.pendingScreenSharingUpdates++;
@@ -792,7 +810,7 @@ window.__ModuleLoader__.load({
         for (const track of this.stream?.getTracks() || []) track.stop();
         socket?.close();
         this.stream = null; this.inputContext = null; this.player = null; this.source = null; this.processor = null; this.silent = null;
-        if (sendClose) { this.endActivities('通话已结束'); this.publish({ state: 'off', muted: false, approvals: [] }); }
+        if (sendClose) { this.endActivities(uiText('通话已结束', 'Call ended')); this.publish({ state: 'off', muted: false, approvals: [] }); }
         await Promise.allSettled([input?.close(), output?.close()]);
       }
     }
@@ -801,6 +819,7 @@ window.__ModuleLoader__.load({
     const canShareScreen = (state: ClientSnapshot['state']) => state === 'listening' || state === 'speaking';
 
     function CallWindow() {
+      useUiLocale();
       const snapshot = React.useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
       const messages = snapshot.messages.map(message => {
         if (message.role !== 'assistant') return message;
@@ -922,21 +941,21 @@ window.__ModuleLoader__.load({
         return () => window.clearInterval(timer);
       }, [processing, currentActivity?.id, startedAt]);
       const seconds = startedAt === undefined ? undefined : Math.max(0, Math.floor((now - startedAt) / 1000));
-      const elapsed = seconds === undefined ? '' : seconds < 60 ? `${seconds}秒`
-        : seconds < 3600 ? `${Math.floor(seconds / 60)}分${seconds % 60}秒`
-          : `${Math.floor(seconds / 3600)}小时${Math.floor(seconds % 3600 / 60)}分${seconds % 60}秒`;
+      const elapsed = seconds === undefined ? '' : seconds < 60 ? uiText('{0}秒', '{0}s', seconds)
+        : seconds < 3600 ? uiText('{0}分{1}秒', '{0}m {1}s', Math.floor(seconds / 60), seconds % 60)
+          : uiText('{0}小时{1}分{2}秒', '{0}h {1}m {2}s', Math.floor(seconds / 3600), Math.floor(seconds % 3600 / 60), seconds % 60);
       const transcript = messages.filter(message => message.text).map(message => {
         const userCaption = message.captionParts?.map((part, index) => React.createElement(React.Fragment, { key: index },
           index > 0 ? ' ' : '', part.text, part.provisional && React.createElement('span', {
-            className: 'dsc-caption-provisional', title: '暂存转写，可能修正',
+            className: 'dsc-caption-provisional', title: uiText('暂存转写，可能修正', 'Interim transcript, subject to change'),
           }, part.provisional)));
         const content = message.role === 'assistant' ? markdown(message.text, message.live) : userCaption ?? message.text;
         return React.createElement('div', { key: message.id, className: `dsc-message dsc-message-${message.role}${message.live ? ' dsc-live' : ''}` },
           React.createElement('div', { className: 'dsc-bubble' }, content),
           copyableReply === message && React.createElement('button', {
-            type: 'button', className: 'dsc-copy', 'aria-label': '复制最新回复',
-            onClick: () => setCopyResult({ id: message.id, text: message.text, label: copyText(message.text) ? '已复制' : '复制失败' }),
-          }, icons.copy(), React.createElement('span', { 'aria-live': 'polite' }, copyResult?.id === message.id && copyResult.text === message.text ? copyResult.label : '复制')));
+            type: 'button', className: 'dsc-copy', 'aria-label': uiText('复制最新回复', 'Copy latest reply'),
+            onClick: () => setCopyResult({ id: message.id, text: message.text, label: copyText(message.text) ? uiText('已复制', 'Copied') : uiText('复制失败', 'Copy failed') }),
+          }, icons.copy(), React.createElement('span', { 'aria-live': 'polite' }, copyResult?.id === message.id && copyResult.text === message.text ? copyResult.label : uiText('复制', 'Copy'))));
       });
       const canFinishSpeech = !compact && !snapshot.muted && snapshot.manualSubmitEnabled
         && (snapshot.state === 'listening' || snapshot.state === 'speaking');
@@ -950,29 +969,29 @@ window.__ModuleLoader__.load({
         compact && !compactLogo && React.createElement('div', { className: 'dsc-window-drag' }),
         React.createElement('div', { className: 'dsc-call-head', 'data-has-logo': headerLogo ? '' : undefined },
           headerLogo && React.createElement('img', { className: 'dsc-call-header-logo', src: headerLogo, alt: 'WorkPai', draggable: false }),
-          React.createElement('span', { className: 'dsc-call-title' }, snapshot.state === 'connecting' ? '正在连接…' : snapshot.state === 'speaking' ? (snapshot.muted ? '正在回复 · 麦克风已静音' : '正在回复 · 可以插话') : snapshot.muted ? '麦克风已静音' : snapshot.worker && !projectCall ? 'Worker 语音通话' : snapshot.allowScreenSharing ? '屏幕语音通话' : '语音通话'),
+          React.createElement('span', { className: 'dsc-call-title' }, snapshot.state === 'connecting' ? uiText('正在连接…', 'Connecting…') : snapshot.state === 'speaking' ? (snapshot.muted ? uiText('正在回复 · 麦克风已静音', 'Replying · Microphone muted') : uiText('正在回复 · 可以插话', 'Replying · Speak to interrupt')) : snapshot.muted ? uiText('麦克风已静音', 'Microphone muted') : snapshot.worker && !projectCall ? uiText('Worker 语音通话', 'Worker voice call') : snapshot.allowScreenSharing ? uiText('屏幕语音通话', 'Voice and screen call') : uiText('语音通话', 'Voice call')),
           React.createElement('div', { className: 'dsc-window-actions' },
-            React.createElement('button', { type: 'button', className: 'dsc-window-action', onClick: () => setWindowCompact(true), 'aria-label': '收起窗口' }, icons.minimize()),
-            React.createElement('button', { type: 'button', className: 'dsc-window-action dsc-window-close', onClick: hangup, 'aria-label': '关闭通话' }, icons.close()))),
+            React.createElement('button', { type: 'button', className: 'dsc-window-action', onClick: () => setWindowCompact(true), 'aria-label': uiText('收起窗口', 'Collapse window') }, icons.minimize()),
+            React.createElement('button', { type: 'button', className: 'dsc-window-action dsc-window-close', onClick: hangup, 'aria-label': uiText('关闭通话', 'Close call') }, icons.close()))),
         React.createElement('div', { className: 'dsc-call-transcript', ref: transcriptRef }, snapshot.messages.length === 0 && snapshot.activities.length === 0 && snapshot.spokenPendingTaskIds.length === 0
-          ? React.createElement('div', { className: 'dsc-call-empty' }, '你好，有什么想聊的？', snapshot.allowScreenSharing && React.createElement('small', null, '需要我看屏幕时，打开下方的共享按钮'))
+          ? React.createElement('div', { className: 'dsc-call-empty' }, uiText('你好，有什么想聊的？', 'Hi, what’s on your mind?'), snapshot.allowScreenSharing && React.createElement('small', null, uiText('需要我看屏幕时，打开下方的共享按钮', 'Use the share button below to show me your screen.')))
           : transcript),
         snapshot.approvals.length > 0 && React.createElement('div', { className: 'dsc-approval', role: 'status', 'aria-live': 'polite' },
-          React.createElement('div', { className: 'dsc-approval-title' }, '需要审批'),
-          React.createElement('div', { className: 'dsc-approval-detail' }, `需要确认：${snapshot.approvals[0].action}。请在 DSH Web 中审批${snapshot.approvals.length > 1 ? `（${snapshot.approvals.length} 项）` : ''}`)),
-        error && React.createElement('div', { className: 'dsc-call-error' }, error, snapshot.state === 'error' && React.createElement('button', { type: 'button', className: 'dsc-call-retry', onClick: retry }, '重试')),
+          React.createElement('div', { className: 'dsc-approval-title' }, uiText('需要审批', 'Approval required')),
+          React.createElement('div', { className: 'dsc-approval-detail' }, uiText('需要确认：{0}。请在 DSH Web 中审批{1}', 'Please review {0} in WorkPai{1}', snapshot.approvals[0].action, snapshot.approvals.length > 1 ? uiText('（{0} 项）', ' ({0} items)', snapshot.approvals.length) : ''))),
+        error && React.createElement('div', { className: 'dsc-call-error' }, error, snapshot.state === 'error' && React.createElement('button', { type: 'button', className: 'dsc-call-retry', onClick: retry }, uiText('重试', 'Retry'))),
         progressLabel && React.createElement('div', { className: 'dsc-call-progress' },
           React.createElement('span', { className: 'dsc-call-progress-text', role: 'status', 'aria-live': 'polite' }, progressLabel),
           processing && elapsed && React.createElement('span', { className: 'dsc-call-progress-time', 'aria-hidden': true }, elapsed)),
         canFinishSpeech && React.createElement('button', {
-          type: 'button', className: 'dsc-finish-speech', onClick: () => controller.finishAudio(), 'aria-label': '点击以发送',
-        }, '点击以发送'),
+          type: 'button', className: 'dsc-finish-speech', onClick: () => controller.finishAudio(), 'aria-label': uiText('点击以发送', 'Click to send'),
+        }, uiText('点击以发送', 'Click to send')),
         React.createElement('div', { className: 'dsc-composer' },
-          React.createElement('textarea', { className: 'dsc-input', ref: inputRef, rows: 1, value: draft, placeholder: '发信息...', onChange: (event) => setDraft(event.target.value), onKeyDown: (event: import('react').KeyboardEvent<HTMLTextAreaElement> & { isComposing?: boolean }) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); send(); } } }),
-          React.createElement('button', { type: 'button', className: 'dsc-send', disabled: !draft.trim() || snapshot.state === 'off', onClick: send, 'aria-label': '发送' }, icons.send())),
+          React.createElement('textarea', { className: 'dsc-input', ref: inputRef, rows: 1, value: draft, placeholder: uiText('发信息...', 'Message…'), onChange: (event) => setDraft(event.target.value), onKeyDown: (event: import('react').KeyboardEvent<HTMLTextAreaElement> & { isComposing?: boolean }) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); send(); } } }),
+          React.createElement('button', { type: 'button', className: 'dsc-send', disabled: !draft.trim() || snapshot.state === 'off', onClick: send, 'aria-label': uiText('发送', 'Send') }, icons.send())),
         React.createElement('div', { className: 'dsc-controls' },
           React.createElement('div', { className: 'dsc-interrupt-slot' },
-            snapshot.state === 'speaking' && React.createElement('button', { type: 'button', className: 'dsc-interrupt', onClick: () => controller.interruptResponse(), 'aria-label': '打断回复' }, icons.stop(), React.createElement('span', null, '打断回复'))),
+            snapshot.state === 'speaking' && React.createElement('button', { type: 'button', className: 'dsc-interrupt', onClick: () => controller.interruptResponse(), 'aria-label': uiText('打断回复', 'Interrupt reply') }, icons.stop(), React.createElement('span', null, uiText('打断回复', 'Interrupt reply')))),
           React.createElement('div', { className: 'dsc-control-group' },
             compactLogo && React.createElement('div', { className: 'dsc-compact-logo' },
               React.createElement('img', { src: compactLogo, alt: 'WorkPai', draggable: false })),
@@ -980,14 +999,14 @@ window.__ModuleLoader__.load({
               type: 'button', className: 'dsc-control', 'data-active': snapshot.screenSharing,
               disabled: !snapshot.allowScreenSharing || !canShareScreen(snapshot.state),
               onClick: () => controller.toggleScreenSharing(),
-              'aria-label': snapshot.screenSharing ? '停止共享屏幕' : '共享屏幕',
+              'aria-label': snapshot.screenSharing ? uiText('停止共享屏幕', 'Stop sharing') : uiText('共享屏幕', 'Share screen'),
             }, icons.screen()),
-            React.createElement('button', { type: 'button', className: 'dsc-control dsc-control-speaker', 'data-active': snapshot.speakerEnabled, 'aria-pressed': snapshot.speakerEnabled, onClick: () => controller.setSpeakerEnabled(!snapshot.speakerEnabled), 'aria-label': snapshot.speakerEnabled ? '关闭扬声器' : '打开扬声器' }, snapshot.speakerEnabled ? icons.speaker() : icons.speakerOff()),
-            React.createElement('button', { type: 'button', className: 'dsc-control dsc-control-mic', 'data-active': !snapshot.muted, 'data-muted': snapshot.muted, onClick: () => controller.setMuted(!snapshot.muted), 'aria-label': snapshot.muted ? '打开麦克风' : '静音' }, snapshot.muted ? icons.muted() : icons.mic()),
-            React.createElement('button', { type: 'button', className: 'dsc-control dsc-control-end', onClick: hangup, 'aria-label': '挂断' }, icons.phone()),
-            compact && React.createElement('button', { type: 'button', className: 'dsc-control dsc-control-expand', onClick: () => setWindowCompact(false), 'aria-label': '展开窗口' }, icons.expand()))),
+            React.createElement('button', { type: 'button', className: 'dsc-control dsc-control-speaker', 'data-active': snapshot.speakerEnabled, 'aria-pressed': snapshot.speakerEnabled, onClick: () => controller.setSpeakerEnabled(!snapshot.speakerEnabled), 'aria-label': snapshot.speakerEnabled ? uiText('关闭扬声器', 'Turn off speaker') : uiText('打开扬声器', 'Turn on speaker') }, snapshot.speakerEnabled ? icons.speaker() : icons.speakerOff()),
+            React.createElement('button', { type: 'button', className: 'dsc-control dsc-control-mic', 'data-active': !snapshot.muted, 'data-muted': snapshot.muted, onClick: () => controller.setMuted(!snapshot.muted), 'aria-label': snapshot.muted ? uiText('打开麦克风', 'Unmute microphone') : uiText('静音', 'Mute') }, snapshot.muted ? icons.muted() : icons.mic()),
+            React.createElement('button', { type: 'button', className: 'dsc-control dsc-control-end', onClick: hangup, 'aria-label': uiText('挂断', 'Hang up') }, icons.phone()),
+            compact && React.createElement('button', { type: 'button', className: 'dsc-control dsc-control-expand', onClick: () => setWindowCompact(false), 'aria-label': uiText('展开窗口', 'Expand window') }, icons.expand()))),
         contextMenu && React.createElement('div', { className: 'dsc-context-menu', style: { left: contextMenu.x, top: contextMenu.y }, role: 'menu', onPointerDown: (event) => event.stopPropagation() },
-          React.createElement('button', { type: 'button', role: 'menuitem', onClick: copyContextText }, '复制')));
+          React.createElement('button', { type: 'button', role: 'menuitem', onClick: copyContextText }, uiText('复制', 'Copy'))));
     }
 
     function showVoiceLaunchPopup(ctx: ClientContext, sessionId: string, message: string) {
@@ -996,7 +1015,7 @@ window.__ModuleLoader__.load({
     }
 
     function notifyOpenFailure(ctx: ClientContext, sessionId: string, error: unknown) {
-      const message = `无法打开屏幕语音通话：${String((error as { message?: unknown })?.message || error)}`;
+      const message = uiText('无法打开屏幕语音通话：{0}', 'Could not open voice call: {0}', String((error as { message?: unknown })?.message || error));
       showVoiceLaunchPopup(ctx, sessionId, message);
     }
 
@@ -1093,21 +1112,22 @@ window.__ModuleLoader__.load({
 
     function LiveReplyCopy({ text }: { text: string }) {
       const { copied, onCopy } = useClipboardCopy(text);
-      const label = copied ? '已复制' : '复制';
+      const label = copied ? uiText('已复制', 'Copied') : uiText('复制', 'Copy');
       return React.createElement(Tooltip, { label, side: 'bottom' },
         React.createElement('button', { type: 'button', className: 'dsc-reply-action', 'aria-label': label, onClick: onCopy },
           React.createElement(copied ? IconCheckOutlineRegular : IconCopyOutlineRegular)));
     }
 
     function MessageReadAloud({ sessionId, messageId, live = false }: { sessionId: string; messageId: string; live?: boolean }) {
+      useUiLocale();
       const auto = () => automatic?.sessionId === sessionId && matchesAssistant(messageId, automatic.messageId) ? automatic : undefined;
       const state = React.useSyncExternalStore(subscribePlayback, () => callOpen ? 'call'
         : manual?.sessionId === sessionId && manual.messageId === messageId ? manual.audible ? 'playing' : 'pending'
           : auto()?.started ? 'playing' : auto() ? 'pending' : 'idle');
       const active = state === 'playing' || state === 'pending';
       if (live && !active) return null;
-      const label = active ? '停止朗读' : '朗读';
-      return React.createElement(Tooltip, { label: state === 'call' ? '通话结束后可朗读' : label, side: 'bottom' },
+      const label = active ? uiText('停止朗读', 'Stop reading') : uiText('朗读', 'Read aloud');
+      return React.createElement(Tooltip, { label: state === 'call' ? uiText('通话结束后可朗读', 'Available after the call') : label, side: 'bottom' },
         React.createElement('button', { type: 'button', className: 'dsc-reply-action dsc-read-message', 'aria-label': label,
           'aria-disabled': state === 'call' || undefined, 'data-playing': active ? '' : undefined,
           onClick: () => {
@@ -1223,6 +1243,7 @@ window.__ModuleLoader__.load({
     }
 
     function DesktopLauncher({ sessionId, ctx }: { sessionId?: string; ctx: ClientContext }) {
+      useUiLocale();
       const marker = React.useRef<HTMLSpanElement>(null);
       React.useLayoutEffect(() => {
         if (!supportsReadAloud(sessionId) || !desktop?.readAloud) return;
@@ -1244,7 +1265,7 @@ window.__ModuleLoader__.load({
             .then(() => desktop.open(sessionId))
             .then(result => {
               if (result === 'active-call') {
-                showVoiceLaunchPopup(ctx, sessionId, '请先挂断当前通话，再发起新的语音通话。');
+                showVoiceLaunchPopup(ctx, sessionId, uiText('请先挂断当前通话，再发起新的语音通话。', 'End the current call before starting another one.'));
               }
             })
             .catch(error => notifyOpenFailure(ctx, sessionId, error))
@@ -1257,6 +1278,7 @@ window.__ModuleLoader__.load({
     }
 
     function OpenButton({ sessionId, ctx }: { sessionId?: string; ctx: ClientContext }) {
+      useUiLocale();
       const [launching, setLaunching] = React.useState(false);
       if (nativeMode) return null;
       const open = async () => {
@@ -1266,12 +1288,77 @@ window.__ModuleLoader__.load({
         catch (error) { notifyOpenFailure(ctx, sessionId, error); }
         finally { setLaunching(false); }
       };
-      return React.createElement('button', { type: 'button', className: 'dsc-toggle', disabled: launching, onClick: () => { void open(); }, 'aria-label': '发起屏幕语音通话' }, icons.phoneOutline());
+      return React.createElement('button', { type: 'button', className: 'dsc-toggle', disabled: launching, onClick: () => { void open(); }, 'aria-label': uiText('发起屏幕语音通话', 'Start voice and screen call') }, icons.phoneOutline());
     }
 
     const dictionaryCollator = new Intl.Collator('zh-Hans-CN-u-co-pinyin', { sensitivity: 'base', numeric: true });
 
+    const voiceTerms: Record<string, string> = {
+      '女声': 'Female', '男声': 'Male',
+      '普通话': 'Mandarin', '多语种与方言': 'Multilingual and dialects', '英语': 'English',
+      '保加利亚语': 'Bulgarian', '荷兰语': 'Dutch', '匈牙利语': 'Hungarian',
+      '罗马尼亚语': 'Romanian', '丹麦语': 'Danish', '克罗地亚语': 'Croatian',
+      '希腊语': 'Greek', '捷克语': 'Czech', '挪威语': 'Norwegian',
+      '瑞典语': 'Swedish', '印地语': 'Hindi', '斯洛伐克语': 'Slovak',
+      '芬兰语': 'Finnish', '乌尔都语': 'Urdu', '塞尔维亚语': 'Serbian',
+      '墨西哥西班牙语': 'Mexican Spanish', '立陶宛语': 'Lithuanian', '拉脱维亚语': 'Latvian',
+      '土耳其语': 'Turkish', '波斯语': 'Persian', '希伯来语': 'Hebrew',
+      '蒙古语': 'Mongolian', '斯洛文尼亚语': 'Slovenian', '阿塞拜疆语': 'Azerbaijani',
+      '波兰语': 'Polish', '加泰罗尼亚语': 'Catalan', '高棉语': 'Khmer',
+      '巴西葡萄牙语': 'Brazilian Portuguese', '老挝语': 'Lao', '格鲁吉亚语': 'Georgian',
+      '南非荷兰语': 'Afrikaans', '尼泊尔语': 'Nepali', '白俄罗斯语': 'Belarusian',
+      '马拉雅拉姆语': 'Malayalam', '卢森堡语': 'Luxembourgish', '阿尔巴尼亚语': 'Albanian',
+      '泰米尔语': 'Tamil', '僧伽罗语': 'Sinhala', '泰卢固语': 'Telugu',
+      '爱沙尼亚语': 'Estonian', '宿务语': 'Cebuano', '波斯尼亚语': 'Bosnian',
+      '缅甸语': 'Burmese', '亚美尼亚语': 'Armenian', '拉丁语': 'Latin',
+      '冰岛语': 'Icelandic', '马耳他语': 'Maltese', '斯瓦希里语': 'Swahili',
+      '哈萨克语': 'Kazakh', '塞舌尔克里奥尔语': 'Seychellois Creole', '乌克兰语': 'Ukrainian',
+      '日语': 'Japanese', '韩语': 'Korean', '法语': 'French',
+      '德语': 'German', '俄语': 'Russian', '意大利语': 'Italian',
+      '西班牙语': 'Spanish', '葡萄牙语': 'Portuguese', '阿拉伯语': 'Arabic',
+      '印尼语': 'Indonesian', '越南语': 'Vietnamese', '马来语': 'Malay',
+      '泰语': 'Thai', '菲律宾语（他加禄语）': 'Filipino (Tagalog)',
+      '甜妹': 'Sweet', '浪漫': 'Romantic', '风情': 'Expressive',
+      '元气': 'Energetic', '亲切': 'Friendly', '自然': 'Natural',
+      '俏丽': 'Lively', '可爱': 'Cute', '明亮': 'Bright',
+      '清亮': 'Clear', '柔和': 'Soft', '清甜': 'Light and sweet',
+      '纯净': 'Pure', '知性': 'Articulate', '清纯': 'Innocent',
+      '成熟': 'Mature', '质感': 'Rich', '气声': 'Breathy',
+      '稳重': 'Steady', '端庄': 'Dignified', '贵气': 'Refined',
+      '温柔': 'Gentle', '高亢': 'High-pitched', '热情': 'Enthusiastic',
+      '俏皮': 'Playful', '低沉': 'Deep', '浑厚': 'Resonant',
+      '沉稳': 'Composed', '磁性': 'Magnetic', '轻快': 'Upbeat',
+      'ABC口音': 'Chinese American accent', '温暖': 'Warm', '智慧': 'Wise',
+      '东北': 'Northeastern Chinese', '直率': 'Direct', '积极': 'Positive',
+      '多情': 'Emotional', '忧郁': 'Melancholic', '优雅': 'Elegant',
+      '温润': 'Mellow', '睿智': 'Insightful', '博才': 'Knowledgeable',
+      '干练': 'Efficient', '理智': 'Rational', '低音': 'Bass',
+      '懵懂': 'Naive', '英式女声': 'British female', '英式男声': 'British male',
+      '美式女声': 'American female', '美式男声': 'American male', '高傲妃子音': 'Regal and aloof',
+      '天真男童音': 'Innocent boy', '可爱甜美音': 'Sweet and cute', '顽皮少年音': 'Mischievous teen',
+      '温柔淡定女': 'Gentle and calm', '高雅气质女': 'Elegant and poised', '细腻柔声女': 'Delicate and soft',
+      '温婉邻家女': 'Warm and approachable', '元气甜美女': 'Bright and sweet', '温暖痴情男': 'Warm and devoted',
+      '睿智轻熟男': 'Mature and wise', '呆板大暖男': 'Earnest and warm', '阳光大男孩': 'Cheerful young man',
+      '古代诗仙男': 'Classical poet', '稚气呆板女': 'Childlike and earnest', '阳光男童声': 'Cheerful boy',
+      '戏剧化童声': 'Dramatic child', '飞天泡泡音': 'Bubbly', '飒爽利落女': 'Confident and crisp',
+      '温暖治愈女': 'Warm and soothing', '抑扬顿挫女': 'Expressive', '沉稳质感男': 'Steady and rich',
+      '利落从容女': 'Calm and direct', '优雅知性女': 'Elegant and articulate', '清爽利落男': 'Fresh and crisp',
+      '沉稳权威女': 'Calm and authoritative', '激情推销男': 'Enthusiastic salesperson',
+      '社交陪伴': 'Companionship', '广告营销': 'Advertising', '广播': 'Radio',
+      '客服助手': 'Customer support', '旁白': 'Narration', '有声书': 'Audiobooks',
+      '儿童故事': 'Children’s stories', '新闻播报': 'News', '语音助手': 'Voice assistants',
+      '音乐电台': 'Music radio', '配音讲解': 'Voice-over', '方言': 'Dialects',
+      '诗词朗诵': 'Poetry', '童声': 'Child voice', '英文': 'English',
+      '儿童陪伴': 'Children’s companion', '社交陪伴（精品中文）': 'Companionship (Mandarin)', '角色音': 'Characters',
+      '客服': 'Customer service', '社交陪伴（标杆音色）': 'Companionship (featured)', '消费电子-儿童有声书': 'Children’s audiobooks',
+      '消费电子-儿童陪伴': 'Children’s devices', '直播带货': 'Live shopping',
+    };
+    function englishVoiceTerms(value?: string) {
+      return value?.split('、').map(term => voiceTerms[term] ?? term).join(', ');
+    }
+
     function SettingsCard({ ctx }: { ctx: ClientContext }) {
+      useUiLocale();
       type SettingsResponse = import('./settings-types.js').SettingsResponse;
       type VoiceOption = import('./settings-types.js').VoiceOption;
       type SettingsDraft = Pick<ClientSettings, 'websocketUrl' | 'voice' | 'ttsVoice' | 'hotwords' | 'autoReadReplies'> & { rateMultiplier: string };
@@ -1322,12 +1409,12 @@ window.__ModuleLoader__.load({
         let active = true;
         const loadSettings = fetch(settingsPath).then(async (response) => {
           const value = await response.json() as SettingsResponse;
-          if (!response.ok || !value.ok) throw new Error('加载实时语音设置失败');
+          if (!response.ok || !value.ok) throw new Error(uiText('加载实时语音设置失败', 'Could not load voice settings'));
           if (active) applySaved(value);
         }).catch(() => {
           if (active) {
             setFailed(true);
-            setStatus('加载实时语音设置失败');
+            setStatus(uiText('加载实时语音设置失败', 'Could not load voice settings'));
           }
         });
         const loadKey = ctx.remote?.credentials?.describe?.([keyRef]).then((result) => {
@@ -1371,20 +1458,20 @@ window.__ModuleLoader__.load({
           const key = apiKey.trim();
           if (readAloudChanged && !voiceChanged && !key) {
             applySaved(await postJson<SettingsResponse>(settingsPath, { autoReadReplies: settings.autoReadReplies }));
-            setStatus('已保存自动朗读设置。');
+            setStatus(uiText('已保存自动朗读设置。', 'Automatic read-aloud settings saved.'));
             return;
           }
           const rateMultiplier = Number(settings.rateMultiplier);
           if (!Number.isFinite(rateMultiplier) || rateMultiplier < 0.5 || rateMultiplier > 2) {
-            throw new Error('语速倍率须在 0.5 到 2.0 之间');
+            throw new Error(uiText('语速倍率须在 0.5 到 2.0 之间', 'Choose a speed between 0.5 and 2.0'));
           }
           if (!settings.websocketUrl.trim()) {
-            throw new Error('请输入阿里云百炼业务空间的 WebSocket API 地址');
+            throw new Error(uiText('请输入阿里云百炼业务空间的 WebSocket API 地址', 'Enter the WebSocket API URL for your Alibaba Cloud Model Studio workspace'));
           }
           if (key) {
             const result = await ctx.remote.credentials.set(keyRef, key).catch(() => null);
             if (!result?.ok) {
-              throw new Error('API Key 保存失败');
+              throw new Error(uiText('API Key 保存失败', 'Could not save API key'));
             }
             setApiKey('');
             setKeyConfigured(true);
@@ -1395,7 +1482,7 @@ window.__ModuleLoader__.load({
               ...(readAloudChanged && { autoReadReplies }) });
             applySaved(result);
           }
-          setStatus('已保存。朗读设置即时生效，其他设置在下次通话时生效。');
+          setStatus(uiText('已保存。朗读设置即时生效，其他设置在下次通话时生效。', 'Saved. Read-aloud settings apply immediately. Other changes apply on your next call.'));
         } catch (error) {
           setFailed(true);
           setStatus(String((error as { message?: unknown })?.message || error));
@@ -1412,6 +1499,10 @@ window.__ModuleLoader__.load({
       };
 
       const voiceDetails = (option: VoiceOption | undefined) => {
+        if (option && !currentLanguage().startsWith('zh')) {
+          const details = [option.gender, option.chinese, option.style].map(englishVoiceTerms).filter(Boolean).join(' · ');
+          return option.scenario ? details + ' (' + englishVoiceTerms(option.scenario) + ')' : details;
+        }
         const details = [option?.gender, option?.chinese, option?.style].filter(Boolean).join(' · ');
         return option?.scenario ? `${details}（${option.scenario}）` : details;
       };
@@ -1421,19 +1512,19 @@ window.__ModuleLoader__.load({
         const hintId = `${id}-hint`;
         const details = voiceDetails(selectedTtsVoice);
         return React.createElement('div', { className: 'dsc-settings-field' },
-          React.createElement('label', { className: 'dsc-settings-label', htmlFor: id }, '音色'),
+          React.createElement('label', { className: 'dsc-settings-label', htmlFor: id }, uiText('音色', 'Voice')),
           React.createElement('select', {
             id, className: 'dsc-settings-input', 'aria-describedby': hintId,
             disabled: busy || availableTtsVoices.length === 0, value: ttsVoice,
             onChange: (event: import('react').ChangeEvent<HTMLSelectElement>) => update('ttsVoice', event.target.value),
           }, availableTtsVoices.map(option => React.createElement('option', { key: option.id, value: option.id },
-            [option.label, voiceDetails(option)].filter(Boolean).join(' · ')))),
+            [uiText(option.label, /\p{Script=Han}/u.test(option.label) ? option.id : option.label), voiceDetails(option)].filter(Boolean).join(' · ')))),
           React.createElement('p', { id: hintId, className: 'dsc-settings-hint' },
             details && `${details} · `,
             React.createElement('a', {
               href: 'https://help.aliyun.com/zh/model-studio/qwen-audio-tts-voice-list#qwen-audio-3-1-tts-flash',
               target: '_blank', rel: 'noopener noreferrer',
-            }, '查看官方说明和试听')));
+            }, uiText('查看官方说明和试听', 'Voice guide and samples'))));
       };
 
       const openDictionary = () => {
@@ -1471,11 +1562,11 @@ window.__ModuleLoader__.load({
         if (!wordEdit) return;
         const word = wordEdit.value.trim();
         if (!word) {
-          setWordError('请输入词或短语。');
+          setWordError(uiText('请输入词或短语。', 'Enter a word or phrase.'));
         } else if (/[\r\n\u2028\u2029]/.test(word)) {
-          setWordError('每条只能填写一个词或短语。');
+          setWordError(uiText('每条只能填写一个词或短语。', 'Enter one word or phrase at a time.'));
         } else if (dictionaryDraft.some((entry, index) => entry === word && index !== wordEdit.index)) {
-          setWordError('这个词已在词库中。');
+          setWordError(uiText('这个词已在词库中。', 'This word is already in the dictionary.'));
         } else {
           const index = wordEdit.index;
           setDictionaryDraft(words => {
@@ -1495,9 +1586,9 @@ window.__ModuleLoader__.load({
           React.createElement('div', { className: 'dsc-dictionary-prompt' },
             React.createElement('input', {
               id: 'dsc-dictionary-input', ref: wordInputRef, className: 'dsc-settings-input', type: 'text', spellCheck: false,
-              'aria-label': inline ? '编辑词条' : '添加词条',
+              'aria-label': inline ? uiText('编辑词条', 'Edit entry') : uiText('添加词条', 'Add entry'),
               'aria-invalid': Boolean(wordError), 'aria-describedby': wordError ? 'dsc-dictionary-word-error' : undefined,
-              placeholder: '例如 DeepSeek Harness', value: edit.value,
+              placeholder: uiText('例如 DeepSeek Harness', 'For example, DeepSeek Harness'), value: edit.value,
               onChange: (event: import('react').ChangeEvent<HTMLInputElement>) => {
                 setWordEdit({ ...edit, value: event.target.value });
                 setWordError('');
@@ -1511,12 +1602,12 @@ window.__ModuleLoader__.load({
             }),
             React.createElement('button', {
               id: 'dsc-dictionary-cancel-word', type: 'button', className: buttonClass ?? 'dsc-settings-discard',
-              title: inline ? '取消' : undefined, 'aria-label': inline ? '取消编辑' : undefined, onClick: cancelWordEdit,
-            }, inline ? icons.close() : '取消'),
+              title: inline ? uiText('取消', 'Cancel') : undefined, 'aria-label': inline ? uiText('取消编辑', 'Cancel editing') : undefined, onClick: cancelWordEdit,
+            }, inline ? icons.close() : uiText('取消', 'Cancel')),
             React.createElement('button', {
               id: 'dsc-dictionary-commit-word', type: 'button', className: buttonClass ?? 'dsc-settings-save',
-              title: inline ? '更新' : undefined, 'aria-label': inline ? '更新词条' : undefined, onClick: commitWord,
-            }, inline ? svg(['m5 12 4 4L19 6'], 17) : '加入')),
+              title: inline ? uiText('更新', 'Update') : undefined, 'aria-label': inline ? uiText('更新词条', 'Update entry') : undefined, onClick: commitWord,
+            }, inline ? svg(['m5 12 4 4L19 6'], 17) : uiText('加入', 'Add'))),
           wordError && React.createElement('p', { id: 'dsc-dictionary-word-error', className: 'dsc-dictionary-error', role: 'alert' }, wordError));
       };
 
@@ -1530,31 +1621,31 @@ window.__ModuleLoader__.load({
       },
         React.createElement('div', { className: 'dsc-dictionary-panel' },
           React.createElement('header', { className: 'dsc-dictionary-header' },
-            React.createElement('h2', { id: 'dsc-dictionary-title' }, '个人词库'),
+            React.createElement('h2', { id: 'dsc-dictionary-title' }, uiText('个人词库', 'Personal dictionary')),
             React.createElement('div', { className: 'dsc-dictionary-actions' },
               React.createElement('input', {
                 id: 'dsc-dictionary-search', type: 'search', className: 'dsc-settings-input dsc-dictionary-search',
-                'aria-label': '搜索词条', placeholder: '搜索词条', value: dictionarySearch, spellCheck: false,
+                'aria-label': uiText('搜索词条', 'Search entries'), placeholder: uiText('搜索词条', 'Search entries'), value: dictionarySearch, spellCheck: false,
                 disabled: wordEdit !== null || confirmClear,
                 onChange: (event: import('react').ChangeEvent<HTMLInputElement>) => setDictionarySearch(event.target.value),
               }),
               React.createElement('button', {
                 id: 'dsc-dictionary-clear', type: 'button', className: 'dsc-settings-discard',
                 disabled: dictionaryDraft.length === 0 || confirmClear, onClick: () => { cancelWordEdit(); setConfirmClear(true); },
-              }, '清空'),
+              }, uiText('清空', 'Clear')),
               React.createElement('button', {
                 id: 'dsc-dictionary-add', type: 'button', className: 'dsc-settings-save',
                 disabled: wordEdit !== null || confirmClear, onClick: () => startWordEdit(),
-              }, '添加'))),
+              }, uiText('添加', 'Add')))),
           confirmClear && React.createElement('div', { className: 'dsc-dictionary-prompt' },
-            React.createElement('span', null, `清空全部 ${dictionaryDraft.length} 个词条？`),
+            React.createElement('span', null, uiText('清空全部 {0} 个词条？', 'Clear all {0} entries?', dictionaryDraft.length)),
             React.createElement('button', {
               id: 'dsc-dictionary-cancel-clear', type: 'button', className: 'dsc-settings-discard', onClick: () => setConfirmClear(false),
-            }, '取消'),
+            }, uiText('取消', 'Cancel')),
             React.createElement('button', {
               id: 'dsc-dictionary-confirm-clear', type: 'button', className: 'dsc-settings-save',
               onClick: () => { setDictionaryDraft([]); setConfirmClear(false); },
-            }, '确认清空')),
+            }, uiText('确认清空', 'Clear all'))),
           wordEdit && wordEdit.index === undefined && renderWordEditor(wordEdit),
           React.createElement('div', { className: 'dsc-dictionary-list' },
             visibleWords.length ? React.createElement('ul', null,
@@ -1563,19 +1654,19 @@ window.__ModuleLoader__.load({
                   React.createElement('span', { className: 'dsc-dictionary-word', title: word }, word),
                   React.createElement('div', { className: 'dsc-dictionary-actions dsc-dictionary-row-actions' },
                     React.createElement('button', {
-                      type: 'button', className: 'dsc-dictionary-icon', title: '编辑', 'aria-label': `编辑 ${word}`,
+                      type: 'button', className: 'dsc-dictionary-icon', title: uiText('编辑', 'Edit'), 'aria-label': uiText('编辑 {0}', 'Edit {0}', word),
                       disabled: wordEdit !== null || confirmClear, onClick: () => startWordEdit(index),
                     }, svg(['m15 5 4 4', 'm4 16 11-11a2.8 2.8 0 0 1 4 4L8 20H4Z'], 17)),
                     React.createElement('button', {
-                      type: 'button', className: 'dsc-dictionary-icon', title: '删除', 'aria-label': `删除 ${word}`,
+                      type: 'button', className: 'dsc-dictionary-icon', title: uiText('删除', 'Delete'), 'aria-label': uiText('删除 {0}', 'Delete {0}', word),
                       disabled: wordEdit !== null || confirmClear, onClick: () => setDictionaryDraft(words => words.filter(entry => entry !== word)),
                     }, svg(['M4 7h16', 'M9 7V4h6v3', 'm6 7 1 13h10l1-13', 'M10 11v5', 'M14 11v5'], 17))))))) :
-              React.createElement('p', { className: 'dsc-dictionary-empty' }, dictionaryDraft.length ? '没有找到匹配的词条' : '词库为空')),
+              React.createElement('p', { className: 'dsc-dictionary-empty' }, dictionaryDraft.length ? uiText('没有找到匹配的词条', 'No matching entries') : uiText('词库为空', 'Your dictionary is empty'))),
           React.createElement('footer', { className: 'dsc-settings-footer dsc-dictionary-footer' },
-            React.createElement('p', { className: 'dsc-settings-status' }, '完成后请保存设置，下次通话生效。'),
+            React.createElement('p', { className: 'dsc-settings-status' }, uiText('完成后请保存设置，下次通话生效。', 'Save settings when you finish. Changes apply on your next call.')),
             React.createElement('button', {
               id: 'dsc-dictionary-cancel', type: 'button', className: 'dsc-settings-discard', onClick: closeDictionary,
-            }, '取消'),
+            }, uiText('取消', 'Cancel')),
             React.createElement('button', {
               id: 'dsc-dictionary-done', type: 'button', className: 'dsc-settings-save', disabled: wordEdit !== null || confirmClear,
               onClick: () => {
@@ -1585,55 +1676,56 @@ window.__ModuleLoader__.load({
                 }
                 closeDictionary();
               },
-            }, '完成'))));
+            }, uiText('完成', 'Done')))));
 
       return React.createElement('section', { className: 'dsc-settings', 'data-open': true },
         React.createElement('div', { className: 'dsc-settings-head' },
-          React.createElement('h2', { className: 'dsc-settings-head-text dsc-settings-name' }, '语音'),
-          dirty && React.createElement('span', { className: 'dsc-settings-pending' }, '未保存')),
+          React.createElement('h2', { className: 'dsc-settings-head-text dsc-settings-name' }, uiText('语音', 'Voice')),
+          dirty && React.createElement('span', { className: 'dsc-settings-pending' }, uiText('未保存', 'Unsaved'))),
         React.createElement('div', { className: 'dsc-settings-body' },
           React.createElement('div', { className: 'dsc-settings-field' },
             React.createElement('div', { className: 'dsc-settings-label' },
-              React.createElement('label', { htmlFor: 'dsc-realtime-url' }, 'WebSocket API 地址'),
-              '（',
+              React.createElement('label', { htmlFor: 'dsc-realtime-url' }, uiText('WebSocket API 地址', 'WebSocket API URL')),
+              uiText('（', ' ('),
               React.createElement('a', {
                 href: 'https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key',
                 target: '_blank', rel: 'noopener noreferrer',
-              }, '阿里云百炼'),
-              '）'),
+              }, uiText('阿里云百炼', 'Alibaba Cloud Model Studio')),
+              uiText('）', ')')),
             React.createElement('input', {
               id: 'dsc-realtime-url', className: 'dsc-settings-input', type: 'url', autoComplete: 'off', spellCheck: false,
               disabled: busy, value: settings.websocketUrl,
-              placeholder: 'wss://<业务空间 ID>.<地域>.maas.aliyuncs.com/api-ws/v1/realtime',
+              placeholder: uiText('wss://<业务空间 ID>.<地域>.maas.aliyuncs.com/api-ws/v1/realtime', 'wss://<workspace-id>.<region>.maas.aliyuncs.com/api-ws/v1/realtime'),
               'aria-describedby': 'dsc-realtime-url-hint',
               onChange: (event: import('react').ChangeEvent<HTMLInputElement>) => {
                 update('websocketUrl', event.target.value);
               },
             }),
             React.createElement('p', { className: 'dsc-settings-hint', id: 'dsc-realtime-url-hint' },
-              '填写与 API Key 同地域的百炼业务空间地址。北京用 cn-beijing，新加坡用 ap-southeast-1。')),
+              uiText('填写与 API Key 同地域的百炼业务空间地址。北京用 cn-beijing，新加坡用 ap-southeast-1。',
+                'Use the workspace URL for your API key’s region. Use cn-beijing for Beijing or ap-southeast-1 for Singapore.'))),
           React.createElement('div', { className: 'dsc-settings-field' },
             React.createElement('div', { className: 'dsc-settings-field-head' },
               React.createElement('label', { className: 'dsc-settings-label', htmlFor: 'dsc-realtime-api-key' }, 'API Key'),
-              React.createElement('span', { className: keyConfigured ? 'dsc-settings-badge' : 'dsc-settings-badge-muted' }, keyConfigured ? '已设置' : '未设置')),
+              React.createElement('span', { className: keyConfigured ? 'dsc-settings-badge' : 'dsc-settings-badge-muted' }, keyConfigured ? uiText('已设置', 'Configured') : uiText('未设置', 'Not set'))),
             React.createElement('input', {
               id: 'dsc-realtime-api-key', className: 'dsc-settings-input', type: 'password',
               autoComplete: 'off', disabled: busy, value: apiKey,
-              placeholder: keyConfigured ? '留空表示不修改' : '输入与 WebSocket 地址对应的 API Key',
+              placeholder: keyConfigured ? uiText('留空表示不修改', 'Leave blank to keep the current key') : uiText('输入与 WebSocket 地址对应的 API Key', 'Enter the API key for this WebSocket URL'),
               onChange: (event) => { setApiKey(event.target.value); setStatus(''); setFailed(false); },
             }),
-            React.createElement('p', { className: 'dsc-settings-hint' }, 'API Key 保存在 DSH 凭据库。')),
+            React.createElement('p', { className: 'dsc-settings-hint' }, uiText('API Key 保存在 DSH 凭据库。', 'Your API key is stored in the DSH credential store.'))),
           renderTtsVoiceField(),
           desktop?.readAloud && React.createElement('div', { className: 'dsc-settings-field' },
             React.createElement('div', { className: 'dsc-settings-field-head' },
-              React.createElement('span', { className: 'dsc-settings-label' }, '回复自动朗读'),
-              React.createElement(Switch, { className: 'dsc-auto-read-switch', label: '回复自动朗读', checked: settings.autoReadReplies, disabled: busy,
+              React.createElement('span', { className: 'dsc-settings-label' }, uiText('回复自动朗读', 'Read replies aloud automatically')),
+              React.createElement(Switch, { className: 'dsc-auto-read-switch', label: uiText('回复自动朗读', 'Read replies aloud automatically'), checked: settings.autoReadReplies, disabled: busy,
                 onChange: (enabled: boolean) => update('autoReadReplies', enabled) })),
             React.createElement('p', { className: 'dsc-settings-hint', id: 'dsc-auto-read-hint' },
-              '适用于所有项目主会话。会话右上角菜单也可以更改此设置。',
-              (!savedSettings.websocketUrl || !keyConfigured) && ' 可先保存开关，配置百炼地址和 API Key 后即可朗读。')),
+              uiText('适用于所有项目主会话。会话右上角菜单也可以更改此设置。', 'Applies to all main project chats. You can also change it in the top-right chat menu.'),
+              (!savedSettings.websocketUrl || !keyConfigured) && uiText(' 可先保存开关，配置百炼地址和 API Key 后即可朗读。', ' You can save this setting now and add the Model Studio URL and API key later.'))),
           React.createElement('div', { className: 'dsc-settings-field' },
-            React.createElement('label', { className: 'dsc-settings-label', htmlFor: 'dsc-realtime-rate' }, '朗读语速倍率'),
+            React.createElement('label', { className: 'dsc-settings-label', htmlFor: 'dsc-realtime-rate' }, uiText('朗读语速倍率', 'Read-aloud speed')),
             React.createElement('input', {
               id: 'dsc-realtime-rate', className: 'dsc-settings-input', type: 'number',
               min: 0.5, max: 2, step: 0.1, disabled: busy, value: settings.rateMultiplier,
@@ -1643,17 +1735,18 @@ window.__ModuleLoader__.load({
             React.createElement('button', {
               id: 'dsc-realtime-hotwords', type: 'button', className: 'dsc-settings-input dsc-dictionary-entry',
               disabled: busy, 'aria-haspopup': 'dialog', 'aria-controls': 'dsc-dictionary-dialog', onClick: openDictionary,
-            }, React.createElement('span', null, '个人词库'), React.createElement('span', null, `${settings.hotwords.length} 个词条 ›`)),
+            }, React.createElement('span', null, uiText('个人词库', 'Personal dictionary')), React.createElement('span', null, uiText('{0} 个词条 ›', '{0} entries ›', settings.hotwords.length))),
             renderDictionary()),
           React.createElement('div', { className: 'dsc-settings-footer' },
-            React.createElement('p', { className: 'dsc-settings-status', role: 'status', 'data-error': failed }, loading ? '正在加载…' : status),
-            React.createElement('button', { type: 'button', className: 'dsc-settings-discard', disabled: !dirty || busy, onClick: discard }, '放弃'),
-            React.createElement('button', { type: 'button', className: 'dsc-settings-save', disabled: !dirty || busy, onClick: save }, saving ? '保存中…' : '保存'))));
+            React.createElement('p', { className: 'dsc-settings-status', role: 'status', 'data-error': failed }, loading ? uiText('正在加载…', 'Loading…') : status),
+            React.createElement('button', { type: 'button', className: 'dsc-settings-discard', disabled: !dirty || busy, onClick: discard }, uiText('放弃', 'Discard')),
+            React.createElement('button', { type: 'button', className: 'dsc-settings-save', disabled: !dirty || busy, onClick: save }, saving ? uiText('保存中…', 'Saving…') : uiText('保存', 'Save')))));
     }
 
-    const inject = ['conversation', 'sessions', 'slots', 'uiWorkspace', 'remote', 'remote.credentials',
+    const inject = ['locale', 'conversation', 'sessions', 'slots', 'uiWorkspace', 'remote', 'remote.credentials',
       ...(desktop?.readAloud && !nativeMode ? ['contextMenus'] : [])];
     function apply(ctx: ClientContext) {
+      uiLocale = ctx.locale;
       if (nativeMode) {
         document.documentElement.dataset.screenVoiceNative = '1';
         if (nativeSessionId) queueMicrotask(() => { try { ctx.uiWorkspace.openSession(nativeSessionId); } catch { /* call reports errors */ } });
@@ -1683,8 +1776,8 @@ window.__ModuleLoader__.load({
               const response = await fetch(settingsPath, { signal });
               const value = await response.json() as import('./settings-types.js').SettingsResponse;
               if (!response.ok || !value.ok) return [];
-              return [{ id: 'toggle', label: value.autoReadReplies ? '关闭自动朗读' : '开启自动朗读', icon: { key },
-                failureLabel: '无法保存自动朗读设置', run: async () => {
+              return [{ id: 'toggle', label: value.autoReadReplies ? uiText('关闭自动朗读', 'Turn off automatic read-aloud') : uiText('开启自动朗读', 'Turn on automatic read-aloud'), icon: { key },
+                failureLabel: uiText('无法保存自动朗读设置', 'Could not save read-aloud settings'), run: async () => {
                   await postJson(settingsPath, { autoReadReplies: !value.autoReadReplies });
                 } }];
             },
@@ -1696,7 +1789,7 @@ window.__ModuleLoader__.load({
         disposers.push(installSpeechTagRendering(ctx.slots));
         const settingsSection = { id: 'screen-voice-settings', order: 60 };
         disposers.push(ctx.slots.inject('settings.section', () => ctx.slots.register({
-          ...settingsSection, name: 'settings.section', label: () => '语音',
+          ...settingsSection, name: 'settings.section', label: () => uiText('语音', 'Voice'),
         }, () => React.createElement(SettingsCard, { ctx }))));
         disposers.push(ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
           ...settingsSection, name: 'settings.section.icon',

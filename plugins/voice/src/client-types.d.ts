@@ -64,6 +64,11 @@ declare global {
   type ClientChatRenderer = React.ComponentType<{ node: ClientChatNode }>;
   interface ClientChatEntry { component: ClientChatRenderer; readonly options: { readonly key?: string } }
   interface ClientContext {
+    locale: {
+      getSnapshot(): { active: string };
+      subscribe(notify: () => void): () => void;
+      resolveText(text: { zh: string; en: string }): string;
+    };
     contextMenus?: {
       register(contribution: {
         id: string;

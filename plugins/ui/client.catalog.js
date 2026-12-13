@@ -1,12 +1,12 @@
 window.__ModuleLoader__.load({
   id: 'ui', chunk: 'client.catalog.js',
-  factory: require => {
+  factory: require => ({ uiText }) => {
     const { createElement: h, useEffect, useState } = require('react');
     const { IconCheckOutlineRegular, IconEllipsisOutlineRegular, IconNewChatOutlineRegular, IconPlusOutlineRegular,
       IconSearchOutlineRegular, IconTrashOutlineRegular, Menu, Switch } = require('@deepseek-ai/dsh-client-ui-primitives');
-    const tabs = [{ id: 'market', label: '市场' }, { id: 'installed', label: '已安装' }];
-    const allCategory = { id: 'all', label: '全部' };
-    const customCategory = { id: 'custom', label: '自定义' };
+    const tabs = [{ id: 'market', get label() { return uiText('市场', 'Marketplace'); } }, { id: 'installed', get label() { return uiText('已安装', 'Installed'); } }];
+    const allCategory = { id: 'all', get label() { return uiText('全部', 'All'); } };
+    const customCategory = { id: 'custom', get label() { return uiText('自定义', 'Custom'); } };
 
     function useCatalogView() {
       const [tab, setTab] = useState('market');
@@ -32,7 +32,7 @@ window.__ModuleLoader__.load({
       const panel = id + '-panel';
       const headingId = id + '-heading';
       const tabId = value => id + '-tab-' + value;
-      const searchLabel = '搜索' + label;
+      const searchLabel = uiText('搜索', 'Search ') + label;
       function navigateTabs(event) {
         const other = tab === 'market' ? 'installed' : 'market';
         const next = { ArrowLeft: other, ArrowRight: other, Home: 'market', End: 'installed' }[event.key];
@@ -51,23 +51,24 @@ window.__ModuleLoader__.load({
               h('input', { type: 'search', 'aria-label': searchLabel, placeholder: searchLabel, value: search,
                 onChange: event => setSearch(event.target.value) })),
             headerAction)),
-        h('div', { className: 'workpai-connector-nav', role: 'tablist', 'aria-label': label + '页面', onKeyDown: navigateTabs },
+        h('div', { className: 'workpai-connector-nav', role: 'tablist', 'aria-label': label + uiText('页面', ' view'), onKeyDown: navigateTabs },
           tabs.map(({ id, label }) => h('button', { key: id, type: 'button', role: 'tab', id: tabId(id),
             'aria-controls': panel, 'aria-selected': tab === id, tabIndex: tab === id ? 0 : -1,
             onClick: () => selectTab(id) }, label,
           ready && h('span', { className: 'workpai-connector-count' }, id === 'market' ? market.length : installed.length)))),
         error,
-        !ready && !error && h('p', { role: 'status' }, '正在加载' + label + '…'),
-        !ready && error && onRetry && h('button', { type: 'button', onClick: onRetry }, '重试'),
+        !ready && !error && h('p', { role: 'status' }, uiText('正在加载', 'Loading ') + label + '…'),
+        !ready && error && onRetry && h('button', { type: 'button', onClick: onRetry }, uiText('重试', 'Retry')),
         ready && h('section', { id: panel, role: 'tabpanel', 'aria-labelledby': tabId(tab) },
-          h('div', { className: 'workpai-connector-categories', role: 'group', 'aria-label': label + '分类' },
+          h('div', { className: 'workpai-connector-categories', role: 'group', 'aria-label': label + uiText('分类', ' categories') },
             categoryList.map(({ id, label }) => h('button', {
               key: id, type: 'button', 'aria-pressed': activeCategory === id, onClick: () => setCategory(id),
             }, label))),
           visible.length ? h('div', { className: 'workpai-connector-grid' }, visible.map(renderCard))
-            : h('p', { className: 'workpai-connector-empty' }, term ? '没有匹配的' + label + '。'
-              : activeCategory !== allCategory.id ? '此分类暂无' + label + '。'
-                : tab === 'installed' ? '暂无已安装的' + label + '。' : '市场暂无' + label + '。')));
+            : h('p', { className: 'workpai-connector-empty' }, term ? uiText('没有匹配的{0}。', 'No matches found.', label)
+              : activeCategory !== allCategory.id ? uiText('此分类暂无{0}。', 'This category is empty.', label)
+                : tab === 'installed' ? uiText('暂无已安装的{0}。', 'Nothing installed yet.', label)
+                  : uiText('市场暂无{0}。', 'Nothing available in the marketplace yet.', label))));
     }
 
     function CatalogMenu({ name, canTry, disabled, onSelect }) {
@@ -77,17 +78,17 @@ window.__ModuleLoader__.load({
         open, portal: true, align: 'end', autoFocus: true, listClassName: 'workpai-glass-menu',
         onClose: () => setOpen(false), onSelect: action => { setOpen(false); onSelect(action); },
         items: [
-          { id: 'try', label: '试用', icon: h(IconNewChatOutlineRegular, { size: 16 }), disabled: !canTry },
-          { id: 'delete', label: '删除', icon: h(IconTrashOutlineRegular, { size: 16 }), danger: true },
+          { id: 'try', label: uiText('试用', 'Try'), icon: h(IconNewChatOutlineRegular, { size: 16 }), disabled: !canTry },
+          { id: 'delete', label: uiText('删除', 'Delete'), icon: h(IconTrashOutlineRegular, { size: 16 }), danger: true },
         ],
-        anchor: h('button', { type: 'button', className: 'workpai-connector-more', title: '更多操作',
-          'aria-label': name + ' 更多操作', 'aria-haspopup': 'menu', 'aria-expanded': open,
+        anchor: h('button', { type: 'button', className: 'workpai-connector-more', title: uiText('更多操作', 'More actions'),
+          'aria-label': name + uiText(' 更多操作', ' actions'), 'aria-haspopup': 'menu', 'aria-expanded': open,
           disabled, onClick: () => setOpen(value => !value) }, h(IconEllipsisOutlineRegular, { size: 18, 'aria-hidden': true })),
       });
     }
 
     function CatalogSwitch({ item, disabled, onToggle }) {
-      return h(Switch, { label: '启用 ' + item.name, title: item.enabled ? '停用' : '启用',
+      return h(Switch, { label: uiText('启用 ', 'Enable ') + item.name, title: item.enabled ? uiText('停用', 'Disable') : uiText('启用', 'Enable'),
         checked: item.enabled, disabled, className: 'workpai-connector-switch', onChange: onToggle });
     }
 

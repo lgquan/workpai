@@ -129,6 +129,59 @@ async function settle(settings, action) {
   return state.phase;
 }
 
+test('Fresh Windows installs notify about updates after 30 seconds and every 12 hours until disabled', async t => {
+  const directory = await temporary(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const notifications = [];
+  const changes = [];
+  const settings = desktop(t, directory, {
+    notify: (...args) => notifications.push(args),
+    onUpdateChange: available => changes.push(available),
+  });
+  const initial = await settings.command('locale', 'zh-CN');
+  assert.equal(initial.autoCheck, true);
+  assert.equal(initial.autoDownload, false);
+  t.mock.timers.tick(29_999);
+  assert.equal((await settings.command('read')).phase, 'idle');
+  t.mock.timers.tick(1);
+  assert.equal(await settle(settings, 'read'), 'available');
+  assert.deepEqual(notifications, [['available', version, 'zh-CN']]);
+  t.mock.timers.tick(12 * 3_600_000);
+  assert.equal(await settle(settings, 'read'), 'available');
+  assert.equal(notifications.length, 2);
+  assert.deepEqual(changes, [true]);
+  await settings.command('set', 'autoCheck', false);
+  settings.close();
+  const restarted = desktop(t, directory);
+  t.mock.timers.tick(30_000);
+  const state = await restarted.command('read');
+  assert.equal(state.autoCheck, false);
+  assert.equal(state.phase, 'idle');
+});
+
+test('Manual update checks retain the badge across retries until the current version is confirmed', async t => {
+  const directory = await temporary(t);
+  const changes = [];
+  let request = response;
+  const settings = desktop(t, directory, {
+    request: url => request(url),
+    onUpdateChange: available => changes.push(available),
+  });
+  assert.equal(settings.updateAvailable, false);
+  assert.equal(await settle(settings, 'check'), 'available');
+  assert.equal(settings.updateAvailable, true);
+  request = () => new Response(null, { status: 503 });
+  assert.equal((await settings.command('check')).phase, 'checking');
+  assert.equal(settings.updateAvailable, true);
+  assert.equal(await settle(settings, 'read'), 'checkError');
+  assert.equal(settings.updateAvailable, true);
+  assert.deepEqual(changes, [true]);
+  request = () => Response.json({ tag_name: 'v' + check.version });
+  assert.equal(await settle(settings, 'check'), 'current');
+  assert.equal(settings.updateAvailable, false);
+  assert.deepEqual(changes, [true, false]);
+});
+
 test('Update checks follow the OS language even with an opposite UI language and a saved legacy source', async t => {
   const directory = await temporary(t);
   const file = join(directory, 'desktop-settings.json');
@@ -224,7 +277,9 @@ test('Sign, auto-download, defer, handle busy state and recheck after confirmati
   await settings.command('locale', 'zh');
   await settings.command('set', 'autoDownload', true);
   assert.equal(await settle(settings, 'check'), 'ready');
+  assert.equal(settings.updateAvailable, true);
   assert.equal(await settle(settings, 'install'), 'ready');
+  assert.equal(settings.updateAvailable, true);
   confirm = true;
   assert.equal(await settle(settings, 'install'), 'busy');
   assert.equal(launches, 0);

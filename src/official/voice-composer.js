@@ -9,6 +9,10 @@
     card.toggleAttribute('data-workpai-voice-active', activeSessionId !== null && activeSessionId === composerSessionId);
   }
 
+  function updateLabel(start) {
+    start.setAttribute('aria-label', document.documentElement.lang.startsWith('zh') ? '发起语音通话' : 'Start voice call');
+  }
+
   function mount(card) {
     if (!card.isConnected) return;
     updateVoiceState(card);
@@ -25,7 +29,7 @@
     // Reuse the native action's sizing and alignment across layouts.
     start.className = send.className;
     start.setAttribute('data-workpai-voice-start', '');
-    start.setAttribute('aria-label', '发起语音通话');
+    updateLabel(start);
     const wave = document.createElement('span');
     wave.className = 'workpai-voice-wave';
     wave.setAttribute('aria-hidden', 'true');
@@ -63,12 +67,15 @@
     cards.forEach(mount);
   });
   observer.observe(app, { childList: true, subtree: true, attributeFilter: ['data-conversation-session'] });
+  const language = new MutationObserver(() => app.querySelectorAll('[data-workpai-voice-start]').forEach(updateLabel));
+  language.observe(document.documentElement, { attributeFilter: ['lang'] });
   const unsubscribe = window.officialDesktop?.onVoiceSession(sessionId => {
     activeSessionId = sessionId;
     app.querySelectorAll(cardSelector).forEach(updateVoiceState);
   });
   window.addEventListener('pagehide', () => {
     observer.disconnect();
+    language.disconnect();
     unsubscribe?.();
   }, { once: true });
 })();

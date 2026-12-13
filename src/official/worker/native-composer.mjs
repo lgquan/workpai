@@ -137,7 +137,7 @@ const adaptations = {
           const { skills: installed } = await response.json();
           rows.push(...installed.filter(skill => skill.installed).map(skill => ({
             name: skill.id, label: skill.name, value: skill.id, disabled: !skill.enabled,
-            description: skill.enabled ? skill.description : ['未启用', skill.description].filter(Boolean).join(' · '),
+            description: skill.enabled ? skill.description : [document.documentElement.lang.startsWith('zh') ? '未启用' : 'Disabled', skill.description].filter(Boolean).join(' · '),
           })));
         } catch (error) {
           if (!signal.aborted) console.warn('[WorkPai] Could not load installed skills:', error);

@@ -1394,6 +1394,98 @@ test('one-shot file approvals keep Worker access and scope each answer to its ow
   assert.deepEqual(accesses, ['read-only', 'read-only', 'read-only', 'read-only']);
 });
 
+test('sidebar browser uses effective project permissions for each run',
+  { timeout: 10_000 }, async t => {
+    const received = [];
+    const fixture = await workerFixture(t, async ({ onEvent, sidebarBrowser, signal }) => {
+      await onEvent({ type: 'started', sessionId: sdkSession });
+      await sidebarBrowser('read', {}, signal);
+      if (received.at(-1) === 'full-access') {
+        const result = await sidebarBrowser('act', { steps: [{ action: 'click', target: { name: '发布' } }] }, signal);
+        assert.equal(result.status, 'stopped');
+      }
+      return { sessionId: sdkSession, text: 'Done' };
+    }, { async controlBrowser(control, signal, confirm) {
+      if (control.operation === 'act') {
+        assert.equal(control.access, 'full-access');
+        const allowed = await confirm({ action: 'click', origin: 'https://example.test', label: '发布' }, signal);
+        assert.equal(allowed, false);
+        return { status: 'stopped' };
+      }
+      if (control.operation === 'read') {
+        signal.throwIfAborted();
+        received.push(control.access);
+        return { page: {} };
+      }
+    } });
+    const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace };
+    const levels = ['read-only', 'workspace-write', 'full-access'];
+    for (const access of levels) {
+      await fixture.service.saveSessionWorker(scope.conversationId, scope.workerId, scope.cwd, { access }, true);
+      const id = randomUUID();
+      await fixture.service.createWorkerSession({ ...scope, id, text: 'Read page', resolveModel: () => selectedModel });
+      if (access === 'full-access') {
+        let approval;
+        while (!approval) {
+          approval = (await fixture.service.snapshot(scope.conversationId, scope.cwd)).workerApprovals?.[projectWorkerId]?.[0];
+          if (!approval) await delay(20, undefined, { signal: t.signal });
+        }
+        assert.equal(approval.tool, 'SidebarBrowser');
+        assert.equal(approval.browserLabel, '发布');
+        await fixture.service.decideFileApproval({ id: approval.id, conversationId: scope.conversationId, cwd: scope.cwd, decision: 'deny' });
+      }
+      await workerStatus(fixture.request, sessionPath(scope.conversationId, projectWorkerId) + '/' + id, 'completed');
+    }
+    assert.deepEqual(received, levels);
+  });
+
+test('local HTML checks honor project access and limit full access to one check and one recheck', { timeout: 10_000 }, async t => {
+  const outcomes = [];
+  const renders = [];
+  const input = { path: 'logo-preview.html', widths: [1440] };
+  const fixture = await workerFixture(t, async ({ onEvent, checkBrowser, signal }) => {
+    await onEvent({ type: 'started', sessionId: sdkSession });
+    const first = await checkBrowser(input, signal);
+    outcomes.push(first.status);
+    if (first.status === 'checked') {
+      assert.equal(first.frames[0].attachment.attachmentId, 'preview');
+      for (const recheck of [false, true, true]) {
+        outcomes.push((await checkBrowser({ ...input, recheck }, signal)).status);
+      }
+    }
+    return { sessionId: sdkSession, text: 'Done' };
+  }, {
+    attachments: { async saveImage() { return { attachmentId: 'preview' }; } },
+    async checkBrowser(request, signal) {
+      signal.throwIfAborted();
+      renders.push(request.input);
+      return { status: 'checked', frames: [{ width: 1440, base64: Buffer.from('preview').toString('base64') }] };
+    },
+  });
+  const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace };
+  await writeFile(join(scope.cwd, input.path), '<h1>Logo</h1>');
+  for (const access of ['read-only', 'workspace-write', 'full-access']) {
+    await fixture.service.saveSessionWorker(scope.conversationId, scope.workerId, scope.cwd, { access }, true);
+    const id = randomUUID();
+    await fixture.service.createWorkerSession({ ...scope, id, text: 'Check logo', resolveModel: () => selectedModel });
+    while (true) {
+      const snapshot = await fixture.service.snapshot(scope.conversationId, scope.cwd);
+      const approval = snapshot.workerApprovals?.[projectWorkerId]?.[0];
+      if (approval) {
+        assert.notEqual(access, 'full-access', 'Full access unexpectedly requested local HTML approval');
+        assert.equal(approval.tool, 'BrowserCheck');
+        await fixture.service.decideFileApproval({ ...scope, id: approval.id, decision: 'deny' });
+        break;
+      }
+      if (renders.length) break;
+      await delay(10, undefined, { signal: t.signal });
+    }
+    await workerStatus(fixture.request, sessionPath(scope.conversationId, projectWorkerId) + '/' + id, 'completed');
+  }
+  assert.deepEqual(outcomes, ['skipped', 'skipped', 'checked', 'skipped', 'checked', 'skipped']);
+  assert.deepEqual(renders, [input, { ...input, recheck: true }]);
+});
+
 test('browser checks return screenshots and approve one follow-up after a page edit', { timeout: 10_000 }, async t => {
   const checks = [];
   const outcomes = new Map();

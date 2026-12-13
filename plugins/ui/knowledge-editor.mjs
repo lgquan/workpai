@@ -161,7 +161,7 @@ export function mountKnowledgeEditor(parent, { text, cached, source, readOnly, o
         history(),
         keymap.of([...historyKeymap, ...markdownKeymap]),
         EditorView.lineWrapping,
-        EditorView.contentAttributes.of({ 'aria-label': 'Markdown 正文', spellcheck: 'false' }),
+        EditorView.contentAttributes.of({ 'aria-label': document.documentElement.lang.startsWith('zh') ? 'Markdown 正文' : 'Markdown content', spellcheck: 'false' }),
         EditorState.changeFilter.of(transaction => transaction.newDoc.length <= maxMarkdownLength),
         bindings.of(eventBindings),
         previewMode.of(mode),

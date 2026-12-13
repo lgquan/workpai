@@ -2,27 +2,35 @@ window.__ModuleLoader__.load({
   id: 'session-archive',
   factory: require => {
     const { createElement: h, useCallback, useEffect, useMemo, useState, useSyncExternalStore } = require('react');
+    let uiLocale;
+    const subscribeLanguage = notify => uiLocale.subscribe(notify);
+    const currentLanguage = () => uiLocale.getSnapshot().active;
+    const useUiLocale = () => useSyncExternalStore(subscribeLanguage, currentLanguage);
+    function uiText(zh, en, ...values) {
+      const text = uiLocale.resolveText({ zh, en });
+      return values.length ? text.replace(/\{(\d+)\}/gu, (_, index) => String(values[Number(index)])) : text;
+    }
     const {
       Button, IconArchiveOutlineRegular, IconChevronDownOutlineRegular, IconFolderOpenOutlineRegular,
       IconSearchOutlineRegular, Input, Menu, Modal,
     } = require('@deepseek-ai/dsh-client-ui-primitives');
     const section = { id: 'session-archive', order: 70 };
-    const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
-    const titleOrder = new Intl.Collator('zh-CN', { numeric: true });
+    const dateFormat = { zh: new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }), en: new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short' }) };
+    const titleOrder = { zh: new Intl.Collator('zh-CN', { numeric: true }), en: new Intl.Collator('en-US', { numeric: true }) };
     const archiveApi = '/api/session-archive';
     const sorts = [
-      { id: 'archived', label: '最近归档' },
-      { id: 'updated', label: '更新时间' },
-      { id: 'created', label: '创建时间' },
-      { id: 'title', label: '按标题' },
+      { id: 'archived', get label() { return uiText('最近归档', 'Recently archived'); } },
+      { id: 'updated', get label() { return uiText('更新时间', 'Updated'); } },
+      { id: 'created', get label() { return uiText('创建时间', 'Date created'); } },
+      { id: 'title', get label() { return uiText('按标题', 'Title'); } },
     ];
     const ranges = [
-      { id: 'all', label: '全部时间' },
-      { id: '7', label: '近 7 天' },
-      { id: '30', label: '近 30 天' },
-      { id: '90', label: '近 90 天' },
-      { id: '365', label: '近一年' },
-      { id: 'custom', label: '自定义范围' },
+      { id: 'all', get label() { return uiText('全部时间', 'All time'); } },
+      { id: '7', get label() { return uiText('近 7 天', 'Last 7 days'); } },
+      { id: '30', get label() { return uiText('近 30 天', 'Last 30 days'); } },
+      { id: '90', get label() { return uiText('近 90 天', 'Last 90 days'); } },
+      { id: '365', get label() { return uiText('近一年', 'Past year'); } },
+      { id: 'custom', get label() { return uiText('自定义范围', 'Custom range'); } },
     ];
     const ungrouped = 'ungrouped';
     const projectId = workspace => workspace ? `project:${workspace.workspaceId}` : ungrouped;
@@ -106,13 +114,14 @@ window.__ModuleLoader__.load({
         const response = await fetch(`${archiveApi}/${encodeURIComponent(id)}`, { method: 'DELETE' });
         if (response.status === 204) return '';
         const failure = await response.json().catch(() => null);
-        return typeof failure?.error === 'string' && failure.error ? failure.error : '删除失败，请重试。';
+        return typeof failure?.error === 'string' && failure.error ? failure.error : uiText('删除失败，请重试。', 'Could not delete. Try again.');
       } catch {
-        return '无法连接本地会话服务，请重试。';
+        return uiText('无法连接本地会话服务，请重试。', 'Could not connect to the local chat service. Try again.');
       }
     }
 
     function ArchiveSection({ sessions, workspaces }) {
+      const language = useUiLocale();
       const catalog = useStore(sessions.list);
       const workspace = useStore(workspaces.list);
       const [search, setSearch] = useState('');
@@ -140,14 +149,14 @@ window.__ModuleLoader__.load({
 
       const [workspaceBySession, projectItems] = useMemo(() => {
         const owners = new Map();
-        const items = [{ id: 'all', label: '所有项目' }];
+        const items = [{ id: 'all', label: uiText('所有项目', 'All projects') }];
         for (const item of workspace.items) {
           for (const id of item.sessionIds) owners.set(id, item);
           items.push({ id: projectId(item), label: item.title });
         }
-        items.push({ id: ungrouped, label: '未分组会话' });
+        items.push({ id: ungrouped, label: uiText('未分组会话', 'Ungrouped chats') });
         return [owners, items];
-      }, [workspace.items]);
+      }, [workspace.items, language]);
       const activeProject = projectItems.some(item => item.id === project) ? project : 'all';
       const rows = useMemo(() => {
         if (invalidRange) return [];
@@ -167,9 +176,9 @@ window.__ModuleLoader__.load({
         }
         if (sort === 'updated') visible.sort((a, b) => b.updatedAt - a.updatedAt);
         if (sort === 'created') visible.sort((a, b) => b.createdAt - a.createdAt);
-        if (sort === 'title') visible.sort((a, b) => titleOrder.compare(a.title, b.title));
+        if (sort === 'title') visible.sort((a, b) => titleOrder[uiText('zh', 'en')].compare(a.title, b.title));
         return visible;
-      }, [activeProject, bodySearch, catalog.byId, deleted, end, invalidRange, metadata, query, sort, start, workspace.archivedSessionIds, workspaceBySession]);
+      }, [activeProject, bodySearch, catalog.byId, deleted, end, invalidRange, metadata, query, sort, start, workspace.archivedSessionIds, workspaceBySession, language]);
       const visibleIds = useMemo(() => new Set(rows.map(row => row.id)), [rows]);
       useEffect(() => {
         if (searching) return;
@@ -182,7 +191,7 @@ window.__ModuleLoader__.load({
       const groups = new Map();
       for (const row of rows) {
         const key = projectId(row.owner);
-        if (!groups.has(key)) groups.set(key, { title: row.owner?.title ?? '未分组会话', rows: [] });
+        if (!groups.has(key)) groups.set(key, { title: row.owner?.title ?? uiText('未分组会话', 'Ungrouped chats'), rows: [] });
         groups.get(key).rows.push(row);
       }
 
@@ -230,7 +239,7 @@ window.__ModuleLoader__.load({
           for (const [index, { id, title }] of targets.entries()) {
             setProgress(index + 1);
             const archived = workspaces.list.getSnapshot().archivedSessionIds.includes(id);
-            const reason = archived ? await deleteArchivedSession(id) : '会话已从归档移出。';
+            const reason = archived ? await deleteArchivedSession(id) : uiText('会话已从归档移出。', 'Chat restored from archive.');
             if (reason) failed.push({ id, title, reason });
             else setDeleted(previous => new Set([...previous, id]));
           }
@@ -240,10 +249,10 @@ window.__ModuleLoader__.load({
           }
           const count = targets.length - failed.length;
           const summary = [];
-          if (count) summary.push(`已永久删除 ${count} 条会话`);
-          if (failed.length) summary.push(`${failed.length} 条未能删除`);
+          if (count) summary.push(uiText('已永久删除 {0} 条会话', 'Permanently deleted chats: {0}', count));
+          if (failed.length) summary.push(uiText('{0} 条未能删除', 'Failed to delete: {0}', failed.length));
           setFailures(failed);
-          setNotice(batch ? `${summary.join('，')}。` : `已永久删除「${targets[0].title}」。`);
+          setNotice(batch ? summary.join(uiText('，', ', ')) + uiText('。', '.') : uiText('已永久删除「{0}」。', 'Permanently deleted “{0}”.', targets[0].title));
           setConfirmation(null);
         } finally {
           setProgress(0);
@@ -256,7 +265,7 @@ window.__ModuleLoader__.load({
         const date = timestamp ? new Date(timestamp) : null;
         return h('li', { key: id, className: 'workpai-session-archive-row' },
           h('input', {
-            type: 'checkbox', className: 'workpai-session-archive-checkbox', 'aria-label': `选择 ${title}`,
+            type: 'checkbox', className: 'workpai-session-archive-checkbox', 'aria-label': uiText('选择 {0}', 'Select {0}', title),
             checked: checked.has(id), disabled: deleting || searching,
             onChange: event => changeCheck(id, event.target.checked),
           }),
@@ -264,33 +273,33 @@ window.__ModuleLoader__.load({
             h('span', { className: 'workpai-session-archive-name' }, title),
             h('div', { className: 'workpai-session-archive-meta' },
               date?.getTime() > 0 && h('time', { dateTime: date.toISOString() },
-                `${sort === 'created' ? '创建于' : '更新于'} ${dateFormat.format(date)}`),
-              !entry && !loading && h('span', null, '会话详情不可用'),
-              entry && sort === 'created' && metadata && !createdAt && h('span', null, '创建时间未知'))),
+                `${sort === 'created' ? uiText('创建于', 'Created') : uiText('更新于', 'Updated')} ${dateFormat[uiText('zh', 'en')].format(date)}`),
+              !entry && !loading && h('span', null, uiText('会话详情不可用', 'Chat details unavailable')),
+              entry && sort === 'created' && metadata && !createdAt && h('span', null, uiText('创建时间未知', 'Creation time unknown')))),
           h(Button, {
-            variant: 'outline', size: 'sm', 'aria-label': `永久删除 ${title}`, disabled: deleting,
+            variant: 'outline', size: 'sm', 'aria-label': uiText('永久删除 {0}', 'Permanently delete {0}', title), disabled: deleting,
             onClick: () => confirmRows([row]),
-          }, '永久删除'));
+          }, uiText('永久删除', 'Delete permanently')));
       }
 
       const filtered = query || activeProject !== 'all' || range !== 'all';
-      const emptyMessage = loading ? '正在加载归档会话…' : filtered ? '没有符合条件的会话。' : '暂无已归档的会话。';
+      const emptyMessage = loading ? uiText('正在加载归档会话…', 'Loading archived chats…') : filtered ? uiText('没有符合条件的会话。', 'No matching chats.') : uiText('暂无已归档的会话。', 'No archived chats yet.');
       const allSelected = rows.length > 0 && selectedRows.length === rows.length;
       const partiallySelected = selectedRows.length > 0 && !allSelected;
-      const confirmationDescription = confirmation?.batch ? `将永久删除选中的 ${confirmation.targets.length} 条会话记录。`
-        : confirmation && `将永久删除「${confirmation.targets[0].title}」的会话记录。`;
+      const confirmationDescription = confirmation?.batch ? uiText('将永久删除选中的 {0} 条会话记录。', 'This permanently deletes the selected chats ({0}).', confirmation.targets.length)
+        : confirmation && uiText('将永久删除「{0}」的会话记录。', 'This permanently deletes “{0}”.', confirmation.targets[0].title);
       return h('section', { className: 'workpai-session-archive', 'aria-labelledby': 'workpai-session-archive-title' },
-        h('h2', { id: 'workpai-session-archive-title' }, '归档'),
+        h('h2', { id: 'workpai-session-archive-title' }, uiText('归档', 'Archive')),
         h('div', { className: 'workpai-session-archive-tools' },
           h(Input, {
-            type: 'search', className: 'workpai-session-archive-search', placeholder: '搜索标题或正文',
-            'aria-label': '搜索标题或正文', disabled: deleting, value: search, maxLength: 200,
+            type: 'search', className: 'workpai-session-archive-search', placeholder: uiText('搜索标题或正文', 'Search titles or messages'),
+            'aria-label': uiText('搜索标题或正文', 'Search titles or messages'), disabled: deleting, value: search, maxLength: 200,
             icon: h(IconSearchOutlineRegular, { size: 16, 'aria-hidden': true }),
             onChange: event => updateSearch(event.target.value),
           }),
           h('div', { className: 'workpai-session-archive-filters' },
             h(ArchiveMenu, {
-              label: sort === 'archived' ? '全部聊天' : sorts.find(item => item.id === sort).label,
+              label: sort === 'archived' ? uiText('全部聊天', 'All chats') : sorts.find(item => item.id === sort).label,
               value: sort, items: sorts, onChange: setSort, disabled: deleting,
             }),
             h(ArchiveMenu, {
@@ -298,19 +307,19 @@ window.__ModuleLoader__.load({
               value: activeProject, items: projectItems, onChange: id => changeFilter(setProject, id), disabled: deleting,
             }),
             h(ArchiveMenu, {
-              label: range === 'all' ? '时间范围' : ranges.find(item => item.id === range).label,
+              label: range === 'all' ? uiText('时间范围', 'Time range') : ranges.find(item => item.id === range).label,
               value: range, items: ranges, onChange: id => changeFilter(setRange, id), disabled: deleting,
             })),
           range === 'custom' && h('div', { className: 'workpai-session-archive-dates' },
-            h('label', null, '起始日期', h('input', {
+            h('label', null, uiText('起始日期', 'Start date'), h('input', {
               type: 'date', value: startDate, disabled: deleting, 'aria-invalid': invalidRange,
               onChange: event => changeFilter(setStartDate, event.target.value),
             })),
-            h('label', null, '结束日期', h('input', {
+            h('label', null, uiText('结束日期', 'End date'), h('input', {
               type: 'date', value: endDate, disabled: deleting, 'aria-invalid': invalidRange,
               onChange: event => changeFilter(setEndDate, event.target.value),
             })))),
-        invalidRange && h('p', { className: 'workpai-session-archive-error', role: 'alert' }, '结束日期应等于或晚于起始日期。'),
+        invalidRange && h('p', { className: 'workpai-session-archive-error', role: 'alert' }, uiText('结束日期应等于或晚于起始日期。', 'The end date must be on or after the start date.')),
         h('div', { className: 'workpai-session-archive-selection' },
           h('label', { className: 'workpai-session-archive-select-all' },
             h('input', {
@@ -318,59 +327,62 @@ window.__ModuleLoader__.load({
               disabled: !rows.length || searching || deleting,
               ref: input => { if (input) input.indeterminate = partiallySelected; },
               onChange: event => setChecked(event.target.checked ? new Set(visibleIds) : new Set()),
-            }), '全选当前结果'),
-          h('span', { role: 'status' }, `已选 ${selectedRows.length} 条`),
+            }), uiText('全选当前结果', 'Select all results')),
+          h('span', { role: 'status' }, uiText('已选 {0} 条', '{0} selected', selectedRows.length)),
           selectedRows.length > 0 && h(Button, {
             size: 'sm', variant: 'primary', className: 'workpai-session-archive-bulk-delete workpai-session-archive-danger',
             disabled: searching || deleting,
             onClick: () => confirmRows(selectedRows, true),
-          }, '批量永久删除')),
-        searching && h('p', { className: 'workpai-session-archive-empty', role: 'status' }, '正在搜索会话正文…'),
+          }, uiText('批量永久删除', 'Permanently delete selected'))),
+        searching && h('p', { className: 'workpai-session-archive-empty', role: 'status' }, uiText('正在搜索会话正文…', 'Searching messages…')),
         (bodySearch?.partial || bodySearch?.error) && h('p', { className: 'workpai-session-archive-empty', role: 'status' },
-          bodySearch.error ? '正文搜索暂不可用，当前显示标题匹配。' : '部分会话正文未能检索，仍显示标题匹配及已找到的正文匹配。'),
+          bodySearch.error ? uiText('正文搜索暂不可用，当前显示标题匹配。', 'Message search unavailable. Showing title matches.') : uiText('部分会话正文未能检索，仍显示标题匹配及已找到的正文匹配。',
+            'Some messages could not be searched. Showing available matches in titles and messages.')),
         sort === 'created' && !metadata && h('p', { className: 'workpai-session-archive-empty', role: 'status' },
-          '正在读取会话创建时间…'),
+          uiText('正在读取会话创建时间…', 'Loading chat creation dates…')),
         sort === 'created' && metadata?.error && h('p', { className: 'workpai-session-archive-empty', role: 'status' },
-          '创建时间暂不可用，当前按最近归档排序。'),
+          uiText('创建时间暂不可用，当前按最近归档排序。', 'Creation dates unavailable. Showing recently archived chats first.')),
         h('p', { className: 'workpai-session-archive-notice', role: 'status' }, notice),
-        failures.length > 0 && h('ul', { className: 'workpai-session-archive-failures', 'aria-label': '未能删除的会话' },
-          failures.map(({ id, title, reason }) => h('li', { key: id }, `「${title}」${reason}`))),
+        failures.length > 0 && h('ul', { className: 'workpai-session-archive-failures', 'aria-label': uiText('未能删除的会话', 'Chats that could not be deleted') },
+          failures.map(({ id, title, reason }) => h('li', { key: id }, uiText('「{0}」{1}', '“{0}” {1}', title, reason)))),
         workspace.state === 'error' && h('p', { className: 'workpai-session-archive-error', role: 'alert' },
-          '无法更新归档列表。'),
-        rows.length > 0 ? h('div', { className: 'workpai-session-archive-groups', role: 'group', 'aria-label': '已归档会话' },
+          uiText('无法更新归档列表。', 'Could not update the archive.')),
+        rows.length > 0 ? h('div', { className: 'workpai-session-archive-groups', role: 'group', 'aria-label': uiText('已归档会话', 'Archived chats') },
           [...groups].map(([id, group]) => h('details', { key: id, open: true, className: 'workpai-session-archive-group' },
             h('summary', null,
               h(IconChevronDownOutlineRegular, { size: 14, className: 'workpai-session-archive-chevron', 'aria-hidden': true }),
               h(IconFolderOpenOutlineRegular, { size: 16, className: 'workpai-session-archive-folder', 'aria-hidden': true }),
               h('span', null, group.title),
-              h('small', null, `${group.rows.length} 条`)),
+              h('small', null, uiText('{0} 条', '{0} chats', group.rows.length))),
             h('ul', { className: 'workpai-session-archive-list', 'aria-label': group.title }, group.rows.map(renderRow)))))
           : !searching && !invalidRange && workspace.state !== 'error'
             && h('p', { className: 'workpai-session-archive-empty', role: 'status' }, emptyMessage),
         h(Modal, {
           open: confirmation !== null,
           tone: 'warning',
-          title: confirmation?.batch ? '批量永久删除会话？' : '永久删除会话？',
-          description: confirmationDescription ? `${confirmationDescription}该会话的子会话及关联的执行记录会一并删除。此操作无法撤销。工作区文件和共享附件会保留。` : '',
-          closeLabel: '关闭',
+          title: confirmation?.batch ? uiText('批量永久删除会话？', 'Permanently delete selected chats?') : uiText('永久删除会话？', 'Permanently delete chat?'),
+          description: confirmationDescription ? uiText('{0}该会话的子会话及关联的执行记录会一并删除。此操作无法撤销。工作区文件和共享附件会保留。',
+            '{0} This also deletes related subchats and execution records. This cannot be undone. Workspace files and shared attachments are kept.', confirmationDescription) : '',
+          closeLabel: uiText('关闭', 'Close'),
           onClose: closeConfirmation,
           footer: h('div', { className: 'workpai-session-archive-confirm-actions' },
-            h(Button, { variant: 'outline', 'data-modal-autofocus': '', disabled: deleting, onClick: closeConfirmation }, '取消'),
+            h(Button, { variant: 'outline', 'data-modal-autofocus': '', disabled: deleting, onClick: closeConfirmation }, uiText('取消', 'Cancel')),
             h(Button, {
               variant: 'primary', className: confirmation?.batch ? 'workpai-session-archive-danger' : undefined,
               disabled: deleting, onClick: deleteSessions,
-            }, '永久删除')),
-        }, deleting && h('p', { role: 'status' }, `正在删除 ${progress} / ${confirmation.targets.length}…`),
+            }, uiText('永久删除', 'Delete permanently'))),
+        }, deleting && h('p', { role: 'status' }, uiText('正在删除 {0} / {1}…', 'Deleting {0} of {1}…', progress, confirmation.targets.length)),
         error && h('p', { className: 'workpai-session-archive-error', role: 'alert' }, error)));
     }
 
     return {
-      inject: ['slots', 'sessions', 'workspaces'],
+      inject: ['locale', 'slots', 'sessions', 'workspaces'],
       apply(ctx) {
+        uiLocale = ctx.locale;
         const stopSection = ctx.slots.inject('settings.section', () => ctx.slots.register({
           ...section,
           name: 'settings.section',
-          label: () => '归档',
+          label: () => uiText('归档', 'Archive'),
           inject: () => ({ sessions: ctx.sessions, workspaces: ctx.workspaces }),
         }, ArchiveSection));
         const stopIcon = ctx.slots.inject('settings.section.icon', () => ctx.slots.register({

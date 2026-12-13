@@ -4,7 +4,7 @@
 
 WorkPai 是一款本地优先的 Windows 桌面 AI 工作空间。你可以与 WorkPai Worker 一起编写和审查代码，在项目助手里找回其他会话中的决定，也可以用语音或微信与个人助理「Marina」交流。
 
-**0.1.0 源码预览版** · Windows x64 · Node.js 24.9.0 及以上 · 需自备 API 密钥
+**0.1.1 Windows 正式版** · [下载安装包](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · 源码运行需 Node.js 24.9.0 及以上 · 需自备 API 密钥
 
 ## 从一次真实的修改开始
 

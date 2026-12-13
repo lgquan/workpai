@@ -1,20 +1,39 @@
 window.__ModuleLoader__.load({
   id: 'ui', chunk: 'client.project-tasks.js',
-  factory: require => {
+  factory: require => ({ uiText, useUiLocale }) => {
     const { createElement: h, Fragment, useEffect, useRef, useState, useSyncExternalStore } = require('react');
     const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
     const { Button, IconFolderOpenOutlineRegular, IconPlusOutlineRegular, IconSearchOutlineRegular, Modal, Switch, Tooltip } = require('@deepseek-ai/dsh-client-ui-primitives');
 
-    const statuses = { pending: '待开始', in_progress: '进行中', in_review: '待验收', paused: '已暂停', blocked: '受阻',
-      completed: '已完成', cancelled: '已取消', superseded: '已被替代' };
-    const priorities = { high: '高', medium: '中', low: '低' };
-    const schedules = { now: '现在', next: '下一批', later: '以后', deferred: '暂不做' };
+    const statuses = {
+      get pending() { return uiText('待开始', 'Not started'); },
+      get in_progress() { return uiText('进行中', 'In progress'); },
+      get in_review() { return uiText('待验收', 'In review'); },
+      get paused() { return uiText('已暂停', 'Paused'); },
+      get blocked() { return uiText('受阻', 'Blocked'); },
+      get completed() { return uiText('已完成', 'Completed'); },
+      get cancelled() { return uiText('已取消', 'Cancelled'); },
+      get superseded() { return uiText('已被替代', 'Superseded'); }
+    };
+    const priorities = {
+      get high() { return uiText('高', 'High'); },
+      get medium() { return uiText('中', 'Medium'); },
+      get low() { return uiText('低', 'Low'); },
+    };
+    const schedules = {
+      get now() { return uiText('现在', 'Now'); },
+      get next() { return uiText('下一批', 'Next batch'); },
+      get later() { return uiText('以后', 'Later'); },
+      get deferred() { return uiText('暂不做', 'Deferred'); },
+    };
     const summaryStatuses = ['pending', 'in_progress', 'in_review', 'paused', 'blocked', 'completed'];
-    const artifactKinds = { file: '项目文件', link: '网页链接', git: 'Git 提交' };
+    const artifactKinds = {
+      get file() { return uiText('项目文件', 'Project file'); },
+      get link() { return uiText('网页链接', 'Web link'); },
+      get git() { return uiText('Git 提交', 'Git commit'); },
+    };
     const artifactFields = { file: 'path', link: 'url', git: 'hash' };
-    const columns = ['分组', '事项', '状态', '优先级', '当前进展', '下一步', '执行者', '计划完成', '实际完成', '关联产物', '备注'];
-    const formatDateTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
-    const projectRecordLabel = '项目记录';
+    const formatDateTime = { zh: new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }), en: new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short' }) };
     const pageSize = 50;
     const stores = new Map();
 
@@ -35,11 +54,13 @@ window.__ModuleLoader__.load({
         body: JSON.stringify({ sessionId, action, ...fields }),
       });
       const result = await response.json().catch(() => null);
-      if (!response.ok || !result) throw new Error(result?.error || '暂时无法访问项目任务。');
+      if (!response.ok || !result) throw new Error(result?.error || uiText('暂时无法访问项目任务。', 'Project tasks are temporarily unavailable.'));
       return result;
     }
 
     function ProjectManagementToggle({ sessionId, workspaceId }) {
+      const projectRecordLabel = uiText('项目记录', 'Project tracking');
+      useUiLocale();
       const store = getStore(workspaceId);
       const status = useSyncExternalStore(store.subscribe, store.getSnapshot);
       const [confirm, setConfirm] = useState(null);
@@ -63,7 +84,7 @@ window.__ModuleLoader__.load({
         } catch (reason) { setError(reason.message); }
         finally { setSaving(false); }
       }
-      const action = confirm ? '开启' : '关闭';
+      const action = confirm ? uiText('开启', 'Enable') : uiText('关闭', 'Disable');
       return h('div', { className: 'workpai-memory-toggle' },
         h('div', { className: 'workpai-memory-toggle-group' },
           h('span', { 'aria-hidden': true }, projectRecordLabel),
@@ -71,12 +92,13 @@ window.__ModuleLoader__.load({
             onChange: () => { setError(''); setConfirm(!status.enabled); } })),
         confirm === null && error && h('span', { role: 'alert' }, error),
         confirm !== null && h(Modal, {
-          open: true, className: 'workpai-glass-dialog', title: action + projectRecordLabel + '？', closeLabel: '取消', onClose: () => { if (!saving) setConfirm(null); },
-          description: confirm ? '从下一轮对话起，Worker 会随项目进展持续更新共用任务看板。点击会话顶部的「任务」，即可查看事项状态和下一步。'
-            : '关闭后，Worker 将停止更新任务。你仍可在会话顶部的「任务」中查看进度和手动编辑。',
+          open: true, className: 'workpai-glass-dialog', title: uiText('{0}{1}？', '{0} project tracking?', action, projectRecordLabel), closeLabel: uiText('取消', 'Cancel'), onClose: () => { if (!saving) setConfirm(null); },
+          description: confirm ? uiText('从下一轮对话起，Worker 会随项目进展持续更新共用任务看板。点击会话顶部的「任务」，即可查看事项状态和下一步。',
+            'Starting next turn, the Worker will update the shared board as the project progresses. Open Tasks at the top of the chat to see status and next steps.')
+            : uiText('关闭后，Worker 将停止更新任务。你仍可在会话顶部的「任务」中查看进度和手动编辑。', 'The Worker will stop updating tasks. You can still view progress and edit tasks under Tasks at the top of the chat.'),
           footer: h(Fragment, null,
-            h(Button, { variant: 'outline', disabled: saving, 'data-modal-autofocus': '', onClick: () => setConfirm(null) }, '取消'),
-            h(Button, { variant: 'primary', disabled: saving, onClick: save }, saving ? '正在保存…' : '确认' + action)),
+            h(Button, { variant: 'outline', disabled: saving, 'data-modal-autofocus': '', onClick: () => setConfirm(null) }, uiText('取消', 'Cancel')),
+            h(Button, { variant: 'primary', disabled: saving, onClick: save }, saving ? uiText('正在保存…', 'Saving…') : uiText('确认{0}', '{0}', action))),
         }, error && h('p', { role: 'alert' }, error)));
     }
 
@@ -150,30 +172,30 @@ window.__ModuleLoader__.load({
         submit(fields, artifactKind && artifact.trim() ? [{ kind: artifactKind, [artifactFields[artifactKind]]: artifact.trim() }] : []);
       }
       return h('form', { id: 'workpai-project-task-editor', className: 'workpai-project-task-editor', onSubmit: save },
-        h('label', { className: 'workpai-project-task-wide' }, '事项', h('input', { required: true, maxLength: 240, ...change('title') })),
-        h('label', null, '分组', h('select', { 'aria-label': '分组', ...change('groupId') }, h('option', { value: '' }, '未分组'),
+        h('label', { className: 'workpai-project-task-wide' }, uiText('事项', 'Task'), h('input', { required: true, maxLength: 240, ...change('title') })),
+        h('label', null, uiText('分组', 'Group'), h('select', { 'aria-label': uiText('分组', 'Group'), ...change('groupId') }, h('option', { value: '' }, uiText('未分组', 'Ungrouped')),
           groups.map(group => h('option', { key: group.id, value: group.id }, group.name)))),
-        h('label', null, '状态', h('select', { 'aria-label': '状态', ...change('status') }, options(statuses))),
-        h('label', null, '优先级', h('select', { 'aria-label': '优先级', ...change('priority') }, h('option', { value: '' }, '未设置'), options(priorities))),
-        h('label', null, '执行者', h('input', { 'aria-label': '执行者', maxLength: 240, ...change('assignee') })),
-        h('label', null, '计划完成日', h('input', { type: 'date', ...change('dueOn') })),
-        item?.schedule && h('label', null, '原计划安排', h('select', { 'aria-label': '原计划安排', ...change('schedule') }, h('option', { value: '' }, '未安排'), options(schedules))),
-        h('label', { className: 'workpai-project-task-wide' }, '当前进展', h('textarea', { 'aria-label': '当前进展', rows: 2, maxLength: 8000, ...change('progress') })),
-        h('label', { className: 'workpai-project-task-wide' }, '下一步', h('input', { maxLength: 8000, ...change('nextStep') })),
-        h('label', { className: 'workpai-project-task-wide' }, '添加关联产物', h('select', { 'aria-label': '添加关联产物', value: artifactKind,
-          onChange: event => { setArtifactKind(event.target.value); setArtifact(''); } }, h('option', { value: '' }, '选择产物类型'), options(artifactKinds))),
+        h('label', null, uiText('状态', 'Status'), h('select', { 'aria-label': uiText('状态', 'Status'), ...change('status') }, options(statuses))),
+        h('label', null, uiText('优先级', 'Priority'), h('select', { 'aria-label': uiText('优先级', 'Priority'), ...change('priority') }, h('option', { value: '' }, uiText('未设置', 'Not set')), options(priorities))),
+        h('label', null, uiText('执行者', 'Assignee'), h('input', { 'aria-label': uiText('执行者', 'Assignee'), maxLength: 240, ...change('assignee') })),
+        h('label', null, uiText('计划完成日', 'Due date'), h('input', { type: 'date', ...change('dueOn') })),
+        item?.schedule && h('label', null, uiText('原计划安排', 'Original schedule'), h('select', { 'aria-label': uiText('原计划安排', 'Original schedule'), ...change('schedule') }, h('option', { value: '' }, uiText('未安排', 'Unscheduled')), options(schedules))),
+        h('label', { className: 'workpai-project-task-wide' }, uiText('当前进展', 'Progress'), h('textarea', { 'aria-label': uiText('当前进展', 'Progress'), rows: 2, maxLength: 8000, ...change('progress') })),
+        h('label', { className: 'workpai-project-task-wide' }, uiText('下一步', 'Next step'), h('input', { maxLength: 8000, ...change('nextStep') })),
+        h('label', { className: 'workpai-project-task-wide' }, uiText('添加关联产物', 'Add artifact'), h('select', { 'aria-label': uiText('添加关联产物', 'Add artifact'), value: artifactKind,
+          onChange: event => { setArtifactKind(event.target.value); setArtifact(''); } }, h('option', { value: '' }, uiText('选择产物类型', 'Choose artifact type')), options(artifactKinds))),
         artifactKind && h('label', { className: 'workpai-project-task-wide' },
-          { file: '项目文件相对路径', link: '网页地址', git: '完整提交哈希' }[artifactKind],
+          { file: uiText('项目文件相对路径', 'Path relative to the project'), link: uiText('网页地址', 'URL'), git: uiText('完整提交哈希', 'Full commit hash') }[artifactKind],
           h('input', { required: true, type: artifactKind === 'link' ? 'url' : 'text', maxLength: artifactKind === 'link' ? 2048 : 512,
             value: artifact, onChange: event => setArtifact(event.target.value) })),
-        h('label', { className: 'workpai-project-task-wide' }, '备注', h('textarea', { 'aria-label': '备注', rows: 2, maxLength: 8000, ...change('notes') })),
-        h('label', { className: 'workpai-project-task-wide' }, '目标', h('textarea', { rows: 2, maxLength: 8000, ...change('goal') })),
-        h('label', { className: 'workpai-project-task-wide' }, '验收条件（每行一条）', h('textarea', { rows: 3, ...change('acceptance') })),
-        (['paused', 'blocked'].includes(draft.status) || item?.blocker) && h('label', { className: 'workpai-project-task-wide' }, '暂停或受阻原因',
-          h('input', { 'aria-label': '暂停或受阻原因', maxLength: 8000, ...change('blocker') })),
+        h('label', { className: 'workpai-project-task-wide' }, uiText('备注', 'Notes'), h('textarea', { 'aria-label': uiText('备注', 'Notes'), rows: 2, maxLength: 8000, ...change('notes') })),
+        h('label', { className: 'workpai-project-task-wide' }, uiText('目标', 'Goal'), h('textarea', { rows: 2, maxLength: 8000, ...change('goal') })),
+        h('label', { className: 'workpai-project-task-wide' }, uiText('验收条件（每行一条）', 'Acceptance criteria (one per line)'), h('textarea', { rows: 3, ...change('acceptance') })),
+        (['paused', 'blocked'].includes(draft.status) || item?.blocker) && h('label', { className: 'workpai-project-task-wide' }, uiText('暂停或受阻原因', 'Reason for pause or blocker'),
+          h('input', { 'aria-label': uiText('暂停或受阻原因', 'Reason for pause or blocker'), maxLength: 8000, ...change('blocker') })),
         item && h('label', { className: 'workpai-project-task-checkbox' },
           h('input', { type: 'checkbox', checked: draft.archived,
-            onChange: event => setDraft(current => ({ ...current, archived: event.target.checked })) }), '归档事项'));
+            onChange: event => setDraft(current => ({ ...current, archived: event.target.checked })) }), uiText('归档事项', 'Archive task')));
     }
 
     function GroupEditor({ groups, groupId, busy, submit, confirmDelete }) {
@@ -185,18 +207,32 @@ window.__ModuleLoader__.load({
         event.preventDefault();
         if (name.trim() && (!id || group) && !busy) submit(selected, name.trim());
       } },
-        h('label', { className: 'workpai-project-task-wide' }, '分组',
+        h('label', { className: 'workpai-project-task-wide' }, uiText('分组', 'Group'),
           h('select', { value: id, onChange: event => {
             const next = groups.find(group => group.id === event.target.value);
             setSelected(next); setName(next?.name ?? '');
-          } }, h('option', { value: '' }, '新建分组'), groups.map(group => h('option', { key: group.id, value: group.id }, group.name)))),
-        h('label', { className: 'workpai-project-task-wide' }, '分组名称',
+          } }, h('option', { value: '' }, uiText('新建分组', 'New group')), groups.map(group => h('option', { key: group.id, value: group.id }, group.name)))),
+        h('label', { className: 'workpai-project-task-wide' }, uiText('分组名称', 'Group name'),
           h('input', { value: name, onChange: event => setName(event.target.value), required: true, maxLength: 240 })),
         group && h('div', { className: 'workpai-project-task-wide' },
-          h(Button, { variant: 'outline', disabled: busy, onClick: () => confirmDelete(group) }, '删除分组')));
+          h(Button, { variant: 'outline', disabled: busy, onClick: () => confirmDelete(group) }, uiText('删除分组', 'Delete group'))));
     }
 
     function ProjectTaskBoard({ sessionId, workspaceId, title, openSource }) {
+      const columns = [
+        uiText('分组', 'Group'),
+        uiText('事项', 'Task'),
+        uiText('状态', 'Status'),
+        uiText('优先级', 'Priority'),
+        uiText('当前进展', 'Progress'),
+        uiText('下一步', 'Next step'),
+        uiText('执行者', 'Assignee'),
+        uiText('计划完成', 'Due date'),
+        uiText('实际完成', 'Completed on'),
+        uiText('关联产物', 'Artifacts'),
+        uiText('备注', 'Notes'),
+      ];
+      useUiLocale();
       const store = getStore(workspaceId);
       const [data, setData] = useState(null);
       const [query, setQuery] = useState('');
@@ -285,45 +321,45 @@ window.__ModuleLoader__.load({
         sections.get(key).push(row);
       }
       const tableGroups = [...sections].sort(([left], [right]) => left === right ? 0 : left === null ? 1 : right === null ? -1
-        : (groupsById.get(left) ?? '').localeCompare(groupsById.get(right) ?? '', 'zh-CN'));
-      const emptyMessage = !data ? (!error && '正在加载项目任务…') : !rows.length
-        && (query.trim() || filter ? '没有符合条件的事项。' : archived ? '没有已归档事项。' : '这个项目还没有任务。');
+        : (groupsById.get(left) ?? '').localeCompare(groupsById.get(right) ?? '', uiText('zh-CN', 'en-US')));
+      const emptyMessage = !data ? (!error && uiText('正在加载项目任务…', 'Loading project tasks…')) : !rows.length
+        && (query.trim() || filter ? uiText('没有符合条件的事项。', 'No matching tasks.') : archived ? uiText('没有已归档事项。', 'No archived tasks.') : uiText('这个项目还没有任务。', 'No tasks in this project yet.'));
       const overlay = panel?.item;
-      const heading = { detail: overlay?.title, create: '新建事项', edit: '编辑事项', group: '管理分组', deleteGroup: '删除分组？' };
+      const heading = { detail: overlay?.title, create: uiText('新建事项', 'New task'), edit: uiText('编辑事项', 'Edit task'), group: uiText('管理分组', 'Manage groups'), deleteGroup: uiText('删除分组？', 'Delete group?') };
       const deletingGroup = panel?.mode === 'deleteGroup';
       function closePanel() {
         if (deletingGroup) open({ mode: 'group', groupId: panel.group.id });
         else showPanel(null);
       }
-      return h('section', { className: 'workpai-project-board', 'aria-label': '项目任务看板', 'data-conversation-composer-overlay': '' },
+      return h('section', { className: 'workpai-project-board', 'aria-label': uiText('项目任务看板', 'Project task board'), 'data-conversation-composer-overlay': '' },
         h('header', { className: 'workpai-project-board-header' },
-          h('div', null, h('h2', null, '项目任务'), title && h('span', { className: 'workpai-project-board-project' }, title)),
+          h('div', null, h('h2', null, uiText('项目任务', 'Project tasks')), title && h('span', { className: 'workpai-project-board-project' }, title)),
           h('div', { className: 'workpai-project-board-actions' },
             h(Button, { variant: 'primary', disabled: busy, onClick: () => open({ mode: 'create' }) },
-              h(IconPlusOutlineRegular, { size: 16, 'aria-hidden': true }), '新建事项'))),
-        h('div', { className: 'workpai-project-board-summary', 'aria-label': '项目进度' },
+              h(IconPlusOutlineRegular, { size: 16, 'aria-hidden': true }), uiText('新建事项', 'New task')))),
+        h('div', { className: 'workpai-project-board-summary', 'aria-label': uiText('项目进度', 'Project progress') },
           summaryStatuses.map(key => h('button', { key, type: 'button', 'data-status': key, 'aria-pressed': filter === key,
             onClick: () => selectFilter(filter === key ? '' : key) },
           h('span', null, statuses[key]), h('strong', null, data?.counts[key] ?? 0)))),
         h('div', { className: 'workpai-task-timeline-toolbar' },
           h('label', { className: 'workpai-task-search' }, h(IconSearchOutlineRegular, { size: 16, 'aria-hidden': true }),
-            h('input', { type: 'search', 'aria-label': '搜索项目任务', placeholder: '搜索事项、进展、执行者或关联产物',
+            h('input', { type: 'search', 'aria-label': uiText('搜索项目任务', 'Search project tasks'), placeholder: uiText('搜索事项、进展、执行者或关联产物', 'Search tasks, progress, assignees or artifacts'),
               value: query, maxLength: 240, onChange: event => { setPage(0); setQuery(event.target.value); } })),
-          h('select', { className: 'workpai-conversation-task-filter', 'aria-label': '任务状态', value: filter,
-            onChange: event => selectFilter(event.target.value) }, h('option', { value: '' }, '全部状态'), options(statuses)),
-          h('select', { className: 'workpai-conversation-task-filter', 'aria-label': '任务排序', value: sort,
+          h('select', { className: 'workpai-conversation-task-filter', 'aria-label': uiText('任务状态', 'Task status'), value: filter,
+            onChange: event => selectFilter(event.target.value) }, h('option', { value: '' }, uiText('全部状态', 'All statuses')), options(statuses)),
+          h('select', { className: 'workpai-conversation-task-filter', 'aria-label': uiText('任务排序', 'Sort tasks'), value: sort,
             onChange: event => { setPage(0); setSort(event.target.value); } },
-          h('option', { value: 'updated' }, '最近更新'), h('option', { value: 'due' }, '计划完成日'),
-          h('option', { value: 'completed' }, '实际完成日')),
-          h('select', { className: 'workpai-conversation-task-filter', 'aria-label': '任务视图', value: archived ? 'archived' : grouped ? 'grouped' : 'flat',
+          h('option', { value: 'updated' }, uiText('最近更新', 'Recently updated')), h('option', { value: 'due' }, uiText('计划完成日', 'Due date')),
+          h('option', { value: 'completed' }, uiText('实际完成日', 'Completion date'))),
+          h('select', { className: 'workpai-conversation-task-filter', 'aria-label': uiText('任务视图', 'Task view'), value: archived ? 'archived' : grouped ? 'grouped' : 'flat',
             onChange: event => { setPage(0); setArchived(event.target.value === 'archived'); setGrouped(event.target.value === 'grouped'); } },
-          h('option', { value: 'grouped' }, '按分组'), h('option', { value: 'flat' }, '平铺'), h('option', { value: 'archived' }, '已归档')),
+          h('option', { value: 'grouped' }, uiText('按分组', 'By group')), h('option', { value: 'flat' }, uiText('平铺', 'Flat list')), h('option', { value: 'archived' }, uiText('已归档', 'Archived'))),
           h(Button, { variant: 'outline', disabled: busy, onClick: () => open({ mode: 'group' }) },
-            h(IconFolderOpenOutlineRegular, { size: 16, 'aria-hidden': true }), '管理分组')),
+            h(IconFolderOpenOutlineRegular, { size: 16, 'aria-hidden': true }), uiText('管理分组', 'Manage groups'))),
         error && h('p', { role: 'alert' }, error),
         notice && h('p', { role: 'status', className: 'workpai-project-board-notice' }, notice),
-        h('div', { className: 'workpai-project-board-scroll', tabIndex: 0, role: 'region', 'aria-label': '任务列表' },
-          h('table', { 'aria-label': '项目任务表' },
+        h('div', { className: 'workpai-project-board-scroll', tabIndex: 0, role: 'region', 'aria-label': uiText('任务列表', 'Task list') },
+          h('table', { 'aria-label': uiText('项目任务表', 'Project task table') },
             h('colgroup', null, columns.map(label => h('col', { key: label }))),
             h('thead', null, h('tr', null, columns
               .map(label => h('th', { key: label, scope: 'col' }, label)))),
@@ -331,7 +367,7 @@ window.__ModuleLoader__.load({
               h('td', { className: 'workpai-project-board-empty', colSpan: columns.length }, h('span', { role: 'status' }, emptyMessage)))),
             tableGroups.map(([groupId, items]) => h('tbody', { key: groupId ?? 'ungrouped' },
               items.map((task, index) => h('tr', { key: task.id },
-                grouped ? index === 0 && h('th', { className: 'workpai-project-group-cell', scope: 'rowgroup', rowSpan: items.length }, groupsById.get(groupId) ?? '未分组')
+                grouped ? index === 0 && h('th', { className: 'workpai-project-group-cell', scope: 'rowgroup', rowSpan: items.length }, groupsById.get(groupId) ?? uiText('未分组', 'Ungrouped'))
                   : h('td', null, groupsById.get(task.groupId) ?? ''),
                 h('th', { scope: 'row' }, h('button', { type: 'button', className: 'workpai-project-task-link', onClick: () => void detail(task.id) }, task.title)),
                 h('td', null, h(TaskStatus, { status: task.status })),
@@ -342,61 +378,61 @@ window.__ModuleLoader__.load({
                 h('td', { className: 'workpai-project-task-date' }, task.dueOn ?? ''),
                 h('td', { className: 'workpai-project-task-date' }, task.completedOn ?? ''),
                 h('td', null, task.artifacts.length > 0 && h('button', { type: 'button', className: 'workpai-project-task-link',
-                  onClick: () => void detail(task.id), 'aria-label': '查看「' + task.title + '」的关联产物' },
+                  onClick: () => void detail(task.id), 'aria-label': uiText('查看「{0}」的关联产物', 'View artifacts for “{0}”', task.title) },
                   h('span', { className: 'workpai-project-task-preview' }, artifactLabel(task.artifacts[0])),
-                  task.artifacts.length > 1 && h('small', null, '共 ' + task.artifacts.length + ' 项'))),
+                  task.artifacts.length > 1 && h('small', null, uiText('共 {0} 项', '{0} artifacts', task.artifacts.length)))),
                 h(TaskPreviewCell, { value: task.notes }))))))),
         data?.total > pageSize && h('footer', { className: 'workpai-project-board-actions' },
-          h(Button, { size: 'sm', disabled: !page, onClick: () => setPage(value => value - 1) }, '上一页'),
+          h(Button, { size: 'sm', disabled: !page, onClick: () => setPage(value => value - 1) }, uiText('上一页', 'Previous')),
           h('span', null, (page + 1) + ' / ' + Math.ceil(data.total / pageSize)),
-          h(Button, { size: 'sm', disabled: (page + 1) * pageSize >= data.total, onClick: () => setPage(value => value + 1) }, '下一页')),
+          h(Button, { size: 'sm', disabled: (page + 1) * pageSize >= data.total, onClick: () => setPage(value => value + 1) }, uiText('下一页', 'Next'))),
         panel && h(Modal, {
-          key: panel.mode, open: true, title: heading[panel.mode], closeLabel: '关闭', onClose: () => { if (!busy) closePanel(); },
+          key: panel.mode, open: true, title: heading[panel.mode], closeLabel: uiText('关闭', 'Close'), onClose: () => { if (!busy) closePanel(); },
           tone: deletingGroup ? 'warning' : undefined,
-          description: deletingGroup ? '删除「' + panel.group.name + '」后，该组的事项会归到「未分组」，任务内容会保留。' : undefined,
+          description: deletingGroup ? uiText('删除「{0}」后，该组的事项会归到「未分组」，任务内容会保留。', 'Deleting “{0}” moves its tasks to Ungrouped and keeps their contents.', panel.group.name) : undefined,
           className: 'workpai-glass-dialog workpai-project-task-modal' + (['group', 'deleteGroup'].includes(panel.mode) ? ' is-compact' : ''),
           contentClassName: 'workpai-project-task-modal-content',
           footer: h(Fragment, null,
             h(Button, { variant: 'outline', disabled: busy, onClick: closePanel, 'data-modal-autofocus': deletingGroup ? '' : undefined },
-              panel.mode === 'detail' ? '关闭' : '取消'),
+              panel.mode === 'detail' ? uiText('关闭', 'Close') : uiText('取消', 'Cancel')),
             deletingGroup ? h(Button, { variant: 'primary', disabled: busy, onClick: () => void change('deleteGroup', {
               requestId: crypto.randomUUID(), groupId: panel.group.id, expectedRevision: panel.group.revision,
-            }) }, busy ? '正在删除…' : '确认删除')
-              : panel.mode === 'detail' ? h(Button, { type: 'button', variant: 'primary', onClick: () => open({ mode: 'edit', item: overlay }) }, '编辑事项')
-              : h(Button, { variant: 'primary', type: 'submit', form: 'workpai-project-task-editor', disabled: busy }, busy ? '正在保存…' : '保存')),
+            }) }, busy ? uiText('正在删除…', 'Deleting…') : uiText('确认删除', 'Delete'))
+              : panel.mode === 'detail' ? h(Button, { type: 'button', variant: 'primary', onClick: () => open({ mode: 'edit', item: overlay }) }, uiText('编辑事项', 'Edit task'))
+              : h(Button, { variant: 'primary', type: 'submit', form: 'workpai-project-task-editor', disabled: busy }, busy ? uiText('正在保存…', 'Saving…') : uiText('保存', 'Save'))),
         }, panelError && h('p', { role: 'alert' }, panelError),
         deletingGroup ? null : panel.mode === 'group' ? h(GroupEditor, { groups, groupId: panel.groupId, busy,
           confirmDelete: group => open({ mode: 'deleteGroup', group }), submit: (group, name) => void change(group ? 'renameGroup' : 'createGroup', {
           requestId: crypto.randomUUID(), name, ...(group && { groupId: group.id, expectedRevision: group.revision }),
         }) }) : panel.mode !== 'detail' ? h(TaskEditor, { item: overlay, groups, submit: saveTask }) : h('div', { className: 'workpai-project-task-detail' },
           h('div', { className: 'workpai-project-task-detail-status' }, h(TaskStatus, { status: overlay.status }),
-            [groupsById.get(overlay.groupId), overlay.priority && priorities[overlay.priority] + '优先级',
-              overlay.dueOn && '计划 ' + overlay.dueOn].filter(Boolean).join(' · ')),
+            [groupsById.get(overlay.groupId), overlay.priority && uiText('{0}优先级', '{0} priority', priorities[overlay.priority]),
+              overlay.dueOn && uiText('计划 ', 'Due ') + overlay.dueOn].filter(Boolean).join(' · ')),
           h('dl', { className: 'workpai-project-task-metadata' },
-            h('dt', null, '任务编号'), h('dd', null, h('code', null, overlay.id),
-              h(Button, { size: 'sm', onClick: () => copy(overlay.id) }, '复制编号')),
-            h('dt', null, '更新时间'), h('dd', null, h('time', { dateTime: overlay.updatedAt }, formatDateTime.format(new Date(overlay.updatedAt)))),
+            h('dt', null, uiText('任务编号', 'Task ID')), h('dd', null, h('code', null, overlay.id),
+              h(Button, { size: 'sm', onClick: () => copy(overlay.id) }, uiText('复制编号', 'Copy ID'))),
+            h('dt', null, uiText('更新时间', 'Updated')), h('dd', null, h('time', { dateTime: overlay.updatedAt }, formatDateTime[uiText('zh', 'en')].format(new Date(overlay.updatedAt)))),
             overlay.completedOn && h(Fragment, null,
-              h('dt', null, '实际完成'), h('dd', null, h('time', { dateTime: overlay.completedOn }, overlay.completedOn)))),
-          ...[['执行者', overlay.assignee], ['目标', overlay.goal], ['当前进展', overlay.progress], ['下一步', overlay.nextStep],
-            ['暂停或受阻原因', overlay.blocker], ['备注', overlay.notes], ['原计划安排', schedules[overlay.schedule]]].filter(([, value]) => value)
+              h('dt', null, uiText('实际完成', 'Completed on')), h('dd', null, h('time', { dateTime: overlay.completedOn }, overlay.completedOn)))),
+          ...[[uiText('执行者', 'Assignee'), overlay.assignee], [uiText('目标', 'Goal'), overlay.goal], [uiText('当前进展', 'Progress'), overlay.progress], [uiText('下一步', 'Next step'), overlay.nextStep],
+            [uiText('暂停或受阻原因', 'Reason for pause or blocker'), overlay.blocker], [uiText('备注', 'Notes'), overlay.notes], [uiText('原计划安排', 'Original schedule'), schedules[overlay.schedule]]].filter(([, value]) => value)
             .map(([label, value]) => h('section', { key: label }, h('h3', null, label), h('p', null, value))),
-          overlay.acceptance.length > 0 && h('section', null, h('h3', null, '验收条件'),
+          overlay.acceptance.length > 0 && h('section', null, h('h3', null, uiText('验收条件', 'Acceptance criteria')),
             h('ul', null, overlay.acceptance.map((condition, index) => h('li', { key: index }, condition)))),
           overlay.plans.filter(plan => plan.evidence.length).map(plan => h('section', { key: plan.id },
-            h('h3', null, plan.id === overlay.planId ? '交付与证据' : '历史方案证据'),
+            h('h3', null, plan.id === overlay.planId ? uiText('交付与证据', 'Deliverables and evidence') : uiText('历史方案证据', 'Previous plan evidence')),
             h('ul', null, plan.evidence.map((item, index) => h('li', { key: index },
               item.kind === 'link' ? h('a', { href: item.url, target: '_blank', rel: 'noopener noreferrer' }, artifactLabel(item))
                 : ['git', 'file'].includes(item.kind) ? h(Fragment, null, item.label && h('p', null, item.label),
-                  h('code', null, artifactValue(item)), h(Button, { size: 'sm', onClick: () => copy(artifactValue(item)) }, '复制'))
+                  h('code', null, artifactValue(item)), h(Button, { size: 'sm', onClick: () => copy(artifactValue(item)) }, uiText('复制', 'Copy')))
                   : h(Fragment, null, (item.progress || item.label) && h('p', null, item.progress || item.label),
                   item.kind === 'artifact' && h('code', null, item.ref),
                   item.verified && h('p', null, item.verified),
-                  h(Button, { size: 'sm', onClick: () => void openEvidence(item.source) }, '查看出处'))))))),
-          overlay.history.length > 0 && h('section', null, h('h3', null, '变更记录'),
+                  h(Button, { size: 'sm', onClick: () => void openEvidence(item.source) }, uiText('查看出处', 'View source')))))))),
+          overlay.history.length > 0 && h('section', null, h('h3', null, uiText('变更记录', 'Change history')),
             h('ul', null, overlay.history.toReversed().map(change => h('li', { key: change.revision },
-              h('time', { dateTime: change.at }, new Date(change.at).toLocaleString('zh-CN')), ' · ',
-              change.note || (change.fields.status ? statuses[change.fields.status] : '更新任务'))))))));
+              h('time', { dateTime: change.at }, new Date(change.at).toLocaleString(uiText('zh-CN', 'en-US'))), ' · ',
+              change.note || (change.fields.status ? statuses[change.fields.status] : uiText('更新任务', 'Update task')))))))));
     }
 
     return { ProjectManagementToggle, ProjectTaskBoard };

@@ -24,11 +24,19 @@ test('connected HTTP tools are available in every valid project and stop working
   const ctx = { get: key => key === 'credentials' ? credentials : registry,
     provide: (_, value) => { plugin = value; }, effect: setup => { dispose = setup(); } };
   const endpoint = '/mcp?actor=fixture&scope=read%3Anews';
+  let gate = Promise.withResolvers();
+  let offline = false;
+  let handshakes = 0;
   const remote = createServer(async (request, response) => {
     if (request.url !== endpoint) return response.writeHead(404).end();
     if (request.method !== 'POST') return response.writeHead(405).end();
     if (request.headers.authorization !== 'Bearer fixture-secret') return response.writeHead(401).end();
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)));
+    if (body.method === 'initialize') {
+      handshakes++;
+      await gate.promise;
+      if (offline) return response.writeHead(503).end();
+    }
     const schema = { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] };
     const handlers = {
       initialize: () => ({ protocolVersion: body.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1' } }),
@@ -50,12 +58,22 @@ test('connected HTTP tools are available in every valid project and stop working
     assert.equal(response.status, status, JSON.stringify(data));
     return data;
   }
+  const local = async () => (await action()).entries.find(row => row.name === 'local');
+  async function settled() {
+    for (let i = 0; i < 200; i++) {
+      const item = await local();
+      if (!item?.connecting) return item;
+      await delay(10, undefined, { signal: t.signal });
+    }
+    assert.fail('Timed out waiting for connector discovery');
+  }
   const mixed = await action({ action: 'import', text: JSON.stringify({ servers: {
     local: { type: 'http', url, headers: { Authorization: 'Bearer fixture-secret' } },
     unsupported: { type: 'websocket', url },
   } }) });
   assert.deepEqual(mixed.result.map(item => Boolean(item.imported)), [true, false]);
-  const entry = (await action()).entries.find(row => row.name === 'local');
+  const entry = await local();
+  assert.equal(entry.connecting, true);
   assert.notEqual(entry.id, 'github');
   assert.equal(entry.installed, true);
   assert.equal(entry.connected, false);
@@ -63,7 +81,10 @@ test('connected HTTP tools are available in every valid project and stop working
   const path = join(dataRoot, 'connectors', 'connections.json');
   assert.ok(!(await readFile(path, 'utf8')).includes('fixture-secret'));
   assert.equal(plugin.openWorker('a', 'chat-a', t.signal), undefined);
-  await action({ action: 'probe', id: entry.id });
+  await action({ action: 'probe', id: entry.id }, 409);
+  gate.resolve();
+  assert.equal((await settled()).connected, true);
+  assert.equal(handshakes, 1);
   assert.equal(calls, 0);
   assert.ok(plugin.openWorker('b', 'chat-b', t.signal));
   assert.equal(plugin.openWorker('a', 'chat-b', t.signal), undefined);
@@ -92,14 +113,29 @@ test('connected HTTP tools are available in every valid project and stop working
   assert.equal((await client.callTool({ name: tools[0].name, arguments: { query: 'issue 2' } })).isError, true);
   assert.equal(plugin.openWorker('b', 'chat-b', t.signal), undefined);
   assert.equal(calls, 1);
+  await dispose();
+  await apply(ctx, { dataRoot });
+  assert.equal((await local()).connecting, false);
+  assert.equal((await local()).connected, false);
   await action({ action: 'probe', id: entry.id });
   await dispose();
   const beforeUpgrade = JSON.parse(await readFile(path, 'utf8'));
+  delete beforeUpgrade.find(row => row.id === entry.id).autoConnect;
   Object.assign(beforeUpgrade.find(row => row.id === entry.id), {
     enabled: false, projects: ['a'], selected: [], selectionSet: true,
   });
   await writeFile(path, JSON.stringify(beforeUpgrade));
+  offline = true;
   await apply(ctx, { dataRoot });
+  assert.equal(plugin.openWorker('b', 'chat-b', t.signal), undefined);
+  const failed = await settled();
+  assert.equal(failed.connected, false);
+  assert.deepEqual(failed.tools, []);
+  assert.match(failed.lastTest.error, /MCP 请求失败/);
+  await dispose();
+  offline = false;
+  await apply(ctx, { dataRoot });
+  assert.equal((await settled()).connected, true);
   assert.ok(plugin.openWorker('b', 'chat-b', t.signal));
   const migrated = JSON.parse(await readFile(path, 'utf8')).find(row => row.id === entry.id);
   assert.deepEqual(migrated.tools.map(item => item.name), ['find_issue', 'find_pr']);
@@ -108,14 +144,89 @@ test('connected HTTP tools are available in every valid project and stop working
     type: 'http', url, headers: { Authorization: null }, includeTools: ['find_*'], excludeTools: ['find_pr'],
     supports_parallel_tool_calls: true,
   } }) });
-  assert.equal(edited.connected, true);
+  assert.equal(edited.connecting, true);
+  assert.equal((await settled()).connected, true);
   assert.equal(edited.url, url);
   assert.equal(edited.supportsParallelToolCalls, true);
   assert.deepEqual(edited.headers, [{ name: 'Authorization' }]);
   const filtered = [...plugin.openWorker('a', 'chat-a', t.signal).tools.values()];
   assert.deepEqual(filtered.map(({ tool }) => tool.name), ['find_issue']);
+  await action({ action: 'set-enabled', id: entry.id, enabled: false });
+  await dispose();
+  await apply(ctx, { dataRoot });
+  assert.equal((await local()).connecting, false);
+  assert.equal((await local()).enabled, false);
+  gate = Promise.withResolvers();
+  const enabling = await action({ action: 'set-enabled', id: entry.id, enabled: true });
+  assert.equal(enabling.connecting, true);
+  await action({ action: 'disconnect', id: entry.id });
+  gate.resolve();
+  assert.equal((await local()).autoConnect, false);
+  assert.equal((await local()).connected, false);
   await action({ action: 'delete', id: entry.id });
   assert.equal(secrets.size, 0);
+});
+
+test('bulk discovery limits concurrent probes and discards obsolete configurations', async t => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'workpai-bulk-'));
+  const gate = Promise.withResolvers();
+  const requests = [];
+  const remote = createServer(async (request, response) => {
+    if (request.method !== 'POST') return response.writeHead(405).end();
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)));
+    if (body.id === undefined) return response.writeHead(202).end();
+    if (body.method === 'initialize') {
+      requests.push(request.url);
+      await gate.promise;
+    }
+    const result = body.method === 'initialize'
+      ? { protocolVersion: body.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'bulk', version: '1' } }
+      : { tools: [{ name: request.url.slice(1), inputSchema: { type: 'object' } }] };
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }));
+  });
+  remote.listen(0, '127.0.0.1');
+  await once(remote, 'listening');
+  const url = 'http://127.0.0.1:' + remote.address().port;
+  let plugin, dispose;
+  t.after(async () => {
+    gate.resolve();
+    await dispose?.();
+    remote.closeAllConnections();
+    remote.close();
+    await rm(dataRoot, { recursive: true, force: true });
+  });
+  await apply({ get: () => ({ resolve: () => undefined }), provide: (_, value) => { plugin = value; },
+    effect: setup => { dispose = setup(); } }, { dataRoot });
+  async function api(input) {
+    const response = await plugin.fetch(new Request('http://localhost/api/connectors', input && {
+      method: 'POST', headers: { 'x-workpai-connectors': '1' }, body: JSON.stringify(input),
+    }), '/api/connectors');
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  const services = Object.fromEntries(['one', 'two', 'three', 'four', 'five', 'six'].map(name => [name, { url: url + '/' + name }]));
+  services.account = { url: url + '/oauth', auth: 'oauth' };
+  await api({ action: 'import', text: JSON.stringify(services) });
+  const { entries } = await api();
+  const byName = name => entries.find(item => item.name === name);
+  assert.equal(entries.filter(item => item.connecting).length, 6);
+  assert.equal(byName('account').connecting, false);
+  for (let i = 0; i < 200 && requests.length < 4; i++) await delay(10, undefined, { signal: t.signal });
+  assert.deepEqual(requests.slice().sort(), ['/four', '/one', '/three', '/two']);
+  await api({ action: 'delete', id: byName('six').id });
+  await api({ action: 'delete', id: byName('two').id });
+  await api({ action: 'edit-json', id: byName('one').id, text: JSON.stringify({ one: { url: url + '/changed' } }) });
+  gate.resolve();
+  let final;
+  for (let i = 0; i < 200; i++) {
+    final = (await api()).entries;
+    if (!final.some(item => item.connecting)) break;
+    await delay(10, undefined, { signal: t.signal });
+  }
+  assert.deepEqual(final.filter(item => item.connected).flatMap(item => item.tools.map(tool => tool.name)).sort(),
+    ['changed', 'five', 'four', 'three']);
+  assert.ok(!final.some(item => item.name === 'two' || item.name === 'six'));
+  assert.ok(!requests.includes('/six') && !requests.includes('/oauth'));
 });
 
 test('GitHub browser authorization immediately exposes all tools and can be canceled or disconnected', async t => {

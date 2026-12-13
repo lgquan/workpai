@@ -10,7 +10,7 @@ function validOption(name, value) {
   return Object.hasOwn(defaults, name) && typeof value === 'boolean';
 }
 
-export function desktopSettings({ app, dataRoot, key, notify, confirmInstall, install, open, request, windows = process.platform === 'win32' }) {
+export function desktopSettings({ app, dataRoot, key, notify, onUpdateChange, confirmInstall, install, open, request, windows = process.platform === 'win32' }) {
   const version = app.getVersion();
   const packaged = windows && app.isPackaged;
   const file = join(dataRoot, 'desktop-settings.json');
@@ -24,6 +24,7 @@ export function desktopSettings({ app, dataRoot, key, notify, confirmInstall, in
   }
   let language = 'en';
   let release;
+  let updateAvailable = false;
   let downloaded;
   let phase = 'idle';
   let received = 0;
@@ -76,6 +77,11 @@ export function desktopSettings({ app, dataRoot, key, notify, confirmInstall, in
         release = downloaded = mirror = undefined;
         release = await checkRelease({ order: order(), version, key: canDownload ? key : undefined, request, signal });
         phase = release ? 'available' : 'current';
+        // Only a successful check can supersede the last confirmed update status.
+        if (updateAvailable !== Boolean(release)) {
+          updateAvailable = Boolean(release);
+          onUpdateChange?.(updateAvailable);
+        }
         if (!release) return;
         if (!canDownload || !preferences.autoDownload || !preferences.autoCheck) {
           if (automatic) notify('available', release.version, language);
@@ -115,6 +121,7 @@ export function desktopSettings({ app, dataRoot, key, notify, confirmInstall, in
   schedule(30000);
   return {
     preferences,
+    get updateAvailable() { return updateAvailable; },
     async command(action, arg, value) {
       if (action === 'locale' && typeof arg === 'string') {
         language = arg;

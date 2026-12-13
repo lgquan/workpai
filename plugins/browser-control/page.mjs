@@ -26,9 +26,13 @@ export function browserPage(command, input, origin) {
   const describe = node => ({ role: role(node), name: name(node) });
   const sensitive = node => node instanceof HTMLInputElement && (node.type === 'password'
     || /(?:password|one-time-code|^cc-)/iu.test(node.autocomplete));
-  const authentication = [...document.querySelectorAll('input[type=password],input[autocomplete~="current-password"],input[autocomplete~="new-password"],input[autocomplete~="one-time-code"]')]
-    .some(visible);
-  if (authentication) return { status: 'needs_user' };
+  const verification = /验证码|动态口令|一次性密码|\b(?:otp|captcha|verification code|one[ -]time (?:code|password))\b/iu;
+  for (const field of document.querySelectorAll('input:not([type=hidden])')) {
+    if (field.type === 'password' || /password|one-time-code/iu.test(field.autocomplete)
+      || verification.test([field.placeholder, field.getAttribute('aria-label'), field.name, field.id].join(' '))) {
+      if (visible(field)) return { status: 'needs_user' };
+    }
+  }
   if (command === 'inspect') return { documentId: state.page, url: location.href };
   const matches = (node, target) => visible(node) && !sensitive(node)
     && (!target.role || role(node) === target.role) && name(node).toLowerCase() === target.name.toLowerCase();
@@ -86,20 +90,52 @@ export function browserPage(command, input, origin) {
     return { error: '请选择可编辑的文字输入框。' };
   }
   const form = node.form;
-  const search = (role(node) === 'searchbox' || form?.getAttribute('role') === 'search')
-    && form?.method === 'get' && new URL(form.action, location.href).origin === origin
-    && !form.target && node instanceof HTMLInputElement;
   const link = action === 'click' && node instanceof HTMLAnchorElement && node.hasAttribute('href')
     && !node.hasAttribute('download') && !node.target && URL.parse(node.href);
   const navigation = link && ['http:', 'https:'].includes(link.protocol) && !link.username && !link.password;
-  const githubAccountMenu = action === 'click' && origin === 'https://github.com' && !form
-    && node.matches('button[aria-label="Open user navigation menu"]')
-    && node.closest('header, [role=banner], .AppHeader');
-  const confirm = !navigation && !githubAccountMenu && !(search && (action === 'fill' || (action === 'press' && key === 'Enter')));
-  const destination = navigation ? link.href : form?.action;
+  const formAction = node.hasAttribute('formaction') ? node.formAction : form?.action;
+  const destination = navigation ? link.href : formAction;
+  const activate = action === 'click' || (action === 'press' && key === 'Enter');
+  const submit = form && activate && (['submit', 'image'].includes(node.type)
+    || (action === 'press' && node instanceof HTMLInputElement));
+  const searchLabel = /^(?:搜索|搜寻|查询|查找|search\b|find\b)/iu.test(label);
+  const searchForm = form?.getAttribute('role') === 'search';
+  const searchField = node instanceof HTMLInputElement && (role(node) === 'searchbox'
+    || (node.type === 'text' && (searchLabel || searchForm)));
+  const searchButton = role(node) === 'button' && (searchLabel || (submit && searchForm));
+  const search = (searchField || searchButton) && (!form || (form.method === 'get' && !form.target && !node.formTarget
+    && !node.hasAttribute('formmethod') && URL.parse(destination)?.origin === origin));
+  const menuLabel = /^(?:展开菜单|打开菜单|收起菜单|菜单|下一页|上一页|(?:open |close )?menu|next page|previous page)$/iu.test(label);
+  const menu = action === 'click' && !submit && (menuLabel || node.tagName === 'SUMMARY' || node.hasAttribute('aria-expanded')
+    || node.matches('[aria-haspopup="menu"],[aria-haspopup="true"],[role="tab"]')
+    || (origin === 'https://github.com' && !form && node.matches('button[aria-label="Open user navigation menu"]')
+      && node.closest('header, [role=banner], .AppHeader')));
+
+  // Evaluate the control again at execution time, including implicit submission with Enter.
+  const destructive = /删除|移除|清空|销毁|注销|撤销|解绑|重置|\b(?:delete|remove|erase|destroy|revoke|reset|uninstall|discard|clear all)\b/iu;
+  const external = /发布|发送|提交|保存|转发|分享|邀请|授权|确认|同意|合并|上传|\b(?:publish|send|save|share|invite|authorize|confirm|approve|merge|upload|deploy)\b|\bpost (?:comment|reply|message|now)\b|^(?:post|release)$/iu;
+  const payment = /支付|付款|转账|购买|下单|结算|订阅|充值|打赏|\b(?:pay|payment|purchase|buy|checkout|transfer|subscribe|place order)\b/iu;
+  const hasImpact = value => {
+    const intent = clean(value).replace(/([a-z])([A-Z])/gu, '$1 $2').replace(/[_-]/gu, ' ');
+    return destructive.test(intent) || external.test(intent) || payment.test(intent)
+      || (!search && /\bsubmit\b|^(?:ok|yes|确定|是)$/iu.test(intent));
+  };
+  const targetUrl = destination && URL.parse(destination);
+  const actionHint = node.getAttribute('data-action');
+  const consequential = activate && (
+    [label, node.innerText, node.title, node.getAttribute('name'), node.id, actionHint].some(hasImpact)
+    || (targetUrl && (navigation || submit) && [targetUrl.pathname, targetUrl.searchParams.get('action')].some(hasImpact))
+  );
+  const ambiguous = activate && ((!label && role(node) === 'button' && !menu && !search)
+    || (node instanceof HTMLAnchorElement && !navigation));
+  const automatic = navigation || search || menu || input.fullAccess === true;
+  const confirm = !automatic || Boolean(consequential || ambiguous || (submit && !search));
   if (command === 'plan') {
-    const ref = remember(node, describe(node));
+    const ref = remember(node, { ...describe(node), actionHint });
     return { ok: true, confirm, label, ref, destination };
+  }
+  if (state.refs.get(input.expected)?.actionHint !== actionHint) {
+    return { error: '控件的操作已变化，请重新查看页面。' };
   }
   if (input.destination !== destination) return { error: '控件的目标地址已变化，请重新查看页面。' };
   if (confirm && !input.approved) return { error: '控件需要用户确认。' };

@@ -136,9 +136,10 @@ function registerIpc() {
       window.setTitleBarOverlay(titleBarOverlay(dark));
     }
   });
-  ipcMain.handle('official:boot', event => {
+  ipcMain.handle('official:boot', async event => {
     if (!senderWindow(event)) throw new Error('请求来源无效。');
-    return host.boot();
+    const systemLanguage = app.getPreferredSystemLanguages()[0] || app.getSystemLocale();
+    return { ...await host.boot(), systemLanguage };
   });
   ipcMain.handle('official:pick-workspace', async event => {
     const browser = senderWindow(event);
@@ -405,6 +406,7 @@ function createWindow(hidden) {
   window.webContents.on('did-start-navigation', event => {
     if (event.isMainFrame && !event.isSameDocument) documentPreviews.clear();
   });
+  window.webContents.on('did-finish-load', () => sendUpdateStatus(settings.updateAvailable));
   window.webContents.on('render-process-gone', documentPreviews.clear);
   window.webContents.once('destroyed', documentPreviews.clear);
   window.on('close', event => {
@@ -420,10 +422,18 @@ function createWindow(hidden) {
   return window.loadURL(mainUrl);
 }
 
-function notifyVoiceSession() {
+function sendWindowState(channel, value) {
   if (!quitting && window && !window.isDestroyed() && !window.webContents.isCrashed()) {
-    window.webContents.send('official:voice-state', voiceCall?.sessionId ?? null);
+    window.webContents.send(channel, value);
   }
+}
+
+function sendUpdateStatus(available) {
+  sendWindowState('official:update-available', available);
+}
+
+function notifyVoiceSession() {
+  sendWindowState('official:voice-state', voiceCall?.sessionId ?? null);
 }
 
 function setVoiceCompact(call, compact) {
@@ -595,7 +605,8 @@ async function start() {
     });
     const keyFile = join(app.getAppPath(), 'update-public.pem');
     const key = app.isPackaged && existsSync(keyFile) ? await readFile(keyFile, 'utf8') : undefined;
-    settings = desktopSettings({ app, dataRoot, key, open: openAboutItem, confirmInstall, install: installUpdate, notify: notifyUpdate });
+    settings = desktopSettings({ app, dataRoot, key, open: openAboutItem, confirmInstall, install: installUpdate,
+      notify: notifyUpdate, onUpdateChange: sendUpdateStatus });
     registerIpc();
     registerPermissions();
     protocol.handle(documentPreviewScheme, documentPreviews.serve);

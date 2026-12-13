@@ -1,11 +1,15 @@
 window.__ModuleLoader__.load({
   id: 'ui', chunk: 'client.wechat.js',
-  factory: require => {
+  factory: require => ({ uiText, useUiLocale }) => {
     const { createElement: h, useEffect, useState } = require('react');
     const { Button, Switch } = require('@deepseek-ai/dsh-client-ui-primitives');
     const labels = {
-      unbound: '未绑定', disabled: '已停用', connecting: '连接中', connected: '已连接',
-      reconnecting: '重连中', expired: '授权已过期',
+      get unbound() { return uiText('未绑定', 'Not linked'); },
+      get disabled() { return uiText('已停用', 'Disabled'); },
+      get connecting() { return uiText('连接中', 'Connecting'); },
+      get connected() { return uiText('已连接', 'Connected'); },
+      get reconnecting() { return uiText('重连中', 'Reconnecting'); },
+      get expired() { return uiText('授权已过期', 'Authorization expired'); },
     };
 
     async function request(action, body, signal) {
@@ -15,20 +19,21 @@ window.__ModuleLoader__.load({
         body: JSON.stringify(body ?? {}),
       });
       const result = await response.json().catch(() => null);
-      if (!response.ok || !result) throw new Error(result?.error || '无法读取微信连接状态，请重试。');
+      if (!response.ok || !result) throw new Error(result?.error || uiText('无法读取微信连接状态，请重试。', 'Could not load WeChat connection status. Try again.'));
       return result;
     }
 
     function lastMessage(time) {
-      if (!time) return '暂无消息';
+      if (!time) return uiText('暂无消息', 'No messages yet');
       const minutes = Math.max(0, Math.floor((Date.now() - time) / 60_000));
-      if (minutes < 1) return '刚刚收到消息';
-      if (minutes < 60) return minutes + ' 分钟前收到消息';
-      if (minutes < 1440) return Math.floor(minutes / 60) + ' 小时前收到消息';
-      return new Date(time).toLocaleString('zh-CN') + ' 收到消息';
+      if (minutes < 1) return uiText('刚刚收到消息', 'Just now');
+      if (minutes < 60) return minutes + uiText(' 分钟前收到消息', ' min ago');
+      if (minutes < 1440) return Math.floor(minutes / 60) + uiText(' 小时前收到消息', ' hr ago');
+      return new Date(time).toLocaleString(uiText('zh-CN', 'en-US')) + uiText(' 收到消息', '');
     }
 
     function WechatSettings() {
+      useUiLocale();
       const [status, setStatus] = useState(null);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState('');
@@ -61,7 +66,7 @@ window.__ModuleLoader__.load({
         try {
           const result = await request(action, body);
           setStatus(result);
-          if (action === 'test') setTest(result.test ? '微信连接正常。' : '微信暂未连通，请检查状态后重试。');
+          if (action === 'test') setTest(result.test ? uiText('微信连接正常。', 'WeChat is connected.') : uiText('微信暂未连通，请检查状态后重试。', 'WeChat is offline. Check the connection and try again.'));
         } catch (failure) {
           setError(failure.message);
         } finally {
@@ -69,41 +74,41 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return h('section', { className: 'workpai-wechat-settings', 'aria-label': '微信机器人' },
-        h('h2', null, '机器人'),
+      return h('section', { className: 'workpai-wechat-settings', 'aria-label': uiText('微信机器人', 'WeChat bot') },
+        h('h2', null, uiText('机器人', 'Bots')),
         h('header', { className: 'workpai-wechat-heading' },
           h('span', { className: 'workpai-wechat-icon', 'aria-hidden': true }),
           h('div', { className: 'workpai-wechat-identity' },
             h('div', { className: 'workpai-wechat-title' },
-              h('h3', null, '微信'),
+              h('h3', null, uiText('微信', 'WeChat')),
               status && h('span', { className: 'workpai-wechat-state', 'data-state': status.state }, labels[status.state])),
-            h('p', null, '扫码绑定微信，直接在微信里和 Marina 聊天。')),
+            h('p', null, uiText('扫码绑定微信，直接在微信里和 Marina 聊天。', 'Scan the QR code to link WeChat and chat with Marina.'))),
           status?.accountId && h('div', { className: 'workpai-wechat-switch' },
-            h('span', null, '启用'),
-            h(Switch, { checked: status.enabled, label: '启用微信机器人', disabled: busy,
+            h('span', null, uiText('启用', 'Enable')),
+            h(Switch, { checked: status.enabled, label: uiText('启用微信机器人', 'Enable WeChat bot'), disabled: busy,
               onChange: enabled => void change('enabled', { enabled }) }))),
         status && h('div', { className: 'workpai-wechat-connection' },
-          h('h3', null, '连接'),
+          h('h3', null, uiText('连接', 'Connection')),
           h('div', { className: 'workpai-wechat-card' },
             h('div', { className: 'workpai-wechat-row' },
-              h('div', null, h('div', null, '账号 ID'),
-                h('p', { className: 'workpai-wechat-account' }, status.accountId || '尚未绑定')),
+              h('div', null, h('div', null, uiText('账号 ID', 'Account ID')),
+                h('p', { className: 'workpai-wechat-account' }, status.accountId || uiText('尚未绑定', 'Not linked yet'))),
               h(Button, { variant: 'outline', disabled: busy || !!status.qr, onClick: () => void change('qr') },
-                status.accountId ? '扫码添加或重新连接' : '扫码绑定微信')),
+                status.accountId ? uiText('扫码添加或重新连接', 'Scan to link or reconnect') : uiText('扫码绑定微信', 'Scan to link WeChat'))),
             status.accountId && h('div', { className: 'workpai-wechat-row' },
-              h('div', null, h('div', null, '最近消息'),
+              h('div', null, h('div', null, uiText('最近消息', 'Last message')),
                 h('p', null, lastMessage(status.lastReceived))),
-              h(Button, { variant: 'outline', disabled: busy || !status.enabled, onClick: () => void change('test') }, '测试连通性')))),
+              h(Button, { variant: 'outline', disabled: busy || !status.enabled, onClick: () => void change('test') }, uiText('测试连通性', 'Test connection'))))),
         status?.qr && h('div', { className: 'workpai-wechat-qr' },
-          h('img', { src: status.qr.image, width: 220, height: 220, alt: '微信机器人绑定二维码' }),
-          h('p', { role: 'status' }, status.qr.scanned ? '已扫码，请在手机微信上确认。' : '打开手机微信扫一扫，然后确认绑定。'),
-          h(Button, { variant: 'outline', disabled: busy, onClick: () => void change('cancel') }, '取消扫码')),
+          h('img', { src: status.qr.image, width: 220, height: 220, alt: uiText('微信机器人绑定二维码', 'WeChat bot QR code') }),
+          h('p', { role: 'status' }, status.qr.scanned ? uiText('已扫码，请在手机微信上确认。', 'QR code scanned. Confirm in WeChat on your phone.') : uiText('打开手机微信扫一扫，然后确认绑定。', 'Scan with WeChat on your phone and confirm to link your account.')),
+          h(Button, { variant: 'outline', disabled: busy, onClick: () => void change('cancel') }, uiText('取消扫码', 'Cancel scan'))),
         (error || status?.error) && h('p', { className: 'workpai-wechat-error', role: 'alert' }, error || status.error),
         test && h('p', { role: 'status' }, test),
         status?.accountId && h('div', { className: 'workpai-wechat-unbind' },
           h(Button, { variant: 'outline', disabled: busy, onClick: () => {
-            if (window.confirm('解除微信绑定后，Marina 会停止在微信收发消息。确定解除绑定吗？')) void change('unbind');
-          } }, '解除绑定')));
+            if (window.confirm(uiText('解除微信绑定后，Marina 会停止在微信收发消息。确定解除绑定吗？', 'Unlink WeChat? Marina will stop sending and receiving messages on WeChat.'))) void change('unbind');
+          } }, uiText('解除绑定', 'Unlink'))));
     }
 
     return { WechatSettings };

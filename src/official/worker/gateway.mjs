@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
+import { listenFetchCompatiblePort } from '../fetch-port.mjs';
 import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -111,7 +112,16 @@ async function readUpstreamError(remote, signal) {
   }
 }
 
-async function forwardUpstreamError(response, remote, signal, { modelRequest = true, effortRequested, onReasoningRejection } = {}) {
+function rejectsSystemPlacement(message, lastRole) {
+  if (/\b(?:only (?:one|a single)|at most one) system message\b|\bmultiple system messages (?:are )?not (?:supported|allowed)\b/iu.test(message)) return true;
+  if (/\bsystem (?:messages?|role) (?:must|can only|should|are only allowed|is only allowed) (?:be |appear |occur |come )?(?:the |at the )?(?:first|beginning|start)\b/iu.test(message)) return true;
+  if (/(?:仅支持|只允许|只支持)一条(?:系统|system)消息|(?:系统|system)消息必须(?:在|放在|位于)(?:开头|首位|第一位)/iu.test(message)) return true;
+  return lastRole === 'system' && /\b(?:last|final) message (?:must|should) (?:be (?:a |an )?|have role )?["']?(?:user|tool)\b/iu.test(message);
+}
+
+async function forwardUpstreamError(response, remote, signal, {
+  modelRequest = true, effortRequested, onReasoningRejection, inlineSystemLastRole,
+} = {}) {
   if (modelRequest && [400, 413, 422].includes(remote.status)) {
     const detail = await readUpstreamError(remote, signal);
     if (signal.aborted) return;
@@ -129,6 +139,9 @@ async function forwardUpstreamError(response, remote, signal, { modelRequest = t
       safelyNotify(onReasoningRejection);
       json(response, remote.status, apiError('invalid_request_error', reasoningRejectionMessage));
       return;
+    }
+    if (inlineSystemLastRole && remote.status !== 413 && rejectsSystemPlacement(message.slice(0, 768), inlineSystemLastRole)) {
+      return 'retry-single-system';
     }
   }
   await remote.body?.cancel().catch(() => {});
@@ -253,9 +266,14 @@ function removeExcludedTools(body, excludedTools) {
   }
 }
 
+function mergeSystemMessages(messages) {
+  const content = messages.filter(message => message.role === 'system').map(message => message.content).join('\n\n');
+  return [{ role: 'system', content }, ...messages.filter(message => message.role !== 'system')];
+}
+
 async function forwardChat(request, response, {
   upstream, model, apiKey, maxTokens, acceptsImages, scope, onUsage, onModelActivity, onRequest,
-  reasoning, reasoningReplay, onReasoning, finishReasoning, onReasoningRejection, excludedTools,
+  reasoning, reasoningReplay, onReasoning, finishReasoning, onReasoningRejection, excludedTools, chatFormat,
 }) {
   const disconnect = new AbortController();
   const signal = AbortSignal.any([scope, disconnect.signal]);
@@ -280,21 +298,33 @@ async function forwardChat(request, response, {
       : undefined;
     attempted = true;
     activity = beginModelActivity(onModelActivity, onRequest, input);
-    const remote = await fetch(upstream, {
+    const hasInlineSystem = body.messages.some((message, index) => index > 0 && message.role === 'system');
+    const singleSystem = hasInlineSystem && chatFormat.singleSystem;
+    const sendChat = messages => fetch(upstream, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: body.stream ? 'text/event-stream' : 'application/json',
         ...(apiKey && { Authorization: `Bearer ${apiKey}` }),
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, messages }),
       redirect: 'error',
       signal,
     });
 
+    let remote = await sendChat(singleSystem ? mergeSystemMessages(body.messages) : body.messages);
     if (!remote.ok) {
-      await forwardUpstreamError(response, remote, signal, { effortRequested: hasText(body.reasoning_effort), onReasoningRejection });
-      return;
+      const options = { effortRequested: hasText(body.reasoning_effort), onReasoningRejection };
+      const action = await forwardUpstreamError(response, remote, signal, {
+        ...options, inlineSystemLastRole: hasInlineSystem && !singleSystem ? body.messages.at(-1).role : undefined,
+      });
+      if (action !== 'retry-single-system') return;
+      remote = await sendChat(mergeSystemMessages(body.messages));
+      if (!remote.ok) {
+        await forwardUpstreamError(response, remote, signal, options);
+        return;
+      }
+      chatFormat.singleSystem = true;
     }
     if (!body.stream) {
       const result = await remote.json();
@@ -561,6 +591,7 @@ export async function startWorkerGateway({
   const secret = randomBytes(32).toString('base64url');
   const expected = Buffer.from(secret);
   const active = new Set();
+  const chatFormat = { singleSystem: false };
   let pendingReplay = Promise.resolve();
 
   function finishReasoning(id, text, toolIds, replayText, requestSignal) {
@@ -599,15 +630,13 @@ export async function startWorkerGateway({
     const operation = (messages ? forwardMessages : forwardChat)(request, response, {
       upstream, model, apiKey, maxTokens, acceptsImages, scope: scope.signal, onUsage, captureNativeUsage, onModelActivity, onRequest, auth, path,
       reasoning, reasoningReplay, onReasoning, finishReasoning: onReasoningEnd || replayThinking ? finishReasoning : undefined,
-      onReasoningRejection, excludedTools,
+      onReasoningRejection, excludedTools, chatFormat,
     });
     active.add(operation);
     operation.then(() => active.delete(operation), () => active.delete(operation));
   });
 
-  server.listen(0, host);
-  await once(server, 'listening');
-  const { port } = server.address();
+  const port = await listenFetchCompatiblePort(server, host);
   let closing;
   function close() {
     if (closing) return closing;

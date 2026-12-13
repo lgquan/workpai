@@ -1,3 +1,8 @@
+:root:lang(en) {
+  --workpai-user-avatar-text: 'Me';
+  --workpai-assistant-name: 'Project assistant';
+}
+
 .workpai-processing {
   box-sizing: border-box;
   display: flex;
@@ -912,7 +917,8 @@ body:not([data-ds-dark-theme]) [data-workpai-direct-chat] .workpai-worker-intera
   box-shadow: 0 5px 18px rgb(0 0 0 / 12%);
 }
 
-.workpai-composer-menu-categories { width: 152px; }
+.workpai-composer-menu:lang(en) { width: 184px; }
+.workpai-composer-menu-categories { width: 100%; }
 .workpai-composer-menu-child {
   position: absolute;
   left: 158px;
