@@ -25,7 +25,7 @@ npm run dev
 
 ### 连接模型
 
-首次启动时，模型提供商列表为空。以 Anthropic 官方 API 为例，进入「设置 → 模型 → 添加模型提供商」，选择「自定义模型 API」。
+首次启动时，模型提供商列表为空。使用 Claude Code 或 Anthropic API 前，请查阅 [Anthropic 支持地区](https://www.anthropic.com/legal/supported-regions)。以 Anthropic 官方 API 为例，进入「设置 → 模型 → 添加模型提供商」，选择「自定义模型 API」。
 
 | 字段 | 示例 |
 | --- | --- |

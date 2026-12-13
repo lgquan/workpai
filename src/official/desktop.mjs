@@ -571,6 +571,7 @@ async function start() {
     mkdirSync(chromiumData, { recursive: true });
     app.setPath('userData', chromiumData);
     if (!app.requestSingleInstanceLock()) return app.exit(0);
+    if (process.platform === 'win32' && app.isPackaged) app.setAppUserModelId('com.workpai.desktop');
     await app.whenReady();
     await diagnostics.write('info', 'app.desktop.started', {
       category: 'app', outcome: 'started', appVersion: app.getVersion(), runtimeVersion: process.versions.electron,

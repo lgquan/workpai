@@ -8,7 +8,7 @@ WorkPai is a local-first AI workspace for software projects on Windows. Write an
 
 ## Quick start
 
-Open PowerShell in the repository root and run these commands to install the pinned dependencies and start the desktop app.
+This preview runs from source. Open PowerShell in the repository root and run these commands to install the pinned dependencies and start the desktop app.
 
 ```powershell
 npm ci
@@ -19,7 +19,7 @@ Open **Settings → About** to see the WorkPai version and check for releases. W
 
 ### Connect a model
 
-On a fresh install, the provider list is empty. To use the Anthropic API, open **Settings → Models → Add model provider** and choose **Custom model API**.
+On a fresh install, the provider list is empty. Check the [supported regions](https://www.anthropic.com/legal/supported-regions) before using Claude Code or the Anthropic API. To configure the API, open **Settings → Models → Add model provider** and choose **Custom model API**.
 
 | Field | Example |
 | --- | --- |

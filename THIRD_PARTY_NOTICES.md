@@ -64,7 +64,13 @@ SOFTWARE.
 
 WorkPai Worker 通过 npm 引入 `@anthropic-ai/claude-agent-sdk` 及对应平台的运行组件。源码仓库提供依赖清单、锁文件和 WorkPai 的适配代码。安装时由 npm 获取 SDK 和运行文件。发布包的声明为「© Anthropic PBC. All rights reserved.」，其使用受 Anthropic 条款约束。 [Claude Code 法律与合规说明](https://code.claude.com/docs/en/legal-and-compliance)
 
-使用者应核对所选模型、网关及认证方式适用的服务条款。使用 Anthropic API 时，请使用自己的 API 密钥。将运行组件集成到产品或服务中时，还需核对运行文件、认证方式、计费及品牌使用条件。 [SDK 说明](https://code.claude.com/docs/en/agent-sdk/overview) · [商业条款](https://www.anthropic.com/legal/commercial-terms)
+使用者应核对所选模型、网关及认证方式适用的服务条款。使用 Anthropic API 时，请使用自己的 API 密钥。将运行组件集成到产品或服务中时，还需核对运行文件、认证方式、计费、地区及品牌使用条件。 [SDK 说明](https://code.claude.com/docs/en/agent-sdk/overview) · [商业条款](https://www.anthropic.com/legal/commercial-terms) · [支持地区](https://www.anthropic.com/legal/supported-regions)
+
+## Sharp 与 libvips
+
+Windows x64 安装包使用 sharp 0.35.5（Copyright 2013 Lovell Fuller and others，Apache-2.0）。`resources/app/node_modules/@img/sharp-win32-x64/` 下的 `README.md`、`LICENSE` 和 `versions.json` 列出许可证和版本。`lib/` 中的 libvips 8.18.7（© libvips contributors）以及其中的 FriBidi、GLib、libexif、libheif、librsvg、Pango 和 proxy-libintl 按 LGPLv3 使用。安装目录 `resources/app/scripts/installer/licenses/` 提供 [GNU GPL v3](./scripts/installer/licenses/GPL-3.0-LICENSE.txt) 和 [GNU LGPL v3](./scripts/installer/licenses/LGPL-3.0-LICENSE.txt) 全文。可替换接口兼容的库，并可为调试这些修改进行逆向工程。
+
+源代码与构建材料见 [sharp 0.35.5](https://github.com/lovell/sharp/tree/v0.35.5)、[sharp-libvips 1.3.4 打包脚本](https://github.com/lovell/sharp-libvips/blob/v1.3.4/build/win.sh)、[libvips 8.18.7](https://github.com/libvips/libvips/tree/v8.18.7)、[Windows 构建脚本、依赖版本和补丁](https://github.com/libvips/build-win64-mxe/tree/v8.18.7)及 [MXE 源码下载与校验规则](https://github.com/kleisauke/mxe/tree/c36160b231e66e1cbe032ed54aef7617e8b259da/src)。Windows 构建使用 `vips-web` 和 `x86_64-w64-mingw32.static`。各依赖的源码位置和校验值见该版本的 `build/` 和 MXE 的 `src/` 下对应的 `.mk` 文件。
 
 ## Silero VAD
 

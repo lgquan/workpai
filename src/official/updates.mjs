@@ -49,7 +49,17 @@ async function json(url, request, signal) {
 }
 
 async function latest(source, current, key, request, signal) {
-  const release = await json(`${sources[source].api}/releases/latest`, request, signal);
+  const endpoint = sources[source].api + '/releases';
+  const response = await request(endpoint + '/latest', { signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]) });
+  if (!response.ok) {
+    // Empty public repositories return different statuses. Confirm an empty list before treating either as current.
+    if (response.status === (source === 'gitcode' ? 400 : 404)) {
+      const releases = await json(endpoint, request, signal);
+      if (Array.isArray(releases) && releases.length === 0) return null;
+    }
+    throw new Error(`Release lookup failed (${response.status})`);
+  }
+  const release = await response.json();
   const tag = release.tag_name;
   const version = tag?.replace(/^v/, '');
   if (release.draft || release.prerelease || release.release_status === 'pre' || !stable.test(version)) {
@@ -67,7 +77,8 @@ async function latest(source, current, key, request, signal) {
 export async function checkRelease({ order, version, key, signal, request = fetch }) {
   const results = await Promise.allSettled(order.map(source => latest(source, version, key, request, signal)));
   signal.throwIfAborted();
-  const releases = results.filter(r => r.status === 'fulfilled').map(r => r.value);
+  if (results.every(r => r.status === 'fulfilled' && r.value === null)) return null;
+  const releases = results.filter(r => r.status === 'fulfilled' && r.value).map(r => r.value);
   if (!releases.length) throw new Error('Release unavailable');
   releases.sort((a, b) => compareVersions(b.version, a.version));
   const best = releases[0];

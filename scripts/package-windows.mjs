@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { copyPrimaryRuntime, readPrimaryRuntime, resolvePrimaryRuntime } from '@deepseek-ai/dsh-tool-workspace-dependencies';
 import { Arch, build, Platform } from 'electron-builder';
+import { build as bundle } from 'esbuild';
+import { stampExecutable } from './installer/brand.mjs';
 import electron from 'electron';
 import { installerName } from '../src/official/updates.mjs';
 import { publicKeyPem } from './release-windows.mjs';
@@ -19,7 +21,6 @@ const { productName, version } = JSON.parse(await readFile(join(root, 'package.j
 const branding = 'assets/branding/workpai';
 const icon = join(root, branding, 'WorkPai-App.ico');
 const require = createRequire(import.meta.url);
-const fromBuilder = createRequire(require.resolve('electron-builder'));
 const execFileAsync = promisify(execFile);
 const thin = process.argv.includes('--thin');
 const output = thin ? resolve(root, 'dist', 'installer', 'online') : resolve(root, 'dist', 'installer');
@@ -33,6 +34,7 @@ const harnessRevision = '9c2670d3bce5275e0d1610272958121af87787bb';
 const noticesUrl = `https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/${harnessRevision}/THIRD_PARTY_NOTICES.md`;
 const noticesHash = '4bd8832885ca31daf3e480fb950b9e849446438c0089b05fab67d6c2673fa2ef';
 const runtimeFiles = [
+  'scripts/installer/licenses/GPL-3.0-LICENSE.txt', 'scripts/installer/licenses/LGPL-3.0-LICENSE.txt',
   'package.json', 'package-lock.json', 'LICENSE', 'TRADEMARKS.md', 'THIRD_PARTY_NOTICES.md',
   ...['WorkPai-App.png', 'WorkPai-App.ico', 'WorkPai-Shell-Light.ico', 'WorkPai-Shell-Dark.ico', 'WorkPai-Light.svg', 'WorkPai-Dark.svg', 'WorkPai-Small.svg'].map(file => join(branding, file)),
   'src/main.mjs', 'src/official', 'config/harness/official.patch.yml', 'plugins', 'skill-market',
@@ -74,11 +76,18 @@ function copyRuntimeItem(source) {
     && !/\.test\.[cm]?js$/.test(source) && !source.endsWith('.map');
 }
 
-async function pruneDebugMaps(directory) {
+async function pruneDevelopmentFiles(directory) {
   for (const entry of await readdir(directory, { withFileTypes: true })) {
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) await pruneDebugMaps(path);
-    else if (/\.(?:[cm]?js|css|[cm]?ts)\.map$/.test(entry.name)) await rm(path);
+    if (entry.isDirectory()) {
+      if (directory.endsWith(join('node-pty', 'prebuilds')) && entry.name !== 'win32-x64') {
+        await rm(path, { recursive: true });
+      } else {
+        await pruneDevelopmentFiles(path);
+      }
+    } else if (/(?:\.d\.[cm]?ts|\.pdb|\.(?:[cm]?js|css|[cm]?ts)\.map)$/i.test(entry.name)) {
+      await rm(path);
+    }
   }
 }
 
@@ -104,7 +113,7 @@ async function stageApp(directory) {
   const onnx = join(modules, 'onnxruntime-node', 'bin', 'napi-v6');
   // These fixed paths belong to npm ci's disposable staging directory.
   for (const path of ['linux', 'darwin', 'win32/arm64']) await rm(join(onnx, path), { recursive: true, force: true });
-  await pruneDebugMaps(modules);
+  await pruneDevelopmentFiles(modules);
   const notices = await verifiedDownload(join(cache, `DeepSeek-Harness-${harnessRevision}-THIRD_PARTY_NOTICES.md`), noticesUrl, noticesHash);
   await writeFile(join(directory, 'DeepSeek-Harness-THIRD_PARTY_NOTICES.md'), notices);
 }
@@ -146,11 +155,22 @@ async function verifyMirror(dependency, temporary) {
 }
 
 async function stageElectron(directory) {
-  await cp(dirname(electron), directory, { recursive: true });
+  await cp(dirname(electron), directory, {
+    recursive: true,
+    filter: path => basename(dirname(path)) !== 'locales' || /^(?:en-US|en-GB|zh-CN|zh-TW)\.pak$/.test(basename(path)),
+  });
   const executable = join(directory, `${productName}.exe`);
   await rename(join(directory, basename(electron)), executable);
   await rm(join(directory, 'resources', 'default_app.asar'), { force: true });
   return executable;
+}
+
+async function treeSize(directory) {
+  let size = 0;
+  for (const entry of await readdir(directory, { recursive: true, withFileTypes: true })) {
+    if (entry.isFile()) size += (await stat(join(entry.parentPath, entry.name))).size;
+  }
+  return size;
 }
 
 async function stageUpstreamPackages(directory, packages, temporary) {
@@ -188,7 +208,14 @@ async function stageUpstreamPackages(directory, packages, temporary) {
   let executable;
   for (const [index, dependency] of candidates.entries()) {
     if (available[index]) {
-      if (dependency.stagedPath) await rm(dependency.stagedPath, { recursive: true });
+      if (dependency.stagedPath) {
+        dependency.unpackedBytes = await treeSize(dependency.stagedPath);
+        await rm(dependency.stagedPath, { recursive: true });
+      } else if (dependency.renameTo) {
+        dependency.unpackedBytes = await treeSize(dirname(electron));
+      } else {
+        dependency.unpackedBytes = (await stat(process.execPath)).size;
+      }
       downloads.push(dependency);
     } else {
       console.log(`Including ${dependency.name} in the installer because its mirror could not be verified.`);
@@ -197,15 +224,6 @@ async function stageUpstreamPackages(directory, packages, temporary) {
     }
   }
   return { downloads, executable };
-}
-
-async function stampExecutable(executable) {
-  // The prepackaged app bypasses electron-builder's executable resource editing.
-  const { editWindowsResources } = fromBuilder('app-builder-lib/out/util/resEdit.js');
-  await editWindowsResources({
-    file: executable, iconPath: icon, fileVersion: version, productVersion: version,
-    versionStrings: { ProductName: productName, FileDescription: productName },
-  });
 }
 
 if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Use Windows x64 to package WorkPai.');
@@ -240,7 +258,18 @@ try {
   }
   let downloads = [];
   if (upstream) ({ downloads, executable } = await stageUpstreamPackages(prepackaged, packages, temporary));
-  if (executable) await stampExecutable(executable);
+  if (executable) await stampExecutable(executable, icon, productName, version);
+  if (downloads.some(item => item.renameTo)) {
+    // The verified Node runtime applies the same resources after the mirror archives have been unpacked.
+    const { outputFiles } = await bundle({
+      entryPoints: [join(root, 'scripts/installer/brand-mirror.mjs')],
+      alias: { resedit: require.resolve('resedit') },
+      write: false, platform: 'node', bundle: true, format: 'cjs',
+      banner: { js: (await Promise.all(['resedit', 'pe-library'].map(async name =>
+        '/* ' + await readFile(join(root, 'node_modules', name, 'LICENSE'), 'utf8') + ' */'))).join('\n') },
+    });
+    await writeFile(join(resources, 'app', 'brand.cjs'), outputFiles[0].contents);
+  }
   const hosted = thin && !upstream;
   const onlineInstaller = `${productName}-Online-Setup-${version}-x64.exe`;
 
@@ -251,7 +280,9 @@ try {
     differentialPackage: false,
     deleteAppDataOnUninstall: false,
     runAfterFinish: true,
-    createDesktopShortcut: false,
+    createDesktopShortcut: true,
+    installerIcon: icon,
+    uninstallerIcon: icon,
   };
   const artifacts = await withInstallerProgress(join(temporary, 'nsis-templates'), prepackaged, () => build({
     projectDir: root,
@@ -271,7 +302,7 @@ try {
         appPackageUrl,
       } } : { nsis: installerOptions }),
     },
-  }), { thin: hosted, downloads });
+  }), { thin: hosted, downloads, icon });
   const setup = artifacts.find(path => path.endsWith('.exe'));
   const payload = hosted && artifacts.find(path => path.endsWith('.nsis.7z'));
   if (!setup || (hosted && !payload)) throw new Error('Windows installer artifacts are incomplete.');

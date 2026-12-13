@@ -50,6 +50,15 @@ test('System language preference, numeric version ordering and stable-only check
   }
 });
 
+test('Confirm empty release lists on both mirrors without hiding outages or missing manifests', async () => {
+  const empty = url => url.endsWith('/latest')
+    ? new Response(null, { status: url.includes('gitcode') ? 400 : 404 }) : Response.json([]);
+  assert.equal(await checkRelease({ ...check, request: empty }), null);
+  await assert.rejects(checkRelease({ ...check, request: url => url.includes('github') ? new Response(null, { status: 503 }) : empty(url) }));
+  await assert.rejects(checkRelease({ ...check, request: url => url.endsWith('/latest') ? response(url) : new Response(null, { status: 404 }) }));
+  assert.equal((await checkRelease({ ...check, request: url => url.includes('github') ? response(url) : empty(url) })).source, 'github');
+});
+
 test('Reject altered signatures and two different signed builds for one version', async () => {
   const other = { ...release, hash: digest('other') };
   await assert.rejects(checkRelease({ ...check, request: url => url.endsWith(manifestName)
@@ -92,13 +101,20 @@ test('Cancel, retry and reject corrupt installer bytes', async t => {
 });
 
 function desktop(t, dataRoot, overrides = {}) {
-  let login = false;
+  let launchItems = [];
   const settings = desktopSettings({ dataRoot, windows: true, key: publicKey, request: response, notify() {},
     app: { getVersion: () => check.version, getPreferredSystemLanguages: () => ['en-US'], isPackaged: true,
-      getLoginItemSettings: () => ({ openAtLogin: login }),
+      getLoginItemSettings: ({ path }) => {
+        assert.equal(path, process.execPath);
+        return { openAtLogin: false, launchItems };
+      },
       setLoginItemSettings(options) {
         assert.deepEqual(options.args, ['--workpai-login']);
-        login = options.openAtLogin;
+        assert.equal(options.name, 'WorkPai');
+        assert.equal(options.path, process.execPath);
+        launchItems = options.openAtLogin
+          ? [{ name: options.name, scope: 'user', path: options.path, args: [], enabled: true }]
+          : [];
       } }, ...overrides });
   t.after(() => settings.close());
   return settings;
@@ -136,6 +152,23 @@ test('Update checks follow the OS language even with an opposite UI language and
   assert.equal(await settings.command('open', 'releases'), 'https://gitcode.com/flowing-spring/workpai');
   await settings.command('set', 'quiet', false);
   assert.equal(Object.hasOwn(JSON.parse(await readFile(file, 'utf8')), 'source'), false);
+});
+
+test('Windows startup follows the named user entry even when openAtLogin disagrees', async t => {
+  const directory = await temporary(t);
+  const entry = { name: 'WorkPai', scope: 'user', path: process.execPath, enabled: false, args: [] };
+  const launchItems = [entry, { ...entry, name: 'Other', enabled: true }, { ...entry, scope: 'machine', enabled: true }];
+  const settings = desktop(t, directory, {
+    app: { isPackaged: true, getVersion: () => check.version,
+      getLoginItemSettings: () => ({ openAtLogin: true, launchItems }),
+      setLoginItemSettings() {},
+    },
+  });
+  assert.equal((await settings.command('read')).login, false);
+  await assert.rejects(settings.command('set', 'login', true), /Windows login preference/);
+  entry.enabled = true;
+  assert.equal((await settings.command('read')).login, true);
+  await assert.rejects(settings.command('set', 'login', false), /Windows login preference/);
 });
 
 test('Windows preferences and login registration, manual-only builds', async t => {

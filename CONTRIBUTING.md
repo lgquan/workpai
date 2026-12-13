@@ -23,6 +23,6 @@
     npm run build
     node --test plugins/global-router/global-router.test.mjs "plugins/ui/*.test.mjs"
 
-涉及实时语音时可运行 npm run test:voice。Windows x64 本地试装入口为 npm run package:win，制作安装包前请阅读[第三方软件声明](THIRD_PARTY_NOTICES.md)。真实模型、麦克风和微信联调需要相应的服务或设备，请注明使用了哪些条件。
+涉及实时语音时可运行 npm run test:voice。Windows x64 本地试装入口为 `npm run package:win`。安装向导使用系统 .NET Framework 4.x 的 `csc.exe` 和 WPF，制作安装包前请阅读[第三方软件声明](THIRD_PARTY_NOTICES.md)。真实模型、麦克风和微信联调需要相应的服务或设备，请注明使用了哪些条件。
 
 公开报告请移除私人对话、项目目录、密钥和个人资料。涉及隐私的问题请参阅[私下反馈方式](SECURITY.md)。

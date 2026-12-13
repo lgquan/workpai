@@ -33,7 +33,12 @@ export function desktopSettings({ app, dataRoot, key, notify, confirmInstall, in
   let closed = false;
   const canDownload = Boolean(packaged && key);
   const order = () => sourceOrder(app.getPreferredSystemLanguages()[0] || app.getSystemLocale());
-  const login = () => packaged && app.getLoginItemSettings(loginOptions).openAtLogin;
+  function login() {
+    if (!packaged) return false;
+    // Electron checks the AppUserModelId for openAtLogin. We register under a custom name.
+    const { launchItems } = app.getLoginItemSettings({ path: loginOptions.path });
+    return launchItems.some(item => item.scope === 'user' && item.name === loginOptions.name && item.enabled);
+  }
   function snapshot() {
     return { ...preferences, version, login: login(), packaged, canDownload, phase, received, mirror,
       latest: release?.version, size: release?.size, notes: release?.notes };
