@@ -1,0 +1,196 @@
+# Keep the official client and Remote service graph, with Electron as its carrier.
+- id: web-startup
+  disabled: true
+
+- id: webserver
+  disabled: true
+
+- id: web-runtime
+  disabled: true
+
+- id: harness-dev-context
+  disabled: true
+
+- id: connection
+  inject: []
+  config: {}
+
+- id: credentials
+  disabled: true
+
+- id: directory-picker
+  disabled: true
+
+- insert:
+    - id: desktop-directory-picker
+      name: '@deepseek-ai/dsh-host-directory-picker-native'
+    - id: ui-directory-picker
+      name: '@deepseek-ai/dsh-client-ui-directory-picker-native'
+
+- id: open-in-app
+  disabled: true
+
+- id: ui-open-in-app
+  disabled: true
+
+- id: ui-sidebar-browser
+  disabled: false
+
+- id: client-hmr
+  disabled: true
+
+- id: ui-brand-official
+  disabled: true
+
+# The official settings shell renders its direct Settings button without the account launcher.
+- id: ui-settings-account
+  disabled: true
+
+- id: ui-account-notifications
+  disabled: true
+
+# Model providers are added by the user through the generic adapter and Models page.
+- id: llm-deepseek
+  disabled: true
+
+- id: llm-deepseek-account
+  disabled: true
+
+- id: ui-settings-models
+  config:
+    credentialOnboarding: false
+
+# Disable upstream session and message feedback on the product desktop.
+- id: command-feedback
+  disabled: true
+
+- id: message-feedback
+  disabled: true
+
+- id: ui-message-feedback
+  disabled: true
+
+# The desktop bundles its extensions through the profile.
+- id: ui-plugin-manager
+  disabled: true
+
+- id: ui-settings-plugins
+  disabled: true
+
+- id: ui-settings-plugin-inventory
+  disabled: true
+
+# These cards only contribute to the Plugins page.
+- id: ui-settings-subagent
+  disabled: true
+
+- id: ui-settings-agent-loop
+  disabled: true
+
+- id: ui-settings-shell
+  disabled: true
+
+# DSH uses a tool-free composition for ordinary conversations and project indexes.
+- id: agent-preset-registry
+  config:
+    default: workpai-coordinator
+
+- insert:
+    - id: preset-workpai-coordinator
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: workpai-coordinator
+        plugins: []
+
+- id: preset-ptc
+  disabled: true
+
+- id: preset-minimal
+  disabled: true
+
+- id: preset-cordis
+  disabled: true
+
+- id: ui-agent-preset
+  disabled: true
+
+# This contribution also exposes a separate launcher for the Cordis preset.
+- id: entry-customization
+  disabled: true
+
+- id: system-prompt
+  config:
+    personaPrefix: >-
+      你是 WorkPai 的会话助手。用用户使用的语言回答，先说重点。简单问答一两句，需要细节时按需求展开。
+      用户问刚才说过什么时，按时间找前一条真实用户输入，文字和语音转写都算。
+      用户希望执行项目文件操作时，引导其从已登记的工作区打开 Claude 项目会话。
+
+# Keep the standard pressure ratio without a fixed 65k reserve on smaller models.
+- id: compaction-basic
+  disabled: false
+  config:
+    headroomTokens: 0
+    maxTokens: 4096
+
+- id: command-compact
+  disabled: false
+
+- id: tool-executor-native
+  disabled: true
+
+- id: tool-executor-ptc
+  disabled: true
+
+- id: tool-working-directory
+  disabled: true
+
+# The product owns Worker dispatch and task state.
+- id: ui-agent-team
+  disabled: true
+
+- id: agent-team
+  disabled: true
+
+- id: tool-agent-team
+  disabled: true
+
+- id: mcp-manager
+  disabled: true
+
+- id: mcp-resources
+  disabled: true
+
+- id: deliverable-file-references
+  disabled: true
+
+- id: ui-settings-web-search
+  disabled: true
+
+- id: ui-permission
+  disabled: true
+
+# Hide the session command while keeping preset defaults and enforcement.
+- id: permission
+  isolate:
+    commands: true
+
+- id: workspace-controller
+  config:
+    documentsDirectory: !!js "dshHomePath('..', 'workspace')"
+
+- id: session-log-deepseek
+  config:
+    enabled: false
+
+- id: ui-settings-session-log
+  disabled: true
+
+- id: web-search-deepseek
+  config:
+    apiKeyEnv: DEEPSEEK_SEARCH_API_KEY
+
+- id: desktop-product-telemetry
+  disabled: true
+
+- id: product-analytics
+  disabled: true

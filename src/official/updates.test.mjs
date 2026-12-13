@@ -1,0 +1,254 @@
+import { strict as assert } from 'node:assert';
+import { generateKeyPairSync, sign, createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
+import { desktopSettings } from './desktop-settings.mjs';
+import { checkRelease, compareVersions, downloadRelease, installerName, manifestName, signedContent, sourceOrder } from './updates.mjs';
+import { prepareRelease, publishRelease, publicKeyPem } from '../../scripts/release-windows.mjs';
+
+const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+const bytes = Buffer.from('sample installer content');
+const version = '0.10.0';
+const digest = data => createHash('sha256').update(data).digest('hex');
+const signal = new AbortController().signal;
+const check = { version: '0.9.9', order: ['gitcode', 'github'], key: publicKey, signal };
+const release = { version, size: bytes.length, hash: digest(bytes), mirrors: check.order.map(source => ({ source, tag: `v${version}` })) };
+
+async function temporary(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'workpai-release-'));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 3 }));
+  return directory;
+}
+
+function manifest(data = release) {
+  return { ...data, signature: sign(null, signedContent(data), privateKey).toString('base64') };
+}
+
+function response(url) {
+  if (url.endsWith('latest')) return Response.json({ tag_name: `v${version}`, body: 'Test' });
+  if (url.endsWith(manifestName)) return Response.json(manifest());
+  return new Response(bytes);
+}
+
+test('System language preference, numeric version ordering and stable-only checks', async () => {
+  for (const language of ['zh-CN', 'zh-Hans-CN', 'zh-SG', 'zh']) assert.deepEqual(sourceOrder(language), check.order);
+  for (const language of ['en-US', 'zh-Hant-TW', 'ja-JP']) assert.deepEqual(sourceOrder(language), ['github', 'gitcode']);
+  assert.ok(compareVersions(version, check.version) > 0);
+  assert.equal((await checkRelease({ ...check, request: response })).source, 'gitcode');
+  assert.equal(await checkRelease({ ...check, version, request: response }), null);
+  for (const tag_name of ['v0.11.0-beta.1', 'v0.11.0/path']) {
+    await assert.rejects(checkRelease({ ...check, request: () => Response.json({ tag_name }) }));
+  }
+  for (const reply of [new Response(null, { status: 503 }), Response.json({ tag_name: 'v0.9.0' }),
+    Response.json({ tag_name: 'v0.11.0', prerelease: true })]) {
+    const result = await checkRelease({ ...check, request: url => url.includes('gitcode') ? reply : response(url) });
+    assert.equal(result.source, 'github');
+    assert.equal(result.mirrors.length, 1);
+  }
+});
+
+test('Reject altered signatures and two different signed builds for one version', async () => {
+  const other = { ...release, hash: digest('other') };
+  await assert.rejects(checkRelease({ ...check, request: url => url.endsWith(manifestName)
+    ? Response.json({ ...manifest(), hash: other.hash }) : response(url) }));
+  await assert.rejects(checkRelease({ ...check, request: url => url.includes('github') && url.endsWith(manifestName)
+    ? Response.json(manifest(other)) : response(url) }), /mismatch/);
+});
+
+test('Resume a partial transfer on the second mirror and handle servers that ignore Range', async t => {
+  for (const range of [true, false]) {
+    const directory = await temporary(t);
+    const progress = [];
+    const file = await downloadRelease({ directory, signal, release, progress: (...args) => progress.push(args), request(url, options) {
+      const asset = 'releases/download/v' + version + '/' + installerName(version);
+      if (url.includes('gitcode')) {
+        assert.equal(url, `https://gitcode.com/flowing-spring/workpai/${asset}`);
+        return new Response(bytes.subarray(0, 4));
+      }
+      assert.equal(url, `https://github.com/lgquan/workpai/${asset}`);
+      assert.equal(options.headers.Range, 'bytes=4-');
+      if (!range) return new Response(bytes);
+      return new Response(bytes.subarray(4), { status: 206, headers: { 'content-range': `bytes 4-${bytes.length - 1}/${bytes.length}` } });
+    } });
+    assert.deepEqual(await readFile(file), bytes);
+    assert.deepEqual(progress.at(-1), [bytes.length, 'github']);
+  }
+});
+
+test('Cancel, retry and reject corrupt installer bytes', async t => {
+  const directory = await temporary(t);
+  const controller = new AbortController();
+  const options = { directory, release, signal, progress() {} };
+  await assert.rejects(downloadRelease({ ...options, signal: controller.signal, request: response,
+    progress() { controller.abort(); } }), { name: 'AbortError' });
+  await assert.rejects(downloadRelease({ ...options, request: () => new Response(Buffer.alloc(bytes.length)) }), /hash/);
+  const file = join(directory, installerName(version));
+  await assert.rejects(readFile(file), { code: 'ENOENT' });
+  await assert.rejects(readFile(file + '.part'), { code: 'ENOENT' });
+  assert.equal(await downloadRelease({ ...options, request: response }), file);
+});
+
+function desktop(t, dataRoot, overrides = {}) {
+  let login = false;
+  const settings = desktopSettings({ dataRoot, windows: true, key: publicKey, request: response, notify() {},
+    app: { getVersion: () => check.version, getPreferredSystemLanguages: () => ['en-US'], isPackaged: true,
+      getLoginItemSettings: () => ({ openAtLogin: login }),
+      setLoginItemSettings(options) {
+        assert.deepEqual(options.args, ['--workpai-login']);
+        login = options.openAtLogin;
+      } }, ...overrides });
+  t.after(() => settings.close());
+  return settings;
+}
+
+async function settle(settings, action) {
+  let state = await settings.command(action);
+  for (let i = 0; i < 250 && ['checking', 'downloading', 'verifying'].includes(state.phase); i++) {
+    await wait(10);
+    state = await settings.command('read');
+  }
+  return state.phase;
+}
+
+test('Update checks follow the OS language even with an opposite UI language and a saved legacy source', async t => {
+  const directory = await temporary(t);
+  const file = join(directory, 'desktop-settings.json');
+  await writeFile(file, JSON.stringify({ source: 'github', tray: false }));
+  let languages = ['zh-CN', 'en-US'];
+  const settings = desktop(t, directory, {
+    app: { getVersion: () => check.version, isPackaged: false,
+      getPreferredSystemLanguages: () => languages, getSystemLocale: () => 'zh-CN' },
+    open: (item, url) => url,
+  });
+  const state = await settings.command('locale', 'en');
+  assert.equal(state.tray, false);
+  assert.equal(await settle(settings, 'check'), 'available');
+  assert.equal(await settings.command('open', 'releases'), 'https://gitcode.com/flowing-spring/workpai');
+  languages = ['en-US', 'zh-CN'];
+  await settings.command('locale', 'zh');
+  assert.equal(await settle(settings, 'check'), 'available');
+  assert.equal(await settings.command('open', 'releases'), 'https://github.com/lgquan/workpai');
+  languages = [];
+  assert.equal(await settle(settings, 'check'), 'available');
+  assert.equal(await settings.command('open', 'releases'), 'https://gitcode.com/flowing-spring/workpai');
+  await settings.command('set', 'quiet', false);
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(file, 'utf8')), 'source'), false);
+});
+
+test('Windows preferences and login registration, manual-only builds', async t => {
+  const directory = await temporary(t);
+  const settings = desktop(t, directory);
+  assert.equal((await settings.command('set', 'login', true)).login, true);
+  assert.equal((await settings.command('set', 'login', false)).login, false);
+  await settings.command('set', 'quiet', false);
+  await settings.command('set', 'tray', false);
+  await assert.rejects(settings.command('set', 'source', 'github'));
+  await assert.rejects(settings.command('set', 'other', true));
+  settings.close();
+  for (const overrides of [{ key: undefined }, { app: { getVersion: () => check.version, getPreferredSystemLanguages: () => ['en-US'], isPackaged: false } }]) {
+    const manual = desktop(t, directory, overrides);
+    const state = await manual.command('read');
+    assert.equal(Object.hasOwn(state, 'source'), false);
+    assert.equal(state.quiet || state.tray || state.canDownload, false);
+    await manual.command('set', 'autoDownload', true);
+    assert.equal(await settle(manual, 'check'), 'available');
+    assert.equal(await settle(manual, 'download'), 'available');
+    assert.equal(await settle(manual, 'install'), 'available');
+  }
+});
+
+test('Sign, auto-download, defer, handle busy state and recheck after confirmation', async t => {
+  const directory = await temporary(t);
+  const installer = join(directory, installerName(version));
+  await writeFile(installer, bytes);
+  const paths = { privateKey: join(directory, 'private.pem'), publicKey: join(directory, 'public.pem') };
+  await writeFile(paths.privateKey, privateKey.export({ format: 'pem', type: 'pkcs8' }));
+  await writeFile(paths.publicKey, publicKey.export({ format: 'pem', type: 'spki' }));
+  await assert.rejects(publicKeyPem(paths.privateKey));
+  const files = await prepareRelease({ version, directory, ...paths });
+  assert.deepEqual(files.map(file => file.name), [`WorkPai-Setup-${version}-x64.exe`, 'workpai-win-x64.json']);
+  const signed = await readFile(files[1].path);
+  const downloaded = join(directory, 'updates', installerName(version));
+  let confirm = false;
+  let busy = true;
+  let replace = false;
+  let launches = 0;
+  const settings = desktop(t, directory, { key: await publicKeyPem(paths.publicKey),
+    request: url => url.endsWith(manifestName) ? new Response(signed) : response(url),
+    async confirmInstall() {
+      if (replace) await writeFile(downloaded, 'changed');
+      return confirm;
+    },
+    async install(file) {
+      assert.equal(file, downloaded);
+      if (busy) return 'busy';
+      launches++;
+      return 'ready';
+    } });
+  await settings.command('locale', 'zh');
+  await settings.command('set', 'autoDownload', true);
+  assert.equal(await settle(settings, 'check'), 'ready');
+  assert.equal(await settle(settings, 'install'), 'ready');
+  confirm = true;
+  assert.equal(await settle(settings, 'install'), 'busy');
+  assert.equal(launches, 0);
+  busy = false;
+  assert.equal(await settle(settings, 'install'), 'ready');
+  replace = true;
+  assert.equal(await settle(settings, 'install'), 'downloadError');
+  assert.equal(launches, 1);
+});
+
+test('Resume staged releases after upload failure and publish only verified matching assets', async t => {
+  const directory = await temporary(t);
+  const files = [];
+  for (const name of [installerName(version), manifestName]) {
+    const path = join(directory, name);
+    await writeFile(path, name);
+    files.push({ name, path, size: name.length, hash: digest(name) });
+  }
+  const releases = {};
+  let interrupt = true;
+  const options = { version, notes: 'Example', files, tokens: { github: 'example', gitcode: 'example' },
+    async request(url, { method, body, headers }) {
+      const { hostname, searchParams, pathname } = new URL(url);
+      const source = hostname.includes('github') ? 'github' : 'gitcode';
+      const remote = releases[source];
+      if (hostname.startsWith('uploads.')) {
+        if (source === 'gitcode') {
+          assert.equal(headers.authorization, undefined);
+          if (interrupt) return new Response(null, { status: 503 });
+        }
+        const name = searchParams.get('name');
+        remote.assets.push({ name, size: body.size, digest: `sha256:${digest(await body.text())}` });
+        return new Response(null, { status: 201 });
+      }
+      const repository = source === 'github' ? 'lgquan/workpai' : 'flowing-spring/workpai';
+      assert.ok(pathname.includes(`/repos/${repository}/releases`));
+      if (searchParams.has('per_page')) return Response.json(remote ? [remote] : []);
+      if (method === 'POST') {
+        releases[source] = { ...JSON.parse(body), id: 1, assets: [] };
+        return Response.json(releases[source]);
+      }
+      if (pathname.endsWith('/upload_url')) return Response.json({ url: 'https://uploads.example/?name=' + searchParams.get('file_name'), headers: {} });
+      if (method === 'PATCH') Object.assign(remote, JSON.parse(body));
+      if (!remote || (pathname.includes('/tags/') && remote.draft)) return new Response(null, { status: 404 });
+      return Response.json(remote);
+    } };
+  await assert.rejects(publishRelease(options), /upload failed/);
+  assert.equal(releases.github.draft, true);
+  interrupt = false;
+  await publishRelease(options);
+  await publishRelease(options);
+  assert.equal(releases.github.name, `WorkPai v${version}`);
+  assert.equal(releases.gitcode.name, releases.github.name);
+  assert.equal(releases.github.draft, false);
+  assert.equal(releases.gitcode.release_status, 'latest');
+  assert.deepEqual(releases.github.assets, releases.gitcode.assets);
+  assert.equal(releases.github.assets.length, 2);
+  releases.gitcode.assets[0].digest = 'changed';
+  await assert.rejects(publishRelease(options), /Unverified/);
+});

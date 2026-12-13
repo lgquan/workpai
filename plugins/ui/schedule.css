@@ -1,0 +1,139 @@
+/* DSH owns the task list and editor. Scope module class suffixes to this page. */
+section[data-testid='task-manager-page'] {
+  --dsw-alias-border-l3: var(--wh-line);
+  --dsw-alias-border-l4: var(--wh-line);
+  --dsw-alias-interactive-bg-hover: var(--wh-hover);
+  container: schedule / inline-size;
+
+  & [class$='_pageScroll'] {
+    scrollbar-gutter: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--wh-line) transparent;
+  }
+  & [class$='_pageContent'] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    column-gap: 12px;
+    max-width: none;
+    container: task-list / inline-size;
+  }
+  /* Keep the original controls mounted when switching between list and split view. */
+  & [class$='_pageHeading'] { display: contents; }
+  & [class$='_pageHeading'] h1 { grid-area: 1 / 1; }
+  & [class$='_pageContent']::before {
+    content: 'Schedule one-time or recurring tasks';
+    grid-area: 2 / 1;
+  }
+  &:lang(zh) [class$='_pageContent']::before { content: '通过对话或手动创建定时任务'; }
+  & [class$='_creationActions'] { grid-area: 1 / 3 / 3; align-self: center; }
+  & [class$='_searchTools'] {
+    grid-area: 1 / 2 / 3;
+    align-self: center;
+    margin: 0;
+    min-width: 0;
+  }
+  & [class$='_searchField'] input::placeholder { color: var(--wh-muted); }
+  & [class$='_searchField'] > span svg { width: 16px; height: 16px; }
+  & [class$='_createGroup'] {
+    border-radius: 12px;
+    background: var(--wh-action);
+    box-shadow: var(--wh-shadow);
+    transition: box-shadow 180ms, translate 210ms var(--wh-ease);
+  }
+  & [class$='_createGroup']:hover { box-shadow: var(--wh-lift); translate: 0 -1px; }
+  & [class$='_createGroup'] button {
+    height: 36px;
+    color: light-dark(white, #171719);
+    background: transparent;
+    font-size: 14px;
+  }
+  & [class$='_createGroup'] button:hover { background: light-dark(#ffffff1f, #00000012); }
+  & [class$='_createPrimary'] { border-radius: 12px 0 0 12px; padding-inline: 19px; }
+  & [class$='_createMore'] { border-radius: 0 12px 12px 0; width: 36px; }
+  & [class$='_filters'] { grid-area: 4 / 1 / auto / -1; margin-bottom: 18px; }
+  & [class$='_filterTabs'] button { height: 32px; min-width: min(86px, 22cqi); }
+  & [class$='_list'] { grid-area: 5 / 1 / auto / -1; min-width: 0; }
+  & [class$='_listRows'] { gap: 12px; }
+  & [class$='_listRows'] button[aria-expanded],
+  & [class$='_emptyAction'] {
+    border: 0;
+    border-radius: 15px;
+    background: var(--wh-card);
+    box-shadow: var(--wh-shadow);
+    transition: background-color 170ms, box-shadow 200ms;
+    &:hover { background: var(--wh-lens); box-shadow: var(--wh-lift); }
+  }
+  & [class$='_listRows'] button[aria-expanded] {
+    padding: 15px 18px;
+    align-items: center;
+    &[aria-expanded='true'] {
+      background: color-mix(in srgb, var(--wh-accent) 9%, var(--wh-card));
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--wh-accent) 35%, transparent);
+    }
+  }
+  & [class$='_rowGlyph'] { width: 20px; margin: 0; color: var(--wh-muted); }
+  & [class$='_rowTitle'] { font-size: 15px; }
+  & [class$='_rowSummary'], & [class$='_nextRun'], & [class$='_empty'] h2 { color: var(--wh-muted); }
+  & [class$='_emptyIllustration'] { width: 96px; filter: grayscale(.7); }
+  & [class$='_emptyAction'] { margin-top: 12px; border-radius: 12px; }
+
+  & > aside { background: var(--wh-card); box-shadow: -4px 0 18px #00000004; }
+  & [class$='_detailTabsBar'] { min-height: 64px; gap: 12px; }
+  & [class$='_createTitle'] { font-size: 18px; font-weight: 450; }
+  & [class$='_detailTabs'] { gap: 22px; }
+  & [role='tab'] { font-size: 14px; padding-bottom: 22px; }
+  & [class$='_detailIconButton'] { border-radius: 10px; }
+  & [class$='_ruleRows'] { background: var(--wh-card); border-radius: 15px; padding-inline: 16px; }
+  & [class$='_editorField'] > span:has(input), & textarea {
+    background: var(--wh-field);
+    border: var(--wh-hairline) solid var(--wh-line);
+    border-radius: 12px;
+    transition: border-color 160ms, box-shadow 160ms;
+  }
+  & [class$='_editorField'] > span:has(input) { height: 38px; padding-inline: 12px; }
+  & [class$='_searchField']:focus-within,
+  & [class$='_editorField'] > span:focus-within, & textarea:focus {
+    border-color: var(--wh-accent);
+    box-shadow: var(--wh-focus);
+  }
+  & [class$='_saveFooter'] { background: var(--wh-pane); padding-block: 16px; }
+  & [class$='_saveFooter'] button { height: 36px; border-radius: 12px; padding-inline: 16px; font-size: 14px; }
+  & [class$='_saveFooter'] button:last-child { background: var(--wh-action); color: light-dark(white, #171719); }
+}
+
+@container task-list (max-width: 640px) {
+  section[data-testid='task-manager-page'] {
+    & [class$='_pageHeading'] h1, & [class$='_pageContent']::before { grid-column: 1 / -1; }
+    & [class$='_searchTools'] { grid-area: 3 / 1 / auto / 3; margin-top: 10px; }
+    & [class$='_creationActions'] { grid-area: 3 / 3; margin-top: 10px; }
+    & [class$='_filterTabs'] button { min-width: 0; padding-inline: min(12px, 2.5cqi); }
+  }
+}
+@container schedule (max-width: 760px) {
+  [data-testid='task-manager-page']:has(> aside) > [class$='_listPane'] { display: none; }
+  [data-testid='task-manager-page'] > aside { flex-basis: 100%; border-left: 0; }
+}
+
+@container task-list (max-width: 420px) {
+  [data-testid='task-manager-page'] [class$='_metadata']:has(time) {
+    display: block;
+    &::before { content: none; }
+  }
+}
+
+/* Give the next run its own column when there is room for the full timestamp. */
+@container task-list (min-width: 641px) {
+  [data-testid='task-manager-page'] [class$='_rowContent']:has(time) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) fit-content(50%);
+    gap: 2px 16px;
+    & [class$='_rowSummary'] { display: contents; }
+    & [class$='_metadata']:has(time) {
+      grid-area: 1 / 2 / 3;
+      align-self: center;
+      font-variant-numeric: tabular-nums;
+      text-align: end;
+      &::before { content: none; }
+    }
+  }
+}

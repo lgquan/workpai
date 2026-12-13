@@ -1,0 +1,1042 @@
+window.__ModuleLoader__.load({
+  id: 'brand',
+  factory: require => {
+    const { createElement: h, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } = require('react');
+    const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
+    const { Button, IconBranchOutlineRegular, IconCloseOutlineRegular, IconEditOutlineRegular, IconFolderOpenOutlineRegular, IconGlobeOutlineRegular, IconListPenOutlineRegular, IconNewChatOutlineRegular, IconPanelLeftOutlineRegular,
+      IconSearchOutlineRegular, IconTrashOutlineRegular, IconUploadOutlineRegular, IconUserOutlineRegular, LinkIconMedium, Modal, Tooltip } = require('@deepseek-ai/dsh-client-ui-primitives');
+    const homePanel = 'workpai-home';
+    const newChatIcon = 'workpai.chat.new';
+    const worktreeUrl = '/api/workspace/worktree-conversation';
+    const feedbackSection = { id: 'workpai-feedback', order: 1000 };
+    const profileSection = { id: 'workpai-personal-profile', order: 5 };
+    const profilePath = '/api/personal-profile';
+    const uploadTypes = 'image/png,image/jpeg,image/webp';
+    const avatarDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+    const feedbackTitle = '反馈';
+    const feedbackEmail = 'workpai@qq.com';
+    const feedbackRepository = 'lgquan/workpai';
+    const feedbackGitHub = `https://github.com/${feedbackRepository}`;
+    const expandedSidebar = '.hHd-Xa_root:has([data-sidebar-scrollport])';
+    const railButtons = 'button.hHd-Xa_newSession, .hHd-Xa_panelList button.hHd-Xa_panelRow';
+
+    const projectNotesUrl = '/api/workspace/project-notes';
+    const projectNoteUrl = id => `${projectNotesUrl}?workspaceId=${encodeURIComponent(id)}`;
+    const guideSearchSlot = 'workpai.sidebar.guide-search';
+
+    function guideAddress(query) {
+      if (/\s/u.test(query)) return;
+      const local = /^(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])(?=[:/?#]|$)/iu.test(query);
+      if (!local && !/^https?:\/\//iu.test(query)) return;
+      const url = URL.parse(local ? `http://${query}` : query);
+      if (url && !url.username && !url.password) return url.href;
+    }
+
+    function bingSearchUrl(query) {
+      const url = new URL('https://www.bing.com/search');
+      url.searchParams.set('q', query);
+      return url.href;
+    }
+
+    function SidebarGuideSearch({ sessionId, useTabInfo, searchFiles }) {
+      const { tab } = useTabInfo();
+      const { actions } = tab;
+      const [value, setValue] = useState('');
+      const [cleared, setCleared] = useState('');
+      const [answer, setAnswer] = useState();
+      const [expanded, setExpanded] = useState(false);
+      const [history, setHistory] = useState([]);
+      const [historyError, setHistoryError] = useState(false);
+      const [selected, setSelected] = useState();
+      const resultsId = useId();
+      const input = useRef(null);
+      const pendingSubmit = useRef(null);
+      const query = value.trim();
+      const address = guideAddress(query);
+      const result = answer?.query === query ? answer : undefined;
+      const files = result?.files ?? [];
+      const bridge = window.officialDesktop;
+
+      useEffect(() => {
+        if (!expanded || !bridge?.browserHistory) return;
+        let current = true;
+        void bridge.browserHistory().then(entries => {
+          if (current) { setHistory(entries); setHistoryError(false); }
+        }, () => { if (current) setHistoryError(true); });
+        return () => { current = false; };
+      }, [expanded, bridge]);
+
+      useEffect(() => {
+        if (!query || address) return;
+        const controller = new AbortController();
+        const { signal } = controller;
+        const finish = data => { if (!signal.aborted) setAnswer({ query, ...data }); };
+        const timer = setTimeout(async () => {
+          try {
+            const reply = await searchFiles(sessionId, { query, excludedPaths: [], includeHidden: false, respectGitignore: true }, signal);
+            if (!reply.ok) { finish({ error: true }); return; }
+            finish({ files: reply.value.matches.filter(match => match.type === 'file').slice(0, 12) });
+          } catch {
+            finish({ error: true });
+          }
+        }, 160);
+        return () => { clearTimeout(timer); controller.abort(); };
+      }, [sessionId, query, address, searchFiles]);
+
+      const openFile = useCallback(path => {
+        const encoded = path.split('/').map(segment => encodeURIComponent(segment)).join('/');
+        actions.openResource(`dsh-resource://file/session/${encodeURIComponent(sessionId)}/${encoded}`, { replaceTab: true });
+        actions.close();
+      }, [actions, sessionId]);
+
+      const openPage = useCallback(url => {
+        actions.openTab('browser', { params: { url }, replaceTab: true });
+        actions.close();
+      }, [actions]);
+
+      const openSearchResult = useCallback(({ query, files, error }) => {
+        if (error) return;
+        if (files.length) openFile(files[0].path);
+        else openPage(bingSearchUrl(query));
+      }, [openFile, openPage]);
+
+      useEffect(() => {
+        if (!result || pendingSubmit.current !== query) return;
+        pendingSubmit.current = null;
+        openSearchResult(result);
+      }, [query, result, openSearchResult]);
+
+      function clear() {
+        pendingSubmit.current = null;
+        setCleared(value);
+        setValue('');
+        setAnswer(undefined);
+        setSelected(undefined);
+        setExpanded(true);
+        input.current.focus();
+      }
+
+      const term = query.toLowerCase();
+      const suggestions = [
+        ...(address ? [{ id: 'address', icon: IconGlobeOutlineRegular, title: '打开网址', detail: address, url: address }] : []),
+        ...files.map(({ path }) => ({ id: `file:${path}`, icon: IconFolderOpenOutlineRegular, title: path, path })),
+        ...history.filter(({ title, url }) => url !== address && (!term || title.toLowerCase().includes(term) || url.toLowerCase().includes(term)))
+          .slice(0, 8).map(({ title, url }) => ({
+            id: `history:${url}`, icon: IconGlobeOutlineRegular, title: title || url, detail: title ? url.replace(/^https?:\/\//u, '') : '',
+            url, history: true,
+          })),
+        ...(query && !address ? [{ id: 'web-search', icon: IconSearchOutlineRegular, title: `用 Bing 搜索「${query}」`, url: bingSearchUrl(query) }] : []),
+      ];
+      const selectedIndex = suggestions.findIndex(item => item.id === selected);
+      const showResults = expanded && (suggestions.length > 0 || result?.error || historyError);
+      const selectSuggestion = item => item.path ? openFile(item.path) : openPage(item.url);
+
+      async function removeHistory(url) {
+        input.current?.focus();
+        try {
+          setHistory(await bridge.removeBrowserHistory(url));
+          setSelected(undefined);
+          setHistoryError(false);
+        } catch { setHistoryError(true); }
+      }
+
+      return h('form', {
+        className: 'workpai-guide-search', role: 'search',
+        onBlur(event) {
+          if (!event.currentTarget.contains(event.relatedTarget)) {
+            pendingSubmit.current = null;
+            setExpanded(false);
+            setSelected(undefined);
+          }
+        },
+        onSubmit(event) {
+          event.preventDefault();
+          if (showResults && selectedIndex >= 0) return selectSuggestion(suggestions[selectedIndex]);
+          if (!query) return;
+          if (address) openPage(address);
+          else if (result) {
+            pendingSubmit.current = null;
+            openSearchResult(result);
+          } else pendingSubmit.current = query;
+        },
+      }, h('div', { className: 'workpai-guide-search-field' },
+        h(IconSearchOutlineRegular, { size: 16, 'aria-hidden': true }),
+        h('input', { ref: input, type: 'text', role: 'combobox', 'aria-autocomplete': 'list',
+          'aria-expanded': Boolean(showResults), 'aria-controls': showResults ? resultsId : undefined,
+          'aria-activedescendant': showResults && selectedIndex >= 0 ? `${resultsId}-${selectedIndex}` : undefined,
+          value, autoComplete: 'off', spellCheck: false, maxLength: 16384,
+          placeholder: '搜索文件或输入 URL', 'aria-label': '搜索文件或输入 URL',
+          onFocus: () => setExpanded(true),
+          onClick: () => setExpanded(true),
+          onChange: event => {
+            const next = event.target.value;
+            setCleared('');
+            setExpanded(true);
+            setSelected(undefined);
+            if (next.trim() !== query) {
+              pendingSubmit.current = null;
+              setAnswer(undefined);
+            }
+            setValue(next);
+          },
+          onKeyDown(event) {
+            if (event.nativeEvent.isComposing) {
+              if (event.key === 'Enter') event.preventDefault();
+              return;
+            }
+            if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && suggestions.length) {
+              event.preventDefault();
+              const next = event.key === 'ArrowDown' ? (selectedIndex + 1) % suggestions.length
+                : (selectedIndex <= 0 ? suggestions.length - 1 : selectedIndex - 1);
+              setExpanded(true);
+              setSelected(suggestions[next].id);
+              requestAnimationFrame(() => document.getElementById(`${resultsId}-${next}`)?.scrollIntoView({ block: 'nearest' }));
+              return;
+            }
+            if (event.key === 'Escape' && showResults) {
+              event.preventDefault();
+              event.stopPropagation();
+              pendingSubmit.current = null;
+              setExpanded(false);
+              setSelected(undefined);
+              return;
+            }
+            if (value && event.key === 'Escape' && !event.nativeEvent.isComposing) {
+              event.stopPropagation();
+              clear();
+            }
+          },
+        }),
+        cleared && h('span', { className: 'workpai-guide-search-clearing', 'aria-hidden': true,
+          onAnimationEnd: () => setCleared('') }, cleared),
+        value && h('button', { type: 'button', className: 'workpai-guide-search-clear', 'aria-label': '清空搜索', onClick: clear },
+          h(IconCloseOutlineRegular, { size: 15, 'aria-hidden': true }))),
+      showResults && h('div', { className: 'workpai-guide-search-results' },
+        h('div', { id: resultsId, role: 'listbox', 'aria-label': '搜索建议' },
+          suggestions.map((item, index) => h('div', {
+            className: 'workpai-guide-search-row', key: item.id, role: 'presentation',
+          }, h('button', {
+            id: `${resultsId}-${index}`, type: 'button', role: 'option', tabIndex: -1,
+            'aria-selected': index === selectedIndex, title: item.url ?? item.path,
+            onMouseDown: event => event.preventDefault(), onClick: () => selectSuggestion(item),
+          }, h(item.icon, { size: 16, 'aria-hidden': true }),
+          h('span', null, item.title), item.detail && h('small', null, item.detail)),
+          item.history && bridge?.removeBrowserHistory && h('button', {
+            type: 'button', className: 'workpai-guide-history-remove', 'aria-label': `移除浏览记录 ${item.title}`,
+            title: '移除浏览记录', onClick: () => void removeHistory(item.url),
+          }, h(IconCloseOutlineRegular, { size: 12, 'aria-hidden': true }))))),
+        result?.error && h('p', { role: 'status' }, '暂时无法搜索工作区。'),
+        historyError && h('p', { role: 'status' }, '暂时无法更新浏览历史。')));
+    }
+
+    function installGlobalHistoryReset(ctx) {
+      const pending = createSnapshotStore(null);
+      const label = '删除所有聊天记录';
+      const icon = 'workpai.global-history-reset';
+      function close() {
+        if (!pending.getSnapshot()?.deleting) pending.set(null);
+      }
+      async function confirm() {
+        const target = pending.getSnapshot();
+        if (!target || target.deleting) return;
+        pending.set({ ...target, deleting: true, error: undefined });
+        try {
+          const response = await fetch('/api/global-router/reset', {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: target.sessionId }),
+          });
+          const result = await response.json();
+          if (!response.ok || !window.isWorkPaiGlobalRouter?.(result.sessionId)) throw new Error(result.error || '暂时无法删除聊天记录，请重试。');
+          ctx.uiWorkspace.openSession(result.sessionId);
+          pending.set(null);
+        } catch (error) {
+          pending.set({ ...target, deleting: false, error: error.message });
+        }
+      }
+      const stopIcon = ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
+        name: 'contextMenu.icon', key: icon,
+      }, IconTrashOutlineRegular));
+      const stopMenu = ctx.contextMenus.register({
+        id: icon, target: 'sessionHeader', order: 500,
+        resolve: ({ sessionId }) => window.isWorkPaiGlobalRouter?.(sessionId) ? [
+          { id: 'delete', label, icon: { key: icon }, danger: true, separatorBefore: true,
+            async run() {
+              const response = await fetch('/api/global-router/status', { method: 'POST' });
+              const data = await response.json();
+              if (response.ok && !data.pending) pending.set({ sessionId: data.sessionId });
+            } },
+        ] : [],
+      });
+      const stopDialog = ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+        name: 'shell.overlay', id: icon,
+      }, function GlobalHistoryResetDialog() {
+        const target = useSyncExternalStore(pending.subscribe, pending.getSnapshot);
+        return h(Modal, {
+          open: target !== null, onClose: close, title: `${label}？`, closeLabel: '关闭', tone: 'warning',
+          description: 'Marina 的聊天历史将永久删除，Token 统计从零开始。已保存的 Marina 记忆会保留。',
+          footer: h('div', { className: 'workpai-global-reset-actions' },
+            h(Button, { variant: 'outline', onClick: close, disabled: target?.deleting, 'data-modal-autofocus': '' }, '取消'),
+            h(Button, { variant: 'primary', onClick: confirm, disabled: target?.deleting }, target?.deleting ? '正在删除…' : label)),
+        }, target?.error && h('p', { role: 'alert' }, target.error));
+      }));
+      return () => { stopDialog(); stopMenu(); stopIcon(); };
+    }
+
+    async function canCreateWorktree(workspaceId, signal) {
+      try {
+        const response = await fetch(`${worktreeUrl}?workspaceId=${encodeURIComponent(workspaceId)}`, { signal, cache: 'no-store' });
+        return response.ok && (await response.json()).available === true;
+      } catch { return false; }
+    }
+
+    function LocalChatIcon({ size = 16 }) {
+      return h('svg', { width: size, height: size, viewBox: '0 0 16 16', fill: 'none',
+        stroke: 'currentColor', strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+      h('rect', { x: 2.5, y: 3.5, width: 11, height: 7.5, rx: 1 }),
+      h('path', { d: 'M2.5 11 1 13h14l-1.5-2M6.75 13h2.5' }));
+    }
+
+    function installChatBranches(ctx) {
+      const id = 'workpai.session.chat-branch';
+      const localChatIcon = `${id}.local`;
+      const label = '创建聊天分支';
+      const worktreeLabel = '在新工作树中创建聊天分支';
+      const state = createSnapshotStore(null);
+      const lifetime = new AbortController();
+      const endpoint = sessionId => `/api/workspace/chat-branch?sessionId=${encodeURIComponent(sessionId)}`;
+      const projectOf = id => ctx.workspaces.list.getSnapshot().items.find(project => project.sessionIds.includes(id));
+      async function request(sessionId, options) {
+        const response = await fetch(endpoint(sessionId), { cache: 'no-store', signal: lifetime.signal, ...options });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '无法创建聊天分支。');
+        return result;
+      }
+      async function branch(sessionId, input) {
+        const result = await request(sessionId, { method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-workpai-chat-branch': '1' }, body: JSON.stringify(input),
+        });
+        if (!lifetime.signal.aborted) ctx.uiWorkspace.openSession(result.sessionId);
+        return result.sessionId;
+      }
+      function close() {
+        if (!state.getSnapshot()?.running) state.set(null);
+      }
+      async function create(target) {
+        const running = { ...target, running: true, error: '' };
+        state.set(running);
+        try {
+          await branch(target.sessionId, { mode: 'worktree', head: target.head, acknowledged: Boolean(target.dirty || target.isolatedSource) });
+          state.set(null);
+        } catch (error) {
+          if (!lifetime.signal.aborted) state.set({ ...target, running: false, error: error.message });
+        }
+      }
+      const stopIcon = ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({ name: 'contextMenu.icon', key: id }, IconBranchOutlineRegular));
+      const stopChatIcon = ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({ name: 'contextMenu.icon', key: newChatIcon }, IconNewChatOutlineRegular));
+      const stopLocalIcon = ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({ name: 'contextMenu.icon', key: localChatIcon }, LocalChatIcon));
+      window.workPaiCreateChatBranch = (sessionId, messageId) => projectOf(sessionId)
+        ? branch(sessionId, { mode: 'chat', messageId }) : undefined;
+      window.workPaiChatBranchMenu = ({ sessionId }, signal) => {
+        const project = projectOf(sessionId);
+        if (!project) return;
+        const chat = { id: 'chat', label, icon: { key: localChatIcon }, commandId: 'session.fork',
+          failureLabel: '无法创建聊天分支。', run: () => branch(sessionId, { mode: 'chat' }) };
+        const worktree = { id: 'worktree', label: worktreeLabel, icon: { key: id }, failureLabel: '无法创建工作树聊天分支。',
+          async run() {
+            if (state.getSnapshot()?.running) return;
+            try {
+              const preview = await request(sessionId);
+              if (lifetime.signal.aborted) return;
+              const target = { sessionId, ...preview };
+              if (preview.dirty || preview.isolatedSource) state.set(target);
+              else await create(target);
+            } catch (error) {
+              if (!lifetime.signal.aborted) ctx.contextMenus.notify(error.message || '无法创建工作树聊天分支。', false);
+            }
+          },
+        };
+        return canCreateWorktree(project.workspaceId, signal).then(available => available
+          ? [{ id, label, icon: { key: id }, children: [chat, worktree] }]
+          : [{ ...chat, icon: { key: id } }]);
+      };
+      const stopDialog = ctx.slots.inject('shell.overlay', () => ctx.slots.register({ name: 'shell.overlay', id }, function WorktreeContinuationDialog() {
+        const target = useSyncExternalStore(state.subscribe, state.getSnapshot);
+        if (!target) return null;
+        const warning = target.isolatedSource ? '来源会话使用另一个工作树。新会话从原项目已提交版本开始。'
+          : target.dirty ? '原项目有未提交的改动，这些文件改动会留在原目录。' : '';
+        return h(Modal, { open: true, title: worktreeLabel, closeLabel: '关闭', onClose: close,
+          description: `新工作树从项目提交 ${target.head.slice(0, 10)} 开始。${warning}`,
+          footer: h('div', { className: 'workpai-global-reset-actions' },
+            h(Button, { variant: 'outline', onClick: close, disabled: target.running }, '关闭'),
+            !target.error && h(Button, { variant: 'primary', onClick: () => void create(target), disabled: target.running },
+              target.running ? '正在创建…' : '创建并续接')),
+        }, target.error && h('p', { role: 'alert' }, target.error));
+      }));
+      return () => {
+        lifetime.abort();
+        delete window.workPaiChatBranchMenu;
+        delete window.workPaiCreateChatBranch;
+        stopLocalIcon(); stopChatIcon(); stopDialog(); stopIcon();
+      };
+    }
+
+    function installProjectNotes(ctx) {
+      const notes = createSnapshotStore(new Map());
+      const editing = createSnapshotStore(null);
+      const lifetime = new AbortController();
+      const text = (zh, en) => ctx.locale.resolveText({ zh, en });
+      let refresh;
+      let workspaceIds;
+
+      function refreshNotes() {
+        refresh?.abort();
+        refresh = new AbortController();
+        const { signal } = refresh;
+        void fetch(projectNotesUrl, { signal }).then(async response => {
+          if (!response.ok) return;
+          const data = await response.json();
+          if (!signal.aborted) notes.set(new Map(data.notes.map(row => [row.workspaceId, row.note])));
+        }).catch(() => {});
+      }
+
+      function watchWorkspaces() {
+        const current = ctx.workspaces.list.getSnapshot();
+        if (current.phase !== 'ready') return;
+        const ids = JSON.stringify(current.items.map(row => row.workspaceId).sort());
+        if (ids === workspaceIds) return;
+        workspaceIds = ids;
+        refreshNotes();
+      }
+
+      async function save(id, note) {
+        const response = await fetch(projectNoteUrl(id), {
+          method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ note }), signal: lifetime.signal,
+        }).catch(() => undefined);
+        if (!response?.ok) throw new Error(text('无法保存备注，请重试。', 'Could not save the note. Try again.'));
+        const saved = await response.json();
+        if (lifetime.signal.aborted) return;
+        notes.set(new Map(notes.getSnapshot()).set(id, saved.note));
+        refreshNotes();
+      }
+
+      function WorkspaceNote({ workspaceId }) {
+        const note = useSyncExternalStore(notes.subscribe, notes.getSnapshot).get(workspaceId);
+        return note ? h('div', { className: 'workpai-workspace-note' }, note) : null;
+      }
+
+      const stopList = ctx.workspaces.list.subscribe(watchWorkspaces);
+      watchWorkspaces();
+      window.workPaiWorkspaceNote = WorkspaceNote;
+      const stopIcon = ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
+        name: 'contextMenu.icon', key: 'workpai.workspace.edit-note',
+      }, IconListPenOutlineRegular));
+      const stopMenu = ctx.contextMenus.register({
+        id: 'workpai.workspace.edit-note', target: 'workspace', order: 150,
+        observe: () => [ctx.locale],
+        resolve: ({ workspaceId }) => window.workPaiProjectNoteDialog ? [{
+          id: 'edit-note', label: text('修改备注', 'Edit project note'), icon: { key: 'workpai.workspace.edit-note' },
+          failureLabel: text('无法读取项目备注。', 'Could not read the project note.'),
+          async run() {
+            const response = await fetch(projectNoteUrl(workspaceId), { signal: lifetime.signal });
+            if (!response.ok) throw new Error('Could not read project note');
+            const { note } = await response.json();
+            if (!lifetime.signal.aborted) editing.set({ id: workspaceId, note });
+          },
+        }] : [],
+      });
+      const stopDialog = ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+        name: 'shell.overlay', id: 'workpai-workspace-edit-note',
+      }, function WorkspaceNoteOverlay() {
+        const project = useSyncExternalStore(editing.subscribe, editing.getSnapshot);
+        return project && h(window.workPaiProjectNoteDialog, { key: project.id, project, close: () => editing.set(null), save, text });
+      }));
+
+      return () => {
+        lifetime.abort();
+        refresh?.abort();
+        stopDialog();
+        stopMenu();
+        stopIcon();
+        stopList();
+        if (window.workPaiWorkspaceNote === WorkspaceNote) delete window.workPaiWorkspaceNote;
+      };
+    }
+
+    function installWorkspacePins(ctx) {
+      const storageKey = 'workpai.workspace-pins';
+      const readyEvent = 'workpai-workspace-pins-ready';
+      const listeners = new Set();
+      let saved;
+      try {
+        saved = JSON.parse(window.localStorage.getItem(storageKey));
+      } catch {
+        // The local preference may be unavailable or unreadable.
+      }
+      const ids = Array.isArray(saved?.ids) ? saved.ids.filter(id => typeof id === 'string') : [];
+      function sectionLabels() {
+        return {
+          label: ctx.locale.resolveText({ zh: '置顶', en: 'Pinned' }),
+          projectsLabel: ctx.locale.resolveText({ zh: '项目', en: 'Projects' }),
+          addProjectLabel: ctx.locale.resolveText({ zh: '添加项目', en: 'Add project' }),
+        };
+      }
+      let snapshot = {
+        ids: new Set(ids), expanded: saved?.expanded !== false, projectsExpanded: saved?.projectsExpanded !== false,
+        ...sectionLabels(),
+      };
+
+      function update(next) {
+        snapshot = next;
+        try {
+          window.localStorage.setItem(storageKey, JSON.stringify({
+            ids: [...next.ids], expanded: next.expanded, projectsExpanded: next.projectsExpanded,
+          }));
+        } catch {
+          // Keep the preference available for this window if storage is unavailable.
+        }
+        for (const listener of listeners) listener();
+      }
+
+      const pins = {
+        getSnapshot: () => snapshot,
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        setSectionExpanded(pinned, expanded) {
+          const field = pinned ? 'expanded' : 'projectsExpanded';
+          if (snapshot[field] !== expanded) update({ ...snapshot, [field]: expanded });
+        },
+        toggle(workspaceId) {
+          const current = ctx.workspaces.list.getSnapshot();
+          if (current.phase === 'ready' && !current.items.some(row => row.workspaceId === workspaceId)) return;
+          const nextIds = new Set(snapshot.ids);
+          if (nextIds.delete(workspaceId)) {
+            update({ ...snapshot, ids: nextIds });
+          } else {
+            nextIds.add(workspaceId);
+            update({ ...snapshot, ids: nextIds, expanded: true });
+          }
+        },
+      };
+
+      const stopMenu = ctx.contextMenus.register({
+        id: 'workpai.workspace.pin',
+        target: 'workspace',
+        order: 200,
+        observe: () => [pins, ctx.locale, ctx.workspaces.list],
+        resolve({ workspaceId }) {
+          if (!window.workPaiWorkspaceTreeReady) return [];
+          const current = ctx.workspaces.list.getSnapshot();
+          if (current.phase === 'ready' && !current.items.some(row => row.workspaceId === workspaceId)) return [];
+          const pinned = snapshot.ids.has(workspaceId);
+          return [{
+            id: 'pin',
+            label: ctx.locale.resolveText(pinned
+              ? { zh: '取消置顶', en: 'Unpin workspace' }
+              : { zh: '置顶', en: 'Pin' }),
+            icon: { key: pinned ? 'workspace.unpin' : 'workspace.pin' },
+            run: () => pins.toggle(workspaceId),
+          }];
+        },
+      });
+
+      const stopLocale = ctx.locale.subscribe(() => {
+        const labels = sectionLabels();
+        if (labels.label === snapshot.label && labels.projectsLabel === snapshot.projectsLabel
+            && labels.addProjectLabel === snapshot.addProjectLabel) return;
+        update({ ...snapshot, ...labels });
+      });
+      window.workPaiWorkspacePins = pins;
+      window.dispatchEvent(new Event(readyEvent));
+      return () => {
+        stopLocale();
+        stopMenu();
+        if (window.workPaiWorkspacePins === pins) {
+          delete window.workPaiWorkspacePins;
+          window.dispatchEvent(new Event(readyEvent));
+        }
+        listeners.clear();
+      };
+    }
+
+    function enhanceSidebar(wordmark, layout) {
+      const sidebar = wordmark.closest(expandedSidebar);
+      const frame = sidebar?.closest('.pI_x6G_frame');
+      if (!frame || document.documentElement.matches('[data-platform="darwin"], [data-windows-titlebar]')) return;
+
+      function isExpanded() {
+        return !frame.matches('[data-sidebar-collapsed], [data-sidebar-drawer]');
+      }
+
+      function setDefaultWidth() {
+        // The pinned DSH frame owns the resize handle and restores 280px on each reopen.
+        if (isExpanded() && frame.style.gridTemplateColumns.startsWith('280px ')) {
+          layout.panels?.setSidebar?.(328);
+        }
+      }
+
+      const tooltip = document.createElement('span');
+      tooltip.className = 'workpai-rail-tooltip';
+      tooltip.setAttribute('role', 'tooltip');
+      let timer;
+
+      function hideTooltip() {
+        clearTimeout(timer);
+        tooltip.remove();
+      }
+
+      function showTooltip(event) {
+        const button = event.target.closest(railButtons);
+        if (!button || !isExpanded() || button.contains(event.relatedTarget) || event.pointerType === 'touch') return;
+        if (event.type === 'focusin' && !button.matches(':focus-visible')) return;
+        hideTooltip();
+        timer = setTimeout(() => {
+          if (!isExpanded() || !button.isConnected) return;
+          const label = button.getAttribute('aria-label');
+          if (!label) return;
+          const rect = button.getBoundingClientRect();
+          tooltip.textContent = label;
+          tooltip.style.left = `${rect.right + 10}px`;
+          tooltip.style.top = `${rect.top + rect.height / 2}px`;
+          document.body.append(tooltip);
+        }, event.type === 'focusin' ? 0 : 500);
+      }
+
+      function leaveButton(event) {
+        const button = event.target.closest(railButtons);
+        if (button && !button.contains(event.relatedTarget)) hideTooltip();
+      }
+
+      const observer = new MutationObserver(() => {
+        hideTooltip();
+        setDefaultWidth();
+      });
+      observer.observe(frame, { attributes: true, attributeFilter: ['data-sidebar-collapsed', 'data-sidebar-drawer'] });
+      setDefaultWidth();
+
+      const listeners = new AbortController();
+      const options = { signal: listeners.signal };
+      sidebar.addEventListener('pointerover', showTooltip, options);
+      sidebar.addEventListener('pointerout', leaveButton, options);
+      sidebar.addEventListener('focusin', showTooltip, options);
+      sidebar.addEventListener('focusout', leaveButton, options);
+      sidebar.addEventListener('pointerdown', hideTooltip, options);
+      window.addEventListener('resize', hideTooltip, options);
+      window.addEventListener('keydown', event => { if (event.key === 'Escape') hideTooltip(); }, options);
+
+      return () => {
+        listeners.abort();
+        observer.disconnect();
+        hideTooltip();
+      };
+    }
+
+    function bindHomeButton(button, openHome, label) {
+      if (button) {
+        const previousLabel = button.getAttribute('aria-label');
+        const previousShortcut = button.getAttribute('aria-keyshortcuts');
+        const activate = event => {
+          event.stopPropagation();
+          openHome();
+        };
+        button.setAttribute('aria-label', label);
+        button.removeAttribute('aria-keyshortcuts');
+        button.addEventListener('click', activate, true);
+        return () => {
+          button.removeEventListener('click', activate, true);
+          if (previousLabel === null) button.removeAttribute('aria-label');
+          else button.setAttribute('aria-label', previousLabel);
+          if (previousShortcut !== null) button.setAttribute('aria-keyshortcuts', previousShortcut);
+        };
+      }
+    }
+
+    function BrandMark({ size, wide, openGlobal, globalLabel }) {
+      const mark = useRef(null);
+      useLayoutEffect(() => {
+        // The titlebar owns sidebar toggling on Windows, including when the rail is collapsed.
+        if (openGlobal && !wide && document.documentElement.hasAttribute('data-workpai-titlebar')) {
+          return bindHomeButton(mark.current?.closest('[data-sidebar-toggle]'), openGlobal, globalLabel ?? 'WorkPai 首页');
+        }
+      }, [wide, openGlobal, globalLabel]);
+      const markSize = size === 24 ? 28 : size;
+      const image = h('img', {
+        ref: mark, className: 'workpai-brand-mark',
+        src: '/workpai-small.svg',
+        alt: '', width: markSize, height: markSize,
+        draggable: globalLabel ? false : undefined,
+      });
+      if (!wide || !globalLabel) return image;
+      return h(Tooltip, { label: globalLabel, side: 'bottom', delayMs: 500, portal: true },
+        h('button', { type: 'button', className: 'workpai-brand-action', 'aria-label': globalLabel, onClick: openGlobal }, image));
+    }
+
+    function BrandName({ layout, openHome, globalLabel }) {
+      const wordmark = useRef(null);
+      useLayoutEffect(() => {
+        const stopSidebar = enhanceSidebar(wordmark.current, layout);
+        const stopHome = globalLabel ? undefined : bindHomeButton(wordmark.current?.closest('button'), openHome, 'WorkPai 首页');
+        return () => {
+          stopHome?.();
+          stopSidebar?.();
+        };
+      }, [layout, openHome, globalLabel]);
+      return globalLabel ? h('button', {
+        type: 'button', className: 'workpai-brand-action workpai-brand-name', ref: wordmark, onClick: openHome,
+      }, 'WorkPai') : h('span', { className: 'workpai-brand-name', ref: wordmark }, 'WorkPai');
+    }
+
+    function HomePanel({ error }) {
+      const message = useSyncExternalStore(error.subscribe, error.getSnapshot);
+      return h('section', { className: 'workpai-home', 'aria-labelledby': 'workpai-home-title' },
+        h('div', { className: 'workpai-home-heading' },
+          h('h1', { id: 'workpai-home-title' },
+            h('img', { src: '/workpai-light.svg', alt: 'WorkPai', draggable: false }),
+            h('img', { src: '/workpai-dark.svg', alt: 'WorkPai', draggable: false })),
+          h('p', { className: 'workpai-home-tagline', lang: 'en' }, 'Personal AI for Work.'),
+          message && h('p', { role: 'alert' }, message)));
+    }
+
+    function ProfileAvatar({ url, large }) {
+      return h('span', { className: 'workpai-profile-avatar', 'data-large': large || undefined, 'aria-hidden': true },
+        url ? h('img', { src: url, alt: '', draggable: false }) : '我');
+    }
+
+    function ChangeProfileAvatar({ history, update, onClose }) {
+      const [selection, setSelection] = useState(null);
+      const [preview, setPreview] = useState('');
+      const [confirmDelete, setConfirmDelete] = useState(false);
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState('');
+      const picker = useRef(null);
+      const file = selection?.file;
+      useEffect(() => {
+        if (!file) { setPreview(''); return; }
+        const url = URL.createObjectURL(file);
+        setPreview(url);
+        return () => URL.revokeObjectURL(url);
+      }, [file]);
+      async function perform(action, done) {
+        setError('');
+        setBusy(true);
+        try { await action(); done(); }
+        catch (cause) { setError(cause.message); }
+        finally { setBusy(false); }
+      }
+      function selectFile(event) {
+        const selected = event.target.files?.[0];
+        event.target.value = '';
+        if (!selected) return;
+        setError('');
+        if (selected.size > 5 * 1024 * 1024) { setError('头像不能超过 5 MB。'); return; }
+        if (!selected.size || (selected.type && !uploadTypes.split(',').includes(selected.type))) {
+          setError('请选择 PNG、JPEG 或 WebP 图片。'); return;
+        }
+        void perform(async () => {
+          const decoded = await createImageBitmap(selected).catch(() => { throw new Error('无法打开这张图片，请换一张。'); });
+          decoded.close();
+        }, () => setSelection({ file: selected }));
+      }
+      function backToHistory() {
+        setSelection(null);
+        setConfirmDelete(false);
+        setError('');
+      }
+      function useAvatar() {
+        if (!file) { void perform(() => update(selection.url, 'PUT'), onClose); return; }
+        const form = new FormData();
+        form.set('avatar', file);
+        void perform(() => update(profilePath, 'PUT', form), onClose);
+      }
+      const back = h(Button, { variant: 'outline', disabled: busy, onClick: backToHistory }, '返回');
+      let footer;
+      if (confirmDelete) {
+        footer = h('div', { className: 'workpai-profile-actions' },
+          h(Button, { variant: 'outline', disabled: busy, onClick: () => { setConfirmDelete(false); setError(''); } }, '取消'),
+          h(Button, { className: 'workpai-profile-danger', variant: 'outline', disabled: busy,
+            onClick: () => void perform(() => update(selection.url, 'DELETE'), backToHistory) }, '永久删除'));
+      } else if (selection) {
+        footer = h('div', { className: 'workpai-profile-actions' }, back,
+          !file && h(Button, { className: 'workpai-profile-danger', variant: 'ghost', disabled: busy,
+            onClick: () => { setConfirmDelete(true); setError(''); } }, h(IconTrashOutlineRegular, { size: 16, 'aria-hidden': true }), '删除头像'),
+          h(Button, { variant: 'primary', disabled: busy || (file && !preview), onClick: useAvatar }, '设为主头像'));
+      }
+      const title = confirmDelete ? '永久删除这张头像？' : file ? '预览新头像' : selection ? '查看历史头像' : '更换头像';
+      return h(Modal, { open: true, title, closeLabel: '关闭', footer, contentClassName: 'workpai-avatar-dialog',
+        description: confirmDelete ? '图片将从本机删除，删除后无法恢复。' : undefined,
+        onClose: () => { if (!busy) onClose(); },
+      }, !selection && h('div', { className: 'workpai-avatar-chooser' },
+        h('div', { className: 'workpai-profile-upload' },
+          h('input', { ref: picker, type: 'file', accept: uploadTypes, hidden: true, onChange: selectFile, 'aria-label': '头像图片' }),
+          h(Button, { variant: 'outline', disabled: busy, onClick: () => picker.current?.click() },
+            h(IconUploadOutlineRegular, { size: 16, 'aria-hidden': true }), '从本地选择'),
+          h('span', null, 'PNG、JPEG 或 WebP，最大 5 MB')),
+        h('section', { className: 'workpai-profile-history', 'aria-label': '历史头像' },
+          h('h3', null, '历史头像'),
+          history.length ? h('ul', { className: 'workpai-profile-list' }, history.map(avatar => {
+            const date = avatarDate.format(new Date(avatar.createdAt));
+            return h('li', { key: avatar.id },
+              h('button', { type: 'button', className: 'workpai-profile-thumbnail', disabled: busy,
+                onClick: () => { setError(''); setSelection(avatar); }, 'aria-label': `查看头像，${date}` },
+              h(ProfileAvatar, { url: avatar.url }), h('time', { dateTime: avatar.createdAt }, date)));
+          })) : h('p', { className: 'workpai-profile-empty' }, '暂无历史头像'))),
+      selection && !confirmDelete && (file ? preview : selection.url) && h('img', { className: 'workpai-profile-preview',
+        src: file ? preview : selection.url, alt: file ? '新头像预览' : '历史头像预览', draggable: false }),
+      error && h('p', { className: 'workpai-profile-error', role: 'alert' }, error));
+    }
+
+    function PersonalProfile({ store, load, update }) {
+      const { profile, loadError } = useSyncExternalStore(store.subscribe, store.getSnapshot);
+      const [editing, setEditing] = useState(false);
+      const [changingAvatar, setChangingAvatar] = useState(false);
+      const [nickname, setNickname] = useState('');
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState('');
+      const nicknameInput = useRef(null);
+      useEffect(() => {
+        if (editing) nicknameInput.current?.focus();
+      }, [editing]);
+      const current = profile?.avatars.find(avatar => avatar.id === profile.avatarId);
+      const history = profile?.avatars.filter(avatar => avatar.id !== profile.avatarId) ?? [];
+      async function saveEdit(event) {
+        event.preventDefault();
+        if (busy) return;
+        const form = new FormData();
+        form.set('nickname', nickname.trim());
+        setError('');
+        setBusy(true);
+        try { await update(profilePath, 'PUT', form); setEditing(false); }
+        catch (cause) { setError(cause.message); }
+        finally { setBusy(false); }
+      }
+      return h('section', { className: 'workpai-profile', 'aria-labelledby': 'workpai-profile-title' },
+        h('h2', { id: 'workpai-profile-title' }, '个人资料'),
+        !profile && (loadError
+          ? h('div', { role: 'alert', className: 'workpai-profile-empty' }, loadError,
+            h(Button, { variant: 'outline', onClick: load }, '重试'))
+          : h('p', { role: 'status', className: 'workpai-profile-empty' }, '正在读取个人资料…')),
+        profile && h('div', { className: 'workpai-profile-identity' },
+          h('div', { className: 'workpai-profile-summary' },
+            h(ProfileAvatar, { url: current?.url, large: true }),
+            h('div', { className: 'workpai-profile-name' },
+              h('strong', null, profile.nickname || '未设置昵称'),
+              h('p', null, 'WorkPai 的 AI 会在对话中知道你的昵称。')),
+            h('div', { className: 'workpai-profile-actions' },
+              h(Button, { variant: 'outline', disabled: busy, onClick: () => setChangingAvatar(true) }, '更换头像'),
+              !editing && h(Button, { variant: 'outline', onClick() {
+                setNickname(profile.nickname);
+                setError('');
+                setEditing(true);
+              } }, h(IconEditOutlineRegular, { size: 16, 'aria-hidden': true }), '编辑昵称'))),
+          editing && h('form', { className: 'workpai-profile-edit', onSubmit: saveEdit },
+            h('label', { className: 'workpai-profile-field' }, '昵称',
+              h('input', { ref: nicknameInput, value: nickname, maxLength: 40, disabled: busy, placeholder: '输入你的昵称',
+                onChange: event => setNickname(event.target.value) })),
+            error && h('p', { className: 'workpai-profile-error', role: 'alert' }, error),
+            h('div', { className: 'workpai-profile-actions' },
+              h(Button, { type: 'button', variant: 'outline', disabled: busy, onClick: () => { setEditing(false); setError(''); } }, '取消'),
+              h(Button, { type: 'submit', variant: 'primary', disabled: busy || nickname.trim() === profile.nickname }, busy ? '保存中…' : '保存')))),
+        changingAvatar && h(ChangeProfileAvatar, { history, update, onClose: () => setChangingAvatar(false) }));
+    }
+
+    function FeedbackSection() {
+      return h('section', { className: 'workpai-feedback', 'aria-labelledby': 'workpai-feedback-title' },
+        h('h2', { id: 'workpai-feedback-title' }, feedbackTitle),
+        h('p', null, '使用 WorkPai 时遇到问题，或者有想改进的地方，欢迎通过邮件联系我。'),
+        h('dl', null,
+          h('dt', null, '邮箱'),
+          h('dd', null, feedbackEmail),
+          h('dt', null, 'GitHub'),
+          h('dd', null,
+            h('a', { className: 'workpai-feedback-repository', href: feedbackGitHub, target: '_blank', rel: 'noopener noreferrer' },
+              h(LinkIconMedium, { kind: 'url', href: feedbackGitHub }),
+              h('span', null, feedbackRepository)))),
+        h('p', null, '谢谢你使用 WorkPai，也感谢你愿意花时间留下反馈。'));
+    }
+
+    function TitlebarToggle({ layout, label }) {
+      const button = useRef(null);
+      const [collapsed, setCollapsed] = useState(false);
+      useLayoutEffect(() => {
+        const frame = button.current?.closest('.pI_x6G_frame');
+        if (!frame) return;
+        const sync = () => setCollapsed(frame.hasAttribute('data-sidebar-collapsed'));
+        const observer = new MutationObserver(sync);
+        observer.observe(frame, { attributes: true, attributeFilter: ['data-sidebar-collapsed'] });
+        sync();
+        return () => observer.disconnect();
+      }, []);
+      const text = label(collapsed ? 'toggle.open' : 'toggle.collapse');
+      return h(Tooltip, { label: text, side: 'bottom', delayMs: 500, portal: true },
+        h('button', {
+          ref: button, className: 'workpai-titlebar-toggle', type: 'button',
+          'aria-label': text, 'aria-expanded': !collapsed, 'data-sidebar-opener': '',
+          onClick: () => layout.toggleSidebar(),
+        }, h(IconPanelLeftOutlineRegular, { size: 16, 'aria-hidden': true })));
+    }
+
+    function BlankDraftHeroMark() {
+      return h('span', { 'data-workpai-draft-hero': '', hidden: true });
+    }
+
+    return {
+      inject: ['slots', 'layout', 'contextMenus', 'locale', 'workspaces', 'uiWorkspace', 'remote', 'remote.workspaceFiles'],
+      apply(ctx) {
+        if (new URLSearchParams(location.hash.slice(1)).has('screenVoiceNative')) return;
+
+        const stopWorkspacePins = installWorkspacePins(ctx);
+        const searchFiles = (sessionId, query, signal) => ctx.remote.workspaceFiles.search(sessionId, query, signal);
+        const stopGuideSearch = ctx.slots.inject(guideSearchSlot, () => ctx.slots.register({
+          name: guideSearchSlot, id: 'workpai-guide-search', inject: () => ({ searchFiles }),
+        }, SidebarGuideSearch));
+        const desktop = window.officialDesktop;
+        const globalId = window.workPaiGlobalRouterId;
+        const homeError = createSnapshotStore('');
+        const globalLabel = window.workPaiGlobalRouterName;
+        const lifetime = new AbortController();
+        const profileStore = createSnapshotStore({ profile: null, loadError: '' });
+        const rootStyle = document.documentElement.style;
+        async function updateProfile(path = profilePath, method = 'GET', body) {
+          const response = await fetch(path, { method, body, cache: 'no-store', signal: lifetime.signal });
+          const profile = await response.json();
+          if (!response.ok) throw new Error(profile.error || '暂时无法保存个人资料。');
+          const avatar = profile.avatars.find(item => item.id === profile.avatarId);
+          if (avatar) {
+            rootStyle.setProperty('--workpai-user-avatar', `url(${JSON.stringify(avatar.url)})`);
+            rootStyle.setProperty('--workpai-user-avatar-text', "''");
+          } else {
+            rootStyle.removeProperty('--workpai-user-avatar');
+            rootStyle.removeProperty('--workpai-user-avatar-text');
+          }
+          profileStore.set({ profile, loadError: '' });
+        }
+        function loadProfile() {
+          profileStore.set({ profile: null, loadError: '' });
+          void updateProfile().catch(() => {
+            if (!lifetime.signal.aborted) profileStore.set({ profile: null, loadError: '无法读取个人资料。' });
+          });
+        }
+        if (desktop) loadProfile();
+        const openHome = () => {
+          homeError.set('');
+          ctx.layout.selectPanel(homePanel);
+        };
+        const openGlobal = globalId ? () => {
+          const signal = AbortSignal.any([ctx.layout.beginNavigation(), lifetime.signal]);
+          homeError.set('');
+          void fetch('/api/global-router/open', { method: 'POST', signal }).then(async response => {
+            const { sessionId } = await response.json();
+            if (!response.ok || !window.isWorkPaiGlobalRouter?.(sessionId)) throw new Error('Global conversation unavailable');
+            if (!signal.aborted) ctx.uiWorkspace.openSession(sessionId);
+          }).catch(() => {
+            if (signal.aborted) return;
+            homeError.set('暂时无法打开 Marina，请再点一次 Logo 重试。');
+            ctx.layout.selectPanel(homePanel);
+          });
+        } : openHome;
+        const stopGlobalHistory = globalId && installGlobalHistoryReset(ctx);
+        const stopProjectNotes = desktop && installProjectNotes(ctx);
+        const stopChatBranches = desktop && installChatBranches(ctx);
+        const stopWorkspaceFolderIcon = ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
+          name: 'contextMenu.icon', key: 'workpai.workspace.open-folder',
+        }, IconFolderOpenOutlineRegular));
+        const stopWorkspaceFolder = ctx.contextMenus.register({
+          id: 'workpai.workspace.open-folder',
+          target: 'workspace',
+          order: 250,
+          observe: () => [ctx.locale],
+          resolve({ workspaceId }) {
+            if (!desktop?.openWorkspaceFolder) return [];
+            return [{
+              id: 'open-folder',
+              label: ctx.locale.resolveText({ zh: '在文件夹中打开', en: 'Open in folder' }),
+              icon: { key: 'workpai.workspace.open-folder' },
+              failureLabel: ctx.locale.resolveText({ zh: '无法打开项目文件夹。', en: 'Could not open the project folder.' }),
+              run: () => desktop.openWorkspaceFolder(workspaceId),
+            }];
+          },
+        });
+        const stopWorktreeConversation = desktop && ctx.contextMenus.register({
+          id: 'workpai.workspace.new-worktree-conversation',
+          target: 'workspace',
+          order: 240,
+          observe: () => [ctx.locale],
+          async resolve({ workspaceId }, signal) {
+            if (!await canCreateWorktree(workspaceId, signal)) return [];
+            return [{
+              id: 'new-worktree-conversation',
+              label: ctx.locale.resolveText({ zh: '新建 Git 工作树会话', en: 'New Git worktree chat' }),
+              icon: { key: newChatIcon },
+              failureLabel: ctx.locale.resolveText({ zh: '无法新建 Git 工作树会话。', en: 'Could not create a Git worktree chat.' }),
+              async run() {
+                const response = await fetch(worktreeUrl, {
+                  method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ workspaceId }),
+                });
+                const result = await response.json();
+                if (!response.ok) {
+                  ctx.contextMenus.notify(result.error || '无法新建 Git 工作树会话。', false);
+                  return;
+                }
+                ctx.uiWorkspace.openSession(result.sessionId);
+              },
+            }];
+          },
+        });
+        const stopTitlebar = document.documentElement.hasAttribute('data-workpai-titlebar')
+          ? ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+            name: 'shell.overlay', id: 'workpai-titlebar-toggle', locale: 'sidebar',
+            inject: () => ({ layout: ctx.layout }),
+          }, ({ layout, t }) => h(TitlebarToggle, { layout, label: t })))
+          : undefined;
+        const stopHome = ctx.slots.inject('main', function* () {
+          yield ctx.slots.register({ name: 'main', key: homePanel, inject: () => ({ error: homeError }) }, HomePanel);
+          if (ctx.layout.panelInfo.getSnapshot().activePanelId === null) ctx.layout.selectPanel(homePanel);
+        });
+        const stopBrandMark = ctx.slots.inject('sidebar.brand.mark', () => ctx.slots.register({
+          name: 'sidebar.brand.mark', priority: -10, inject: () => ({ openGlobal, globalLabel }),
+        }, BrandMark));
+        const stopBrandName = ctx.slots.inject('sidebar.brand.name', () => ctx.slots.register({
+          name: 'sidebar.brand.name', priority: -10, inject: () => ({ layout: ctx.layout, openHome, globalLabel }),
+        }, BrandName));
+        const stopDraftHero = ctx.slots.inject('conversation.hero.brand.mark', () => ctx.slots.register({
+          name: 'conversation.hero.brand.mark', priority: -10,
+        }, BlankDraftHeroMark));
+        const stopFeedback = ctx.slots.inject('settings.section', () => ctx.slots.register({
+          ...feedbackSection, name: 'settings.section', label: () => feedbackTitle,
+        }, FeedbackSection));
+        const stopFeedbackIcon = ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
+          ...feedbackSection, name: 'settings.section.icon',
+        }, ({ size }) => h(IconListPenOutlineRegular, { size, 'aria-hidden': true })));
+        const stopProfile = desktop && ctx.slots.inject('settings.section', () => ctx.slots.register({
+          ...profileSection, name: 'settings.section', label: () => '个人资料',
+          inject: () => ({ store: profileStore, load: loadProfile, update: updateProfile }),
+        }, PersonalProfile));
+        const stopProfileIcon = desktop && ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
+          ...profileSection, name: 'settings.section.icon',
+        }, ({ size }) => h(IconUserOutlineRegular, { size, 'aria-hidden': true })));
+        return () => {
+          lifetime.abort();
+          rootStyle.removeProperty('--workpai-user-avatar');
+          rootStyle.removeProperty('--workpai-user-avatar-text');
+          stopProfileIcon?.();
+          stopProfile?.();
+          stopGlobalHistory?.();
+          stopFeedbackIcon();
+          stopFeedback();
+          stopTitlebar?.();
+          stopWorkspaceFolder();
+          stopWorktreeConversation?.();
+          stopChatBranches?.();
+          stopWorkspaceFolderIcon();
+          stopProjectNotes?.();
+          stopWorkspacePins();
+          stopGuideSearch();
+          stopDraftHero();
+          stopBrandName();
+          stopBrandMark();
+          stopHome();
+        };
+      },
+    };
+  },
+});

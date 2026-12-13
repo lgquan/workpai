@@ -1,0 +1,43 @@
+- id: session-log-deepseek
+  config:
+    enabled: false
+
+- id: web-search-deepseek
+  config:
+    apiKeyEnv: DEEPSEEK_SEARCH_API_KEY
+
+- id: tool-bash
+  disabled: true
+
+- id: tool-pwsh
+  disabled: true
+
+- id: tool-plugin-manager
+  disabled: true
+
+- id: tool-schedule
+  disabled: true
+
+- id: tool-office
+  disabled: true
+
+- id: skill-office
+  disabled: true
+
+- id: tool-subagent
+  disabled: true
+
+- id: tool-subagent-fork
+  disabled: true
+
+- id: tool-subagent-control
+  disabled: true
+
+- id: tool-agent-team
+  disabled: true
+
+- id: tool-workflow
+  disabled: true
+
+- id: tool-goal
+  disabled: true

@@ -1,0 +1,526 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import { test } from 'node:test';
+import { Script, runInNewContext } from 'node:vm';
+import { Session, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
+import { SESSION_LOG_FILENAME } from '@deepseek-ai/dsh-session-log-export';
+import { strFromU8, unzipSync } from 'fflate';
+import { workerContextEvent, workerContextProjection } from './context-usage.mjs';
+import { handleWorkerRequest } from './api.mjs';
+import { WorkerError } from './errors.mjs';
+import { createNativeWorkerConversations } from './native-conversation.mjs';
+import { workerComposerAdapter } from './native-composer.mjs';
+import { projectChatEvent } from '../project-chat.mjs';
+import { projectRouterReply } from '../project-router.mjs';
+
+const scope = { conversationId: 'session-router', workerId: 'worker-test', cwd: resolve('test-workspace') };
+const model = { provider: 'fixture', model: 'worker-test' };
+
+test('worker composer adapts both modules in the pinned DSH combined bundle', async () => {
+  const require = createRequire(import.meta.url);
+  const modules = ['@deepseek-ai/dsh-client-ui-conversation', '@deepseek-ai/dsh-api-session-controller'];
+  const source = (await Promise.all(modules.map(name => readFile(require.resolve(`${name}/client`), 'utf8')))).join('\n');
+  const adapt = workerComposerAdapter(`/plugins/??${modules.map(name => `${name}/client.js`).join(',')}`);
+  const patched = adapt(source);
+  assert.equal((patched.match(/startsWith\("workpai-worker-"\)/gu) ?? []).length, 6);
+  assert.match(patched, /onWorkspaceKeyDown,hint,showPlaceholder:!workerComposer/u);
+  assert.match(patched, /"data-composer-empty":empty&&!claimActive/u);
+  assert.match(patched, /worker \? 'workPaiWorkerContext' : 'contextPressure'/u);
+  assert.doesNotThrow(() => new Script(patched));
+  assert.throws(() => adapt('unrecognized DSH bundle'), /did not match/u);
+});
+
+test('the project add menu reuses native sources and hides add-only resources from slash search', async () => {
+  const require = createRequire(import.meta.url);
+  const bundles = ['dsh-client-ui-conversation', 'dsh-client-ui-input-trigger', 'dsh-client-ui-skill']
+    .map(name => `@deepseek-ai/${name}/client`);
+  const source = (await Promise.all(bundles.map(name => readFile(require.resolve(name), 'utf8')))).join('\n');
+  const patched = workerComposerAdapter(`/plugins/??${bundles.map(name => name + '.js').join(',')}`)(source);
+  assert.doesNotThrow(() => new Script(patched));
+  const expression = patched.match(/(toggleSource\(source,hit,additionalSources=\[\]\)\{[^]*?)(?=pick\(source,index,action=)/u)?.[1];
+  assert.ok(expression);
+  const filtered = patched.match(/const roster=this\.deps\.roster\.sources\(hit\.trigger\)\.filter\(source=>!source\.composerOnly\);/u)?.[0];
+  assert.ok(filtered);
+  const sources = [{ name: 'command' }, { name: 'skill' }, { name: 'workpai-connector', composerOnly: true },
+    { name: 'workpai-knowledge', composerOnly: true }, { name: 'unrelated' }];
+  const controller = runInNewContext(`({${expression}, typed(hit) { ${filtered} return roster; }})`, {
+    seedGroups: (_state, entries) => entries,
+  });
+  const hit = { trigger: '/' };
+  const opened = [];
+  Object.assign(controller, {
+    menu: { getSnapshot: () => ({ open: false }), set() {} },
+    launcher: { getSnapshot: () => null, set() {} },
+    deps: { roster: { sources: () => sources } },
+    stopFetch() {}, reduce() {}, refreshHeaders() {}, fetchCandidates: (_hit, rows) => opened.push(...rows),
+  });
+  controller.toggleSource('command', hit, ['skill', 'workpai-connector', 'workpai-knowledge']);
+  assert.deepEqual(opened, sources.slice(0, 4));
+  assert.deepEqual(controller.typed(hit), [sources[0], sources[1], sources[4]]);
+});
+
+test('DSH keeps Worker clarification results in the process without suppressing native answer bubbles', async () => {
+  const bundle = '@deepseek-ai/dsh-client-ui-user-questions/client';
+  const require = createRequire(import.meta.url);
+  const source = await readFile(require.resolve(bundle), 'utf8');
+  const adapted = workerComposerAdapter(`${bundle}.js`)(source);
+  const expression = adapted.match(/const answeredQuestionDefinition=(\{.*?\}),questionReplyDefinition=/u)?.[1]
+    ?? adapted.match(/const answeredQuestionDefinition=(\{.*?\});const questionReplyDefinition=/u)?.[1];
+  assert.ok(expression);
+  const definition = runInNewContext(`(${expression})`, { isAppendSurfaceEvent: () => true });
+  const result = { type: 'tool/result', data: { message: { source: { callId: 'question-1' } } } };
+  assert.equal(definition.match(result).id, 'question-1');
+  assert.equal(definition.match({ ...result, data: { ...result.data, meta: { workPaiQuestionInProcess: true } } }), null);
+});
+
+test('DSH settles a Router submission on its saved prompt without waiting for a Worker turn', async () => {
+  const require = createRequire(import.meta.url);
+  const bundle = '@deepseek-ai/dsh-api-session-controller/client';
+  const source = await readFile(require.resolve(bundle), 'utf8');
+  const patched = workerComposerAdapter(`${bundle}.js`)(source);
+  const observer = patched.match(/observeSubmissionEvent\(event\)\{[^]*?(?=observeSubmissionInsertions\(target,messages,start,seq\)\{)/u)?.[0];
+  assert.ok(observer);
+  const { observeSubmissionEvent } = runInNewContext(`({${observer}})`);
+  const calls = [];
+  const session = {
+    firstPromptPendingTurn: true,
+    submissionSettlements: new Map([['router-id', {}], ['worker-id', {}]]),
+    acceptPrompt: id => calls.push(['accept', id]),
+    scheduleObservedRetirement: (id, attachments) => calls.push(['retire', id, attachments.length]),
+    observeSubmissionMessage: message => calls.push(['native', message.source.rpcId]),
+  };
+
+  observeSubmissionEvent.call(session, { type: projectRouterReply, data: { id: 'other-id', status: 'pending' } });
+  assert.equal(session.firstPromptPendingTurn, true);
+  observeSubmissionEvent.call(session, { type: projectRouterReply, data: { id: 'router-id', status: 'pending' } });
+  observeSubmissionEvent.call(session, { type: projectRouterReply, data: { id: 'router-id', status: 'completed' } });
+  observeSubmissionEvent.call(session, { type: 'user/message', data: { source: { kind: 'user', rpcId: 'worker-id' } } });
+  assert.equal(session.firstPromptPendingTurn, false);
+  assert.deepEqual(calls, [['accept', 'router-id'], ['retire', 'router-id', 0], ['native', 'worker-id']]);
+});
+
+function rpc(method, args, headers) {
+  return new Request(`https://test.local/api/${method}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ type: 'client-request', rpcId: 'fixture', method, payload: { args } }),
+  });
+}
+
+test('project chat opening failures use session wording and preserve specific errors', async () => {
+  const failure = new Error('Fixture projection stopped before session creation');
+  const logged = [];
+  const service = { async snapshot() { throw failure; } };
+  const sessionQuery = {
+    async observeSession() {
+      return { header: { cwd: scope.cwd }, events: [{ type: projectChatEvent, data: { version: 2 } }], [Symbol.dispose]() {} };
+    },
+  };
+  const base = 'https://test.local/api/worker';
+  const metadata = new Request(`${base}?conversationId=${scope.conversationId}`);
+  const open = () => new Request(`${base}/conversations/${scope.conversationId}/workers/workpai-project-worker/native`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-workpai-worker': '1' }, body: '{}',
+  });
+  const request = (input, error) => handleWorkerRequest(service, input, sessionQuery,
+    async () => { throw error; }, undefined, item => logged.push(item));
+  for (const input of [metadata, open()]) {
+    const result = await request(input, failure);
+    assert.equal(result.status, 500);
+    assert.deepEqual(await result.json(), { error: '暂时无法加载会话，请重试。' });
+  }
+  const expected = new WorkerError('此会话的 Git 工作树已移动或移除。请先恢复工作树。', 409);
+  const result = await request(open(), expected);
+  assert.equal(result.status, 409);
+  assert.deepEqual(await result.json(), { error: expected.message });
+  assert.deepEqual(logged, [failure, failure]);
+});
+
+test('a saved Claude prompt activates the registered project conversation in the native sidebar', async () => {
+  const parent = Session.create(scope.conversationId, [], {
+    version: SESSION_FORMAT_VERSION, id: scope.conversationId, createdAt: 0, isSeeded: false, cwd: scope.cwd,
+  });
+  const entries = [];
+  const notifications = [];
+  const ctx = {
+    sessions: {
+      prepare: (id, { meta }) => Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false, ...meta }),
+      enter: () => () => {}, announce() {}, flush: async () => true,
+    },
+    workspaceRegistry: { archivedSessionIds: [] },
+    sessionController: { resolveAgent: async () => ({ agent: { session: parent, status: 'idle' } }) },
+    sessionProjections: {
+      snapshot(session) {
+        const title = session.snapshotEvents().findLast(event => event.type === 'session/title');
+        return { asOfSeq: title.seq, values: { title: title.data.title } };
+      },
+    },
+    agents: { enter: () => () => {} },
+    logger: { warn(message, error) { assert.fail(`${message} ${error}`); } },
+    emit(event, ...args) {
+      if (event.startsWith('api-session/')) notifications.push([event, ...args]);
+    },
+  };
+  const worker = createNativeWorkerConversations(ctx, {
+    onWorkerChanged: () => () => {},
+    readWorkerSession: async () => ({ entries, model, session: null }),
+    listTasks: () => [],
+    async createWorkerSession({ id, text, fromProjectComposer }) {
+      assert.equal(fromProjectComposer, true);
+      entries.push({ id: `user:${id}`, type: 'user', text, state: 'queued', at: '2026-12-07T01:02:03.000Z' });
+    },
+  }, async () => model);
+  const direct = { ...scope, direct: true };
+  try {
+    const { sessionId } = await worker.prepare(direct);
+    assert.equal(worker.readAloudConversation(sessionId), scope.conversationId);
+    assert.throws(() => worker.readAloudConversation('unknown'), { status: 404 });
+    assert.equal(notifications.length, 0);
+    const result = await worker.handleRequest(rpc('session/prompt', { request: {
+      sessionId, requestId: randomUUID(), mode: 'queue', content: [{ type: 'text', text: 'First project message' }],
+    } }));
+    assert.equal((await result.json()).result.ok, true);
+    await worker.prepare(direct);
+    await worker.prepare(direct);
+
+    const updatedAt = Date.parse(entries[0].at);
+    const [, summary] = notifications.find(([event]) => event === 'api-session/added') ?? [];
+    assert.equal(summary?.sessionId, scope.conversationId);
+    assert.equal(summary.blank, false);
+    assert.equal(summary.cwd, scope.cwd);
+    assert.equal(summary.projections.values.title, 'First project message');
+    assert.deepEqual(notifications[1], ['api-session/activity', scope.conversationId, updatedAt]);
+    assert.equal(notifications.length, 2);
+    assert.ok(parent.snapshotEvents().every(event => !['user/message', 'turn/start'].includes(event.type)));
+  } finally {
+    await worker.close();
+  }
+});
+
+test('restored project task cards include the sequence of their original turn end', async () => {
+  const parent = Session.create(scope.conversationId, [], {
+    version: SESSION_FORMAT_VERSION, id: scope.conversationId, createdAt: 0, isSeeded: false, cwd: scope.cwd,
+  });
+  const entries = [
+    { id: 'user:input-a', type: 'user', taskId: 'task-a', text: 'Find the report', state: 'accepted', at: '2026-12-09T01:00:00.000Z' },
+    { id: 'assistant:reply-a', type: 'assistant', text: 'I found the report.', at: '2026-12-09T01:00:02.000Z' },
+  ];
+  const sessions = new Map();
+  const ctx = {
+    sessions: {
+      prepare(id, { meta }) {
+        const session = Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false, ...meta });
+        sessions.set(id, session);
+        return session;
+      },
+      enter: () => () => {}, announce() {}, flush: async () => true,
+    },
+    sessionController: { resolveAgent: async () => ({ agent: { session: parent, status: 'idle' } }) },
+    sessionProjections: {
+      snapshot(session) {
+        const title = session.snapshotEvents().findLast(event => event.type === 'session/title');
+        return { asOfSeq: title.seq, values: { title: title.data.title } };
+      },
+    },
+    workspaceRegistry: { archivedSessionIds: [] },
+    agents: { enter: () => () => {} },
+    logger: { warn(message, error) { assert.fail(`${message} ${error}`); } },
+    emit() {},
+  };
+  const worker = createNativeWorkerConversations(ctx, {
+    onWorkerChanged: () => () => {},
+    readWorkerSession: async () => ({ entries, model, session: null }),
+    listTasks: () => [{ id: 'task-a', projectWorker: true, title: 'Find report', prompt: 'Find the report' }],
+  }, async () => model);
+
+  try {
+    const { sessionId } = await worker.prepare({ ...scope, workerId: 'workpai-project-worker', direct: true });
+    const session = sessions.get(sessionId);
+    const task = session.snapshotEvents().find(event => event.type === 'plugin:workpai-worker/task');
+    const turnEnd = session.snapshotEvents().find(event => event.type === 'turn/end' && event.data.turn === task.data.turn);
+
+    assert.ok(turnEnd);
+    assert.equal(task.data.workerName, 'WorkPai Worker');
+    assert.equal(task.data.anchorSeq, turnEnd.seq + 0.2);
+    const { anchor } = await worker.prepare({ ...scope, workerId: 'workpai-project-worker', direct: true, messageId: 'assistant:reply-a' });
+    assert.equal(anchor.turn, turnEnd.data.turn);
+    assert.equal(worker.readAloudMessage(sessionId, 'assistant:reply-a'), 'I found the report.');
+    assert.equal(worker.readAloudMessage(sessionId, 'user:input-a'), '');
+  } finally {
+    await worker.close();
+  }
+});
+
+test('project log download exports only the requested Claude conversation projection', async () => {
+  const ctx = {
+    sessions: {
+      prepare: (id, { meta }) => Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false, ...meta }),
+      enter: () => () => {}, announce() {},
+    },
+    sessionController: { resolveAgent: async () => ({}) },
+    agents: { enter: () => () => {} },
+    get: () => undefined,
+    logger: { warn(message, error) { assert.fail(`${message} ${error}`); } },
+    emit() {},
+  };
+  const at = '2026-12-07T01:02:03.000Z';
+  const worker = createNativeWorkerConversations(ctx, {
+    onWorkerChanged: () => () => {},
+    readWorkerSession: async ({ conversationId }) => ({
+      entries: [
+        { id: 'user:prompt', type: 'user', text: `Prompt for ${conversationId}`, at },
+        { id: 'assistant:reply', type: 'assistant', text: `Reply to ${conversationId}`, at },
+      ],
+      model,
+    }),
+    listTasks: () => [],
+  }, async () => model);
+  const download = (id, method = 'GET') => worker.handleRequest(new Request(
+    `https://test.local/api/session.export?sessionId=${id}&includeDescendants=true`, { method },
+  ));
+  try {
+    const first = await worker.prepare({ ...scope, direct: true });
+    const second = await worker.prepare({ ...scope, conversationId: 'session-other', direct: true });
+    for (const { sessionId } of [first, second]) {
+      const head = await download(sessionId, 'HEAD');
+      assert.equal(head.status, 200);
+      assert.equal(head.body, null);
+      const result = await download(sessionId);
+      assert.equal(result.status, 200);
+      assert.equal(result.headers.get('content-disposition'), `attachment; filename="dsh-session-${sessionId}.zip"`);
+      const files = unzipSync(new Uint8Array(await result.arrayBuffer()));
+      const log = strFromU8(files[SESSION_LOG_FILENAME]);
+      const expected = sessionId === first.sessionId ? 'session-router' : 'session-other';
+      const other = sessionId === first.sessionId ? 'session-other' : 'session-router';
+      assert.ok(log.includes(`Prompt for ${expected}`));
+      assert.ok(log.includes(`Reply to ${expected}`));
+      assert.ok(!log.includes(other));
+    }
+    assert.equal(await download(scope.conversationId), undefined);
+    await worker.disposeConversation(scope.conversationId);
+    assert.equal((await download(first.sessionId)).status, 404);
+  } finally {
+    await worker.close();
+  }
+});
+
+test('project composer admits session-scoped image receipts and keeps them available after a rejected send', async () => {
+  const receiptId = randomUUID();
+  const requestId = randomUUID();
+  const attachment = { attachmentId: 'sha256:' + 'a'.repeat(64), mediaType: 'image/png', width: 32, height: 32, bytes: 72 };
+  const staged = { type: 'image', attachment, encodedBytes: 90 };
+  const inline = { type: 'image', mediaType: 'image/png', data: 'fixture' };
+  const agents = new Map();
+  const archivedSessionIds = [];
+  let rejectSend = true;
+  let bound;
+  let submitted;
+  const ctx = {
+    workspaceRegistry: { archivedSessionIds },
+    commands: { list: () => [{ name: 'compact', description: 'Compact conversation history' }] },
+    sessions: {
+      prepare: (id, { meta }) => Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false, ...meta }),
+      enter: () => () => {}, announce() {},
+    },
+    agents: { enter(agent) { agents.set(agent.id, agent); return () => agents.delete(agent.id); } },
+    attachments: {
+      async admitPromptContent(parts) {
+        assert.deepEqual(parts, [staged, inline]);
+        return [{ type: 'image', attachment }, { type: 'image', attachment }];
+      },
+    },
+    fileUploads: {
+      resolve(agent, id) {
+        if (agent === agents.values().next().value && id === receiptId) return staged;
+      },
+      bindPrompt(agent, receipts, id) {
+        assert.equal(agent, agents.values().next().value);
+        assert.deepEqual(receipts, [receiptId]);
+        assert.match(id, /^[\da-f-]{36}$/u);
+        bound = id;
+        let committed = false;
+        return { commit() { committed = true; }, [Symbol.dispose]() { if (!committed) bound = undefined; } };
+      },
+      retirePrompt(agent, id) {
+        assert.equal(agent, agents.values().next().value);
+        assert.equal(id, bound);
+        bound = undefined;
+      },
+    },
+    logger: { warn(message, error) { assert.fail(`${message} ${error}`); } },
+    emit() {},
+  };
+  const worker = createNativeWorkerConversations(ctx, {
+    onWorkerChanged: () => () => {},
+    readWorkerSession: async () => ({ entries: [], model, session: null }),
+    listTasks: () => [],
+    async createWorkerSession(input) {
+      if (rejectSend) throw new WorkerError('选择支持图片的模型。');
+      submitted = input;
+    },
+    async updateProjectQueue() {},
+  }, async () => model);
+  try {
+    const { sessionId } = await worker.prepare({ ...scope, direct: true });
+    const other = await worker.prepare({ ...scope, conversationId: 'session-other', direct: true });
+    const upload = (id, headers) => worker.handleRequest(new Request(
+      `https://test.local/api/session/uploadFileBinary?sessionId=${id}&mediaType=image/png`, {
+        method: 'POST', headers: { 'content-type': 'application/octet-stream', ...headers }, body: 'fixture',
+      }));
+    assert.equal(await upload(sessionId), undefined, 'pass image upload to the native DSH handler');
+    assert.equal((await upload(sessionId, { 'sec-fetch-site': 'cross-site' })).status, 403);
+    assert.equal((await (await upload('workpai-claude-unknown')).json()).ok, false);
+    archivedSessionIds.push(scope.conversationId);
+    assert.equal((await (await upload(sessionId)).json()).ok, false);
+    archivedSessionIds.pop();
+
+    const submit = async id => (await (await worker.handleRequest(rpc('session/prompt', {
+      request: { sessionId: id, requestId, mode: 'queue', content: [{ type: 'file', receiptId }, inline] },
+    }))).json()).result;
+    assert.match((await submit(other.sessionId)).error.message, /找不到当前会话/u);
+    assert.match((await submit(sessionId)).error.message, /选择支持图片/u);
+    assert.equal(bound, undefined);
+    rejectSend = false;
+    assert.equal((await submit(sessionId)).ok, true);
+    assert.equal(bound, requestId);
+    assert.equal(submitted.text, '');
+    assert.deepEqual(submitted.imageAttachments, [attachment, attachment]);
+    assert.equal(submitted.fileAttachments, undefined);
+
+    const remove = await worker.handleRequest(rpc('session/updateQueue', {
+      request: { sessionId, itemId: `user:${requestId}`, action: { kind: 'remove' } },
+    }));
+    assert.equal((await remove.json()).result.ok, true);
+    assert.equal(bound, undefined);
+
+    const catalog = await worker.handleRequest(rpc('commands/list', { agentId: sessionId }));
+    const { value: commands } = (await catalog.json()).result;
+    assert.deepEqual(commands.map(command => command.name), ['compact', 'plan']);
+    assert.equal(commands[1].definitionId, '@deepseek-ai/dsh-plan-mode');
+    assert.equal(commands[1].input.attachments, true);
+    const plan = agentId => worker.handleRequest(rpc('commands/execute', {
+      agentId, line: '/plan inspect the project', submittedAttachments: [{ type: 'file', receiptId }, inline],
+    }));
+    assert.equal((await (await plan(other.sessionId)).json()).result.ok, false);
+    const { value: execution } = (await (await plan(sessionId)).json()).result;
+    assert.equal(execution.result.kind, 'success');
+    assert.equal(bound, execution.commandId);
+    assert.equal(submitted.conversationId, scope.conversationId);
+    assert.equal(submitted.text, '/plan inspect the project');
+    assert.deepEqual(submitted.imageAttachments, [attachment, attachment]);
+  } finally {
+    await worker.close();
+  }
+});
+
+test('the native worker shell routes only its own child IDs to Claude and validates the bound conversation', async () => {
+  const native = new Map();
+  const agents = new Map();
+  const submitted = [];
+  const stopped = [];
+  const contextSample = { usedTokens: 25_000, contextWindow: 100_000 };
+  const image = { attachmentId: 'a'.repeat(64), mediaType: 'image/png', bytes: 42, width: 10, height: 10 };
+  const file = { attachmentId: 'b'.repeat(64), name: 'notes.txt', bytes: 7 };
+  let contextUsage = contextSample;
+  const ctx = {
+    sessions: {
+      prepare: (id, { meta }) => Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false, ...meta }),
+      enter(session) { native.set(session.id, session); return () => native.delete(session.id); },
+      announce() {},
+    },
+    agents: {
+      enter(agent) { agents.set(agent.id, agent); return () => agents.delete(agent.id); },
+    },
+    attachments: {
+      async saveFileStream({ data, name }) {
+        const chunks = await Array.fromAsync(data);
+        assert.equal(Buffer.concat(chunks).toString(), 'fixture');
+        assert.equal(name, file.name);
+        return file;
+      },
+      async admitPromptContent(parts) {
+        assert.deepEqual(parts, [{ type: 'image', data: 'fixture', mediaType: 'image/png' }]);
+        return [{ type: 'image', attachment: image }];
+      },
+    },
+    logger: { warn(error) { assert.fail(error); } },
+    emit() {},
+  };
+  const record = await createNativeWorkerConversations(ctx, {
+    onWorkerChanged: () => () => {},
+    async readWorkerSession(input) {
+      if (!['worker-test', 'worker-other'].includes(input.workerId) || input.conversationId !== scope.conversationId) {
+        throw new WorkerError('找不到这个专家。', 404);
+      }
+      const row = { id: 'prompt:task', taskId: 'task', type: 'user', text: 'Queued assignment',
+        at: new Date().toISOString(), state: 'queued' };
+      return { session: null, workerName: '专家', entries: [row], model, contextUsage };
+    },
+    async createWorkerSession(input) { submitted.push(input); },
+    async sendWorkerVoice(input) { submitted.push(input); return { status: 'completed', text: 'Spoken reply' }; },
+    async stopWorker(input) { stopped.push(input); },
+  }, () => model);
+  try {
+    const [{ sessionId, anchor }, duplicate] = await Promise.all([
+      record.prepare({ ...scope, taskId: 'task' }), record.prepare(scope),
+    ]);
+    assert.equal(duplicate.sessionId, sessionId);
+    assert.deepEqual(anchor, { messageId: 'prompt:task' });
+    assert.equal(agents.size, 1);
+    assert.equal(native.get(sessionId).header.origin, 'subagent');
+    assert.equal(native.get(sessionId).header.parentSession, scope.conversationId);
+    assert.ok(native.get(sessionId).snapshotEvents().some(event =>
+      event.type === 'subagent/descriptor' && event.data.mode === 'continuable'));
+    const contextEvents = () => native.get(sessionId).snapshotEvents().filter(event => event.type === workerContextEvent);
+    assert.equal(contextEvents().length, 1);
+    assert.deepEqual(workerContextProjection.apply(null, contextEvents()[0]), contextSample);
+    contextUsage = undefined;
+    await record.prepare(scope);
+    assert.equal(workerContextProjection.apply(contextSample, contextEvents().at(-1)), null);
+    assert.equal(record.isWorker(sessionId), true);
+    await assert.rejects(record.prepare({ ...scope, conversationId: sessionId }), /从侧栏重新打开原会话/u);
+    await assert.rejects(record.prepare({ ...scope, conversationId: 'session-other' }), { status: 404 });
+
+    const id = randomUUID();
+    const prompt = (content, childSessionId = sessionId, headers) => record.handleRequest(rpc('subagents/prompt', {
+      request: { childSessionId, requestId: id, delivery: 'queue', content },
+    }, headers));
+    const content = [{ type: 'text', text: 'Native composer message' }];
+    assert.equal(await prompt(content, 'session-other-child'), undefined);
+    assert.equal((await (await prompt(content, 'workpai-worker-unknown')).json()).result.error.code, 'subagent/not-found');
+    assert.equal((await (await prompt(content, sessionId, { 'sec-fetch-site': 'cross-site' })).json()).result.ok, false);
+    assert.equal((await (await prompt([{ type: 'image', data: 'image' }])).json()).result.ok, false);
+    assert.equal(submitted.length, 0);
+    assert.deepEqual((await (await prompt(content)).json()).result, { ok: true, value: { messageId: `user:${id}` } });
+    assert.deepEqual(submitted.map(({ conversationId, cwd, workerId, id, text }) => ({ conversationId, cwd, workerId, id, text })),
+      [{ ...scope, id, text: content[0].text }]);
+
+    const upload = await record.handleRequest(new Request(`https://test.local/api/session/uploadFileBinary?sessionId=${sessionId}&name=notes.txt`, {
+      method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: 'fixture',
+    }));
+    const { value: { receiptId } } = await upload.json();
+    const attachmentContent = [{ type: 'file', receiptId }, { type: 'image', data: 'fixture', mediaType: 'image/png' }];
+    const submitAttachments = id => record.handleRequest(rpc('session/prompt', {
+      request: { sessionId: id, requestId: randomUUID(), mode: 'queue', content: attachmentContent },
+    }));
+    const other = await record.prepare({ ...scope, workerId: 'worker-other' });
+    assert.equal((await (await submitAttachments(other.sessionId)).json()).result.ok, false);
+    assert.deepEqual((await (await submitAttachments(sessionId)).json()).result, { ok: true, value: { accepted: true } });
+    assert.deepEqual(submitted.at(-1).fileAttachments, [file]);
+    assert.deepEqual(submitted.at(-1).imageAttachments, [image]);
+
+    assert.doesNotThrow(() => record.verifyVoice(sessionId));
+    assert.throws(() => record.verifyVoice('workpai-worker-unknown'), { status: 404 });
+    const voice = await record.submitVoice(sessionId, { id: randomUUID(), text: 'Worker voice input' });
+    assert.equal(voice.text, 'Spoken reply');
+    assert.equal(submitted.at(-1).conversationId, scope.conversationId);
+    const stoppedReply = await record.handleRequest(rpc('subagents/interruptByUser', { childSessionId: sessionId }));
+    assert.deepEqual((await stoppedReply.json()).result, { ok: true, value: { accepted: true } });
+    assert.deepEqual(stopped, [scope]);
+  } finally {
+    await record.close();
+  }
+  assert.equal(agents.size, 0);
+  assert.equal(native.size, 0);
+});

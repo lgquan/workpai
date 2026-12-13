@@ -1,0 +1,56 @@
+.workpai-wechat-settings {
+  display: grid;
+  gap: 18px;
+  max-width: 720px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.workpai-wechat-heading,
+.workpai-wechat-title,
+.workpai-wechat-switch,
+.workpai-wechat-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.workpai-wechat-heading { flex-wrap: wrap; }
+.workpai-wechat-identity { flex: 1 1 170px; }
+.workpai-wechat-title { flex-wrap: wrap; gap: 8px; }
+.workpai-wechat-settings p { margin: 4px 0 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }
+.workpai-wechat-switch { color: var(--dsw-alias-label-secondary); font-size: 13px; }
+.workpai-wechat-switch [role='switch'][aria-checked='true'] { background: #5374e8; }
+.workpai-wechat-switch [role='switch'][aria-checked='true'] > span { background: #fff; }
+
+.workpai-wechat-icon {
+  flex: 0 0 44px;
+  height: 44px;
+  border: 1px solid var(--dsw-alias-settings-card-stroke);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--workpai-wechat-image) center / 30px 30px no-repeat;
+}
+
+.workpai-wechat-state[data-state='connected'] {
+  --status-color: var(--dsw-alias-state-success-primary);
+}
+
+.workpai-wechat-connection h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.workpai-wechat-card {
+  border: 1px solid var(--dsw-alias-settings-card-stroke);
+  border-radius: var(--dsw-radius-xl);
+  background: var(--dsw-alias-settings-card-fill);
+}
+
+.workpai-wechat-row { flex-wrap: wrap; justify-content: space-between; padding: 14px 16px; font-size: 14px; }
+.workpai-wechat-row + .workpai-wechat-row { border-top: 1px solid var(--dsw-alias-settings-card-stroke); }
+.workpai-wechat-account { overflow-wrap: anywhere; }
+.workpai-wechat-qr { display: grid; justify-items: center; gap: 8px; text-align: center; }
+.workpai-wechat-qr img { display: block; max-width: 100%; height: auto; }
+.workpai-wechat-settings .workpai-wechat-error { color: var(--dsw-alias-state-error-primary); }
+.workpai-wechat-unbind { justify-self: end; }

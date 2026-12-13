@@ -1,0 +1,247 @@
+import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, shell } from 'electron';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createShellTray, shellIcon } from '../official/shell-icons.mjs';
+import { createRuntime, defaultModel } from './runtime.mjs';
+
+const dataRoot = resolve(process.env.WORKPAI_DATA_DIR || join(homedir(), '.workpai'), 'desktop');
+const chromiumData = join(dataRoot, 'chromium');
+const officialEndpoint = 'https://api.deepseek.com';
+const stateFile = join(dataRoot, 'state.json');
+const rendererPath = fileURLToPath(new URL('../../dist/renderer/index.html', import.meta.url));
+const rendererUrl = pathToFileURL(rendererPath).href;
+const runtime = createRuntime({ dataRoot });
+let window;
+let tray;
+let quitting = false;
+let activeTurn;
+let writes = Promise.resolve();
+let state = {
+  settings: { model: defaultModel, endpoint: '', workspace: join(dataRoot, 'workspace') },
+  conversations: [],
+};
+
+function modelUrl(endpoint) {
+  const url = URL.parse(endpoint || process.env.DEEPSEEK_BASE_URL || officialEndpoint);
+  if (url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url;
+}
+
+function credentialOrigin(settings) {
+  return settings.keyOrigin ?? URL.parse(settings.endpoint || officialEndpoint)?.origin;
+}
+
+function environmentKey(endpoint) {
+  const origin = modelUrl(endpoint)?.origin;
+  return origin && origin === modelUrl('')?.origin ? process.env.DEEPSEEK_API_KEY : undefined;
+}
+
+function storedKey(settings) {
+  const origin = modelUrl(settings.endpoint)?.origin;
+  if (origin && credentialOrigin(settings) === origin) return settings.key;
+}
+
+function visibleState() {
+  const { key, keyOrigin, ...settings } = state.settings;
+  const hasApiKey = Boolean(storedKey(state.settings) || environmentKey(settings.endpoint));
+  return { settings: { ...settings, hasApiKey }, conversations: state.conversations };
+}
+
+function changeState(update) {
+  const result = writes.then(async () => {
+    const next = update(state);
+    const temporary = join(dataRoot, `state-${randomUUID()}.tmp`);
+    try {
+      await writeFile(temporary, JSON.stringify(next), { mode: 0o600 });
+      await rename(temporary, stateFile);
+      state = next;
+    } finally {
+      await rm(temporary, { force: true }).catch(() => {});
+    }
+    return visibleState();
+  });
+  writes = result.catch(() => {});
+  return result;
+}
+
+function addHandler(name, handler) {
+  ipcMain.handle(`workpai:${name}`, async (event, value) => {
+    const frame = event.senderFrame;
+    if (event.sender !== window?.webContents || frame?.url !== rendererUrl || frame.parent) {
+      throw new Error('请求来源无效。');
+    }
+    if (quitting) throw new Error('应用正在退出。');
+    return handler(value);
+  });
+}
+
+async function saveSettings(input = {}) {
+  const { model, workspace, apiKey } = input;
+  if (![model, input.endpoint, workspace, apiKey].every(value => typeof value === 'string')) {
+    throw new Error('设置值无效。');
+  }
+  const endpoint = input.endpoint.trim();
+  if (!model.trim()) throw new Error('请输入模型名称。');
+  const url = modelUrl(endpoint);
+  if (!url) throw new Error('请输入有效的 HTTP 或 HTTPS 模型端点。');
+  if (!isAbsolute(workspace) || !(await stat(workspace).catch(() => null))?.isDirectory()) {
+    throw new Error('请选择一个存在的工作目录。');
+  }
+  let key;
+  if (apiKey.trim()) {
+    if (!await safeStorage.isAsyncEncryptionAvailable()) throw new Error('系统凭据加密不可用。');
+    key = (await safeStorage.encryptStringAsync(apiKey.trim())).toString('base64');
+  }
+  return changeState(current => {
+    if (!key && current.settings.key && credentialOrigin(current.settings) !== url.origin) {
+      throw new Error('更改 API 地址后，请填写新端点的 API Key。');
+    }
+    const stored = key ?? current.settings.key;
+    return {
+      ...current,
+      settings: { model: model.trim(), endpoint, workspace, key: stored, keyOrigin: stored ? url.origin : undefined },
+    };
+  });
+}
+
+async function send(input = {}) {
+  if (activeTurn) throw new Error('上一条消息仍在处理中。');
+  const { text, conversationId } = input;
+  if (typeof text !== 'string' || !text.trim() ||
+      !(conversationId === null || typeof conversationId === 'string')) {
+    throw new Error('消息无效。');
+  }
+  const existing = state.conversations.find(conversation => conversation.id === conversationId);
+  if (conversationId && !existing) throw new Error('找不到该会话。');
+  const id = existing?.id ?? randomUUID();
+  const { model, endpoint, workspace } = state.settings;
+  const key = storedKey(state.settings);
+  const turn = (async () => {
+    const apiKey = key
+      ? (await safeStorage.decryptStringAsync(Buffer.from(key, 'base64'))).result
+      : environmentKey(endpoint) || '';
+    return runtime.send({
+      text: text.trim(), sessionId: existing?.sessionId, settings: { model, endpoint, workspace, apiKey },
+    }, chunk => {
+      if (window && !window.isDestroyed()) window.webContents.send('workpai:reply', chunk);
+    });
+  })().then(result => changeState(current => {
+    const timestamp = Date.now();
+    const conversation = {
+      id,
+      sessionId: result.sessionId,
+      title: existing?.title ?? text.trim().replace(/\s+/g, ' ').slice(0, 48),
+      updatedAt: timestamp,
+      messages: [
+        ...(existing?.messages ?? []),
+        { role: 'user', text: text.trim() },
+        { role: 'assistant', text: result.text, usage: result.usage },
+      ],
+    };
+    return { ...current, conversations: [conversation, ...current.conversations.filter(entry => entry.id !== id)] };
+  })).then(result => ({ ...result, conversationId: id }));
+  activeTurn = turn;
+  try {
+    return await turn;
+  } finally {
+    activeTurn = undefined;
+  }
+}
+
+function showWindow() {
+  if (!window || window.isDestroyed() || quitting) return;
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+}
+
+function createWindow() {
+  window = new BrowserWindow({
+    title: 'WorkPai',
+    icon: shellIcon(),
+    width: 1160,
+    height: 780,
+    minWidth: 620,
+    minHeight: 520,
+    backgroundColor: '#f7f8fc',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: fileURLToPath(new URL('./preload.cjs', import.meta.url)),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', event => event.preventDefault());
+  window.on('close', event => {
+    if (quitting || !tray) return;
+    event.preventDefault();
+    window.hide();
+  });
+  return window.loadFile(rendererPath);
+}
+
+app.on('before-quit', event => {
+  if (quitting) return;
+  event.preventDefault();
+  quitting = true;
+  void runtime.close().catch(error => console.error(error.message)).then(async () => {
+    await activeTurn?.catch(() => {});
+    await writes;
+    app.quit();
+  });
+});
+app.on('activate', showWindow);
+app.on('window-all-closed', () => app.quit());
+app.on('second-instance', showWindow);
+process.on('SIGINT', () => app.quit());
+
+async function start() {
+  try {
+    mkdirSync(chromiumData, { recursive: true });
+    app.setPath('userData', chromiumData);
+    if (!app.requestSingleInstanceLock()) {
+      app.exit(0);
+      return;
+    }
+    await app.whenReady();
+    await mkdir(state.settings.workspace, { recursive: true });
+    try {
+      state = JSON.parse(await readFile(stateFile, 'utf8'));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    addHandler('load', visibleState);
+    addHandler('settings', saveSettings);
+    addHandler('workspace', async () => {
+      const selection = await dialog.showOpenDialog(window, { properties: ['openDirectory'] });
+      return selection.filePaths[0];
+    });
+    addHandler('send', send);
+    addHandler('open-link', href => {
+      const url = typeof href === 'string' ? URL.parse(href) : null;
+      if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+        throw new Error('只能打开 HTTP 或 HTTPS 链接。');
+      }
+      return shell.openExternal(url.href);
+    });
+    await createWindow();
+    tray = createShellTray(window);
+    tray.setToolTip('WorkPai');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '打开 WorkPai', click: showWindow },
+      { label: '退出', click: () => app.quit() },
+    ]));
+    tray.on('click', showWindow);
+  } catch (error) {
+    dialog.showErrorBox('启动失败', error.message);
+    app.quit();
+  }
+}
+
+// Electron waits for the entry module to finish before emitting ready.
+void start();

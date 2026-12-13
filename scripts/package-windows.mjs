@@ -1,0 +1,288 @@
+import { execFile, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { copyPrimaryRuntime, readPrimaryRuntime, resolvePrimaryRuntime } from '@deepseek-ai/dsh-tool-workspace-dependencies';
+import { Arch, build, Platform } from 'electron-builder';
+import electron from 'electron';
+import { installerName } from '../src/official/updates.mjs';
+import { publicKeyPem } from './release-windows.mjs';
+import { withInstallerProgress } from './windows-installer-progress.mjs';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const { productName, version } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+const branding = 'assets/branding/workpai';
+const icon = join(root, branding, 'WorkPai-App.ico');
+const require = createRequire(import.meta.url);
+const fromBuilder = createRequire(require.resolve('electron-builder'));
+const execFileAsync = promisify(execFile);
+const thin = process.argv.includes('--thin');
+const output = thin ? resolve(root, 'dist', 'installer', 'online') : resolve(root, 'dist', 'installer');
+const appPackageUrl = process.env.WORKPAI_INSTALL_PACKAGE_URL;
+const officeRuntimeSource = process.env.DSH_PRIMARY_RUNTIME;
+const upstream = thin && !appPackageUrl;
+const cache = join(process.env.LOCALAPPDATA || homedir(), 'workpai', 'build-cache');
+const nodeRelease = 'node-v24.16.0-win-x64';
+const nodeArchiveHash = 'edaca9bd58ec8e92037dac4e877d52f6b8f430b81c18b57e264b4e2fb111cd56';
+const harnessRevision = '9c2670d3bce5275e0d1610272958121af87787bb';
+const noticesUrl = `https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/${harnessRevision}/THIRD_PARTY_NOTICES.md`;
+const noticesHash = '4bd8832885ca31daf3e480fb950b9e849446438c0089b05fab67d6c2673fa2ef';
+const runtimeFiles = [
+  'package.json', 'package-lock.json', 'LICENSE', 'TRADEMARKS.md', 'THIRD_PARTY_NOTICES.md',
+  ...['WorkPai-App.png', 'WorkPai-App.ico', 'WorkPai-Shell-Light.ico', 'WorkPai-Shell-Dark.ico', 'WorkPai-Light.svg', 'WorkPai-Dark.svg', 'WorkPai-Small.svg'].map(file => join(branding, file)),
+  'src/main.mjs', 'src/official', 'config/harness/official.patch.yml', 'plugins', 'skill-market',
+];
+
+function run(command, args, cwd, env = process.env) {
+  const result = spawnSync(command, args, { cwd, env, stdio: 'inherit', windowsHide: true });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`${basename(command)} exited with code ${result.status}`);
+}
+
+async function download(url) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
+  if (!response.ok) throw new Error(`HTTP ${response.status}: ${url}`);
+  return Buffer.from(await response.arrayBuffer());
+}
+
+async function verifiedDownload(file, url, sha256) {
+  const cached = await readFile(file).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  const bytes = cached ?? await download(url);
+  if (createHash('sha256').update(bytes).digest('hex') !== sha256) {
+    throw new Error(`The downloaded resource failed SHA-256 verification: ${file}`);
+  }
+  if (!cached) await writeFile(file, bytes);
+  return bytes;
+}
+
+async function stageNode(directory, temporary) {
+  const archive = join(cache, `${nodeRelease}.zip`);
+  await verifiedDownload(archive, `https://nodejs.org/dist/v24.16.0/${nodeRelease}.zip`, nodeArchiveHash);
+  run('tar.exe', ['-xf', archive, '-C', temporary, `${nodeRelease}/node.exe`, `${nodeRelease}/LICENSE`], root);
+  await rename(join(temporary, nodeRelease), directory);
+}
+
+function copyRuntimeItem(source) {
+  return !/(?:^|[\\/])(?:node_modules|test|lib-test)(?:[\\/]|$)/.test(source.slice(root.length))
+    && !/\.test\.[cm]?js$/.test(source) && !source.endsWith('.map');
+}
+
+async function pruneDebugMaps(directory) {
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) await pruneDebugMaps(path);
+    else if (/\.(?:[cm]?js|css|[cm]?ts)\.map$/.test(entry.name)) await rm(path);
+  }
+}
+
+async function stageApp(directory) {
+  await mkdir(directory, { recursive: true });
+  const key = process.env.WORKPAI_UPDATE_PUBLIC_KEY;
+  if (key) await writeFile(join(directory, 'update-public.pem'), await publicKeyPem(key));
+  for (const item of runtimeFiles) {
+    const target = join(directory, item);
+    await mkdir(dirname(target), { recursive: true });
+    await cp(join(root, item), target, { recursive: true, filter: copyRuntimeItem });
+  }
+  console.log('Installing the locked production dependency tree in the staging directory.');
+  // npm 11 serializes the parent allow-scripts option even though npm ci rejects it locally.
+  const npmEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'npm_config_allow_scripts'));
+  run(process.execPath, [process.env.npm_execpath, 'ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], directory, npmEnv);
+  const modules = join(directory, 'node_modules');
+  const voice = join(modules, 'voice');
+  // npm creates an absolute workspace junction on Windows. The installer must relocate it.
+  await rm(voice);
+  await cp(join(directory, 'plugins', 'voice'), voice, { recursive: true });
+  await rm(join(directory, 'plugins', 'voice'), { recursive: true });
+  const onnx = join(modules, 'onnxruntime-node', 'bin', 'napi-v6');
+  // These fixed paths belong to npm ci's disposable staging directory.
+  for (const path of ['linux', 'darwin', 'win32/arm64']) await rm(join(onnx, path), { recursive: true, force: true });
+  await pruneDebugMaps(modules);
+  const notices = await verifiedDownload(join(cache, `DeepSeek-Harness-${harnessRevision}-THIRD_PARTY_NOTICES.md`), noticesUrl, noticesHash);
+  await writeFile(join(directory, 'DeepSeek-Harness-THIRD_PARTY_NOTICES.md'), notices);
+}
+
+async function checkZodLayout() {
+  const { packages } = JSON.parse(await readFile(join(root, 'package-lock.json'), 'utf8'));
+  const shared = packages['node_modules/zod'];
+  const duplicate = shared?.integrity && Object.entries(packages).find(([path, entry]) =>
+    path.endsWith('/node_modules/zod') && entry.integrity === shared.integrity && !entry.dev);
+  if (duplicate) throw new Error(`Duplicate production Zod in package-lock.json: ${duplicate[0]}. Deduplicate before packaging.`);
+  return packages;
+}
+
+async function matchesArchiveHash(path, dependency) {
+  const hash = createHash(dependency.algorithm === 'SHA2-256' ? 'sha256' : 'sha512');
+  try {
+    for await (const chunk of createReadStream(path)) hash.update(chunk);
+    return hash.digest('hex') === dependency.hash;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+async function verifyMirror(dependency, temporary) {
+  const verified = join(cache, `mirror-${dependency.hash}`);
+  if (await matchesArchiveHash(verified, dependency)) return true;
+  const candidate = join(temporary, dependency.file);
+  try {
+    await execFileAsync('curl.exe', ['--fail', '--location', '--silent', '--show-error',
+      '--connect-timeout', '15', '--max-time', '180', '--output', candidate, dependency.url]);
+  } catch (error) {
+    if (typeof error.code === 'number') return false;
+    throw error;
+  }
+  if (!await matchesArchiveHash(candidate, dependency)) return false;
+  await rename(candidate, verified);
+  return true;
+}
+
+async function stageElectron(directory) {
+  await cp(dirname(electron), directory, { recursive: true });
+  const executable = join(directory, `${productName}.exe`);
+  await rename(join(directory, basename(electron)), executable);
+  await rm(join(directory, 'resources', 'default_app.asar'), { force: true });
+  return executable;
+}
+
+async function stageUpstreamPackages(directory, packages, temporary) {
+  const electronVersion = packages['node_modules/electron'].version;
+  const electronArchive = `electron-v${electronVersion}-win32-x64.zip`;
+  const electronPackage = dirname(require.resolve('electron'));
+  const checksums = JSON.parse(await readFile(join(electronPackage, 'checksums.json'), 'utf8'));
+  const candidates = [
+    { name: 'Electron', file: 'electron.zip', hash: checksums[electronArchive], algorithm: 'SHA2-256',
+      url: `https://npmmirror.com/mirrors/electron/v${electronVersion}/${electronArchive}`,
+      destination: '', requiredFile: 'electron.exe', renameTo: `${productName}.exe` },
+    { name: 'Node.js', file: 'node.zip', hash: nodeArchiveHash, algorithm: 'SHA2-256',
+      url: `https://npmmirror.com/mirrors/node/v24.16.0/${nodeRelease}.zip`, destination: 'resources/node',
+      strip: 1, entries: [`${nodeRelease}/node.exe`, `${nodeRelease}/LICENSE`], requiredFile: 'node.exe' },
+  ];
+  for (const [name, packageName, subtree, requiredFile] of [
+    ['WorkPai Worker', '@anthropic-ai/claude-agent-sdk-win32-x64', '', 'claude.exe'],
+    ['LibreOffice', '@deepseek-ai/libreoffice-kit-win32-x64', '', 'package.json'],
+    ['LibreOffice WASM', '@deepseek-ai/libreoffice-kit-wasm', '', 'package.json'],
+    ['ONNX Runtime', 'onnxruntime-node', 'bin/napi-v6/win32/x64', 'bin/napi-v6/win32/x64/onnxruntime_binding.node'],
+  ]) {
+    const location = `node_modules/${packageName}`;
+    const { resolved, integrity } = packages[location];
+    if (!resolved.startsWith('https://registry.npmjs.org/') || !integrity.startsWith('sha512-')) {
+      throw new Error(`Expected a verified npm release for ${packageName}.`);
+    }
+    candidates.push({ name, url: resolved.replace('https://registry.npmjs.org/', 'https://registry.npmmirror.com/'),
+      file: `dependency-${candidates.length}.tgz`,
+      hash: Buffer.from(integrity.slice(7), 'base64').toString('hex'), algorithm: 'SHA2-512',
+      destination: `resources/app/${location}`, strip: 1, entries: subtree ? [`package/${subtree}`] : [],
+      requiredFile, stagedPath: join(directory, 'resources', 'app', location, subtree) });
+  }
+  const available = await Promise.all(candidates.map(dependency => verifyMirror(dependency, temporary)));
+  const downloads = [];
+  let executable;
+  for (const [index, dependency] of candidates.entries()) {
+    if (available[index]) {
+      if (dependency.stagedPath) await rm(dependency.stagedPath, { recursive: true });
+      downloads.push(dependency);
+    } else {
+      console.log(`Including ${dependency.name} in the installer because its mirror could not be verified.`);
+      if (dependency.renameTo) executable = await stageElectron(directory);
+      if (dependency.file === 'node.zip') await stageNode(join(directory, dependency.destination), temporary);
+    }
+  }
+  return { downloads, executable };
+}
+
+async function stampExecutable(executable) {
+  // The prepackaged app bypasses electron-builder's executable resource editing.
+  const { editWindowsResources } = fromBuilder('app-builder-lib/out/util/resEdit.js');
+  await editWindowsResources({
+    file: executable, iconPath: icon, fileVersion: version, productVersion: version,
+    versionStrings: { ProductName: productName, FileDescription: productName },
+  });
+}
+
+if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Use Windows x64 to package WorkPai.');
+if (!process.env.npm_execpath) throw new Error('Run npm run package:win.');
+if (thin && appPackageUrl && !/^https?:\/\/[a-z\d][a-z\d.:-]*\/[a-z\d._/-]+\.7z$/i.test(appPackageUrl)) {
+  throw new Error('Set WORKPAI_INSTALL_PACKAGE_URL to the full HTTP(S) URL of the versioned .7z archive.');
+}
+const packages = await checkZodLayout();
+await stat(electron);
+await mkdir(output, { recursive: true });
+await mkdir(cache, { recursive: true });
+// NSIS runs a temporary installer to produce its uninstaller on Windows.
+// Keep this work on the system volume and only publish a complete artifact.
+const temporary = await mkdtemp(join(cache, 'stage-'));
+try {
+  const prepackaged = join(temporary, 'win-unpacked');
+  const resources = join(prepackaged, 'resources');
+  let executable;
+  if (!upstream) {
+    executable = await stageElectron(prepackaged);
+    await stageNode(join(resources, 'node'), temporary);
+  }
+  await stageApp(join(resources, 'app'));
+  if (officeRuntimeSource) {
+    const source = resolve(officeRuntimeSource);
+    const runtime = await resolvePrimaryRuntime(source);
+    await execFileAsync(runtime.python, ['-I', '-c', 'import docx, pptx, openpyxl, pandas'], { windowsHide: true });
+    const destination = join(resources, 'primary-runtime');
+    await copyPrimaryRuntime(source, destination, await readPrimaryRuntime(source));
+    const staged = await resolvePrimaryRuntime(destination);
+    await execFileAsync(staged.python, ['-I', '-c', 'import docx, pptx, openpyxl, pandas'], { windowsHide: true });
+  }
+  let downloads = [];
+  if (upstream) ({ downloads, executable } = await stageUpstreamPackages(prepackaged, packages, temporary));
+  if (executable) await stampExecutable(executable);
+  const hosted = thin && !upstream;
+  const onlineInstaller = `${productName}-Online-Setup-${version}-x64.exe`;
+
+  const installerOptions = {
+    oneClick: false,
+    perMachine: false,
+    allowToChangeInstallationDirectory: true,
+    differentialPackage: false,
+    deleteAppDataOnUninstall: false,
+    runAfterFinish: true,
+    createDesktopShortcut: false,
+  };
+  const artifacts = await withInstallerProgress(join(temporary, 'nsis-templates'), prepackaged, () => build({
+    projectDir: root,
+    prepackaged,
+    targets: Platform.WINDOWS.createTarget([hosted ? 'nsis-web' : 'nsis'], Arch.x64),
+    publish: 'never',
+    config: {
+      appId: 'com.workpai.desktop',
+      productName,
+      artifactName: upstream ? onlineInstaller : installerName(version),
+      directories: { output: join(temporary, 'installer') },
+      compression: 'maximum',
+      win: { icon, signAndEditExecutable: false },
+      ...(hosted ? { nsisWeb: {
+        ...installerOptions,
+        artifactName: onlineInstaller,
+        appPackageUrl,
+      } } : { nsis: installerOptions }),
+    },
+  }), { thin: hosted, downloads });
+  const setup = artifacts.find(path => path.endsWith('.exe'));
+  const payload = hosted && artifacts.find(path => path.endsWith('.nsis.7z'));
+  if (!setup || (hosted && !payload)) throw new Error('Windows installer artifacts are incomplete.');
+  if (thin && (await stat(setup)).size >= 100_000_000) throw new Error('The online setup must be smaller than 100 MB.');
+  for (const artifact of hosted ? [payload, setup] : [setup]) {
+    const target = join(output, basename(artifact));
+    await cp(artifact, target);
+    const size = (await stat(target)).size;
+    console.log(`${target} (${(size / 1024 ** 2).toFixed(1)} MiB)`);
+  }
+} finally {
+  if (dirname(temporary) !== cache || !basename(temporary).startsWith('stage-')) throw new Error(`Invalid staging directory: ${temporary}`);
+  await rm(temporary, { recursive: true, force: true, maxRetries: 4 });
+}

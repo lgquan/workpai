@@ -1,0 +1,17 @@
+{
+  "name": "voice",
+  "description": "Realtime desktop voice calls for WorkPai with Qwen Audio 3.1 Realtime Flash, DSH Agent delegation, and optional per-turn screen sharing.",
+  "version": "0.6.0",
+  "entry": {
+    "name": "voice",
+    "inject": [
+      "tools",
+      "attachments",
+      "sessionController",
+      "webServer",
+      "connection",
+      "screenVoice",
+      "agents"
+    ]
+  }
+}

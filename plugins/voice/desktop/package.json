@@ -1,0 +1,5 @@
+{
+  "name": "screen-voice-window",
+  "private": true,
+  "main": "../lib/desktop/main.cjs"
+}

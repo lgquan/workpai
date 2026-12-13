@@ -1,0 +1,261 @@
+/* DSH's turn navigator is the chat nav with indexed turn buttons. */
+[data-conversation-scroll] nav:has(> div > div > button[data-index]) {
+  left: 12px;
+  right: auto;
+
+  > div > div > button[data-index]::before {
+    left: 0;
+    right: auto;
+    transform-origin: left center;
+  }
+
+  > div > div > button[data-index]:focus-visible::after {
+    inset: 0 auto 0 0;
+  }
+
+  > [role="tooltip"] {
+    left: calc(100% + 10px);
+    right: auto;
+  }
+}
+
+/* ChatView's toBottomSlot spans the same scrollport as the composer. */
+[data-conversation-scroll] [class$="_toBottomSlot"] {
+  justify-content: center;
+  padding-right: 0;
+}
+
+/* Keep DSH's editor, tool groups, and model menu mounted in their original slots. */
+:root:not([data-screen-voice-native]) [data-slot="conversation.composer.bar"] [data-composer-card] {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  column-gap: 10px;
+  row-gap: 0;
+  padding: 8px 10px;
+  /* Half a single row plus its padding. Keep that radius as the card grows. */
+  border-radius: max(25px, calc(0.5lh + 10px));
+  corner-shape: round;
+
+  /* DSH draws the choose-workspace outline on a separate pseudo-element. */
+  &::after {
+    border-radius: inherit;
+    corner-shape: inherit;
+  }
+
+  /* The accessory and attachment rail get the full width above the controls. */
+  > [data-input-scroll] {
+    grid-column: 2;
+    grid-row: 3;
+    align-self: center;
+    min-width: 0;
+    margin: 0;
+  }
+
+  > :not([data-composer-overlay], [data-input-scroll], [data-input-scroll] + div) {
+    grid-column: 1 / -1;
+  }
+
+  > [data-slot="conversation.input.attachments"] > div {
+    grid-column: 1 / -1;
+    min-width: 0;
+    margin-block-end: 4px;
+  }
+
+  /* InputBar renders the toolbar immediately after the scrollport. Share its columns so
+     the editor gives both control groups only the width they use. */
+  > [data-input-scroll] + div {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-row: 3;
+    grid-template-columns: subgrid;
+    align-self: end;
+    align-items: center;
+    padding: 0;
+    gap: 0;
+    container-type: normal;
+    pointer-events: none;
+
+    > :first-child {
+      grid-column: 1;
+      pointer-events: auto;
+    }
+
+    > :last-child {
+      grid-column: 3;
+      pointer-events: auto;
+    }
+  }
+
+  [data-composer-input] {
+    min-block-size: calc(1lh + 4px);
+    padding: 2px 0;
+  }
+
+  [data-composer-placeholder] {
+    inset: 2px 0 auto;
+    display: block;
+    white-space: nowrap;
+  }
+
+  [data-workpai-send], [data-workpai-voice-start], button:not([aria-busy], [aria-haspopup]):has(> svg > rect) {
+    transform: none;
+  }
+
+  /* Use the desktop primary action for send and both DSH stop variants. */
+  [data-workpai-send]:is([data-sending], :has(> svg > path[fill="currentColor"])),
+  button:not([aria-haspopup]):has(> svg > rect) {
+    --dsw-alias-button-info-fill: var(--wh-action, light-dark(#29292c, #ededf0));
+    --dsw-alias-button-info-hover: color-mix(in srgb, var(--dsw-alias-button-info-fill) 90%, currentColor);
+    color: light-dark(white, #171719);
+  }
+
+  [data-slot="conversation.input.model"] > div {
+    position: absolute;
+    inset-inline-end: 10px;
+    inset-block-end: calc(100% + 6px);
+    max-inline-size: min(55%, 360px);
+    --dsh-composer-model-text-display: block;
+    --dsh-composer-model-icon-display: none;
+
+    > button {
+      max-inline-size: 100%;
+    }
+  }
+}
+
+/* The hero's workspace row already provides the room above the card. */
+:root:not([data-screen-voice-native]) [data-content-phase]:not([data-content-phase="hero"]) [data-slot="conversation.composer.bar"]
+  [data-composer-card]:has([data-slot="conversation.input.model"] > div) {
+  margin-block-start: 34px;
+}
+
+[data-workpai-global-chat][data-content-phase="hero"] [data-composer-card]:has([data-slot="conversation.input.model"] > div) {
+  margin-block-start: 34px;
+}
+
+:root:has([data-workpai-global-chat]) :is([data-workpai-guide-card="terminal"], [data-sidebar-right-guide-entry="terminal"]) {
+  display: none;
+}
+
+button[data-workpai-voice-start] {
+  display: none;
+}
+
+/* The composer exposes its draft and attachment state even when it has no placeholder. */
+[data-composer-card][data-composer-empty="true"]:has([data-screen-voice-launcher]):has([data-composer-input][contenteditable="true"][data-phase="plain"]) {
+  &:not([data-workpai-voice-active]) {
+    [data-workpai-send]:disabled[aria-busy="false"]:has(> svg > path[fill="currentColor"]):has(+ [data-workpai-voice-start]) {
+      display: none;
+
+      & + [data-workpai-voice-start] {
+        display: var(--workpai-voice-start-display, grid);
+      }
+    }
+  }
+
+  &[data-workpai-voice-active] {
+    [data-workpai-send]:disabled[aria-busy="false"]:has(> svg > path[fill="currentColor"]):has(+ [data-workpai-voice-start]) {
+      background: var(--dsw-alias-interactive-bg-hover-solid);
+      color: var(--dsw-alias-label-tertiary);
+      opacity: 1;
+    }
+  }
+}
+
+/* DSH gives the continuable worker a separate Stop and Send. While Send is idle,
+   the native Stop alone takes the position normally used by the voice button. */
+[data-native-worker-session] [data-composer-card]:has(button:not([aria-busy], [aria-haspopup]) > svg > rect) {
+  --workpai-voice-start-display: none;
+
+  [data-workpai-send]:disabled[aria-busy="false"]:has(> svg > path[fill="currentColor"]) {
+    display: none;
+  }
+}
+
+/* The glow follows the input card while its voice window is open. */
+:root:not([data-screen-voice-native])
+  [data-slot="conversation.composer.bar"] [data-composer-card][data-workpai-voice-active]::before {
+  content: '';
+  position: absolute;
+  inset: auto 0 -7px;
+  block-size: min(100%, 32px);
+  border-radius: inherit;
+  corner-shape: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse at center bottom, #ffb681b0, transparent 74%) -12% 100% / 36% var(--voice-glow-height, 50%) no-repeat,
+    radial-gradient(ellipse at center bottom, #78d7ffe0, transparent 73%) 14% 100% / 47% var(--voice-glow-height, 50%) no-repeat,
+    radial-gradient(ellipse at center bottom, #a98cfff0, transparent 75%) 58% 100% / 50% var(--voice-glow-height, 50%) no-repeat,
+    radial-gradient(ellipse at center bottom, #ff98cbe0, transparent 73%) 85% 100% / 45% var(--voice-glow-height, 50%) no-repeat,
+    radial-gradient(ellipse at center bottom, #ffc38cac, transparent 73%) 112% 100% / 37% var(--voice-glow-height, 50%) no-repeat;
+  filter: blur(4px);
+  opacity: 0.68;
+  animation: workpai-voice-swell 1.85s ease-in-out infinite alternate,
+    workpai-voice-drift 3.7s ease-in-out infinite alternate;
+}
+
+@property --voice-glow-height {
+  syntax: '<percentage>';
+  inherits: false;
+  initial-value: 50%;
+}
+
+@keyframes workpai-voice-swell {
+  0%, 100% { --voice-glow-height: 39%; opacity: 0.52; }
+  21% { --voice-glow-height: 81%; opacity: 0.92; }
+  39% { --voice-glow-height: 48%; opacity: 0.68; }
+  58% { --voice-glow-height: 94%; opacity: 0.96; }
+  76% { --voice-glow-height: 59%; opacity: 0.76; }
+  89% { --voice-glow-height: 77%; opacity: 0.89; }
+}
+
+@keyframes workpai-voice-drift {
+  to { background-position: 8% 100%, 31% 100%, 42% 100%, 69% 100%, 102% 100%; }
+}
+
+@keyframes workpai-voice-fade {
+  from { opacity: 0.44; }
+  to { opacity: 0.96; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-screen-voice-native])
+    [data-slot="conversation.composer.bar"] [data-composer-card][data-workpai-voice-active]::before {
+    --voice-glow-height: 64%;
+    animation: workpai-voice-fade 800ms ease-in-out infinite alternate;
+  }
+}
+
+[data-composer-card] button[data-workpai-voice-start] {
+  background: var(--dsw-specific-selector);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-border-l2) 40%, transparent);
+  color: var(--dsw-alias-label-primary);
+}
+
+@media (hover: hover) {
+  [data-composer-card] button[data-workpai-voice-start]:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover-solid);
+  }
+}
+
+
+.workpai-voice-wave {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.workpai-voice-wave > i {
+  inline-size: 2px;
+  block-size: 12px;
+  border-radius: 1px;
+  background: currentColor;
+}
+
+.workpai-voice-wave > :is(:first-child, :last-child) {
+  block-size: 6px;
+}
+
+.workpai-voice-wave > :nth-child(3) {
+  block-size: 18px;
+}

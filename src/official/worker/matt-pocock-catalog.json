@@ -1,0 +1,207 @@
+{
+  "repository": "mattpocock/skills",
+  "revision": "fe3b143d813e0d9f0b22531e4e4c5f239745d643",
+  "sha256": "ce529bbc540e47aa9dc8d8601cb1409f93cf42c2a2cdcfdc29d62f3ae07bc2df",
+  "skills": [
+    {
+      "id": "ask-matt",
+      "group": "engineering",
+      "description": "Ask which skill or flow fits your situation. A router over the skills in this repo."
+    },
+    {
+      "id": "code-review",
+      "group": "engineering",
+      "description": "Review the changes since a fixed point (commit, branch, tag, or merge-base) along two axes: Standards (does the code follow this repo's documented coding standards?) and Spec (does the code match what the originating issue/spec asked for?). Runs both reviews in parallel sub-agents and reports them side by side. Use when the user wants to review a branch, a PR, work-in-progress changes, or asks to \"review since X\"."
+    },
+    {
+      "id": "codebase-design",
+      "group": "engineering",
+      "description": "Shared vocabulary for designing deep modules. Use when the user wants to design or improve a module's interface, find deepening opportunities, decide where a seam goes, make code more testable or AI-navigable, or when another skill needs the deep-module vocabulary."
+    },
+    {
+      "id": "diagnosing-bugs",
+      "group": "engineering",
+      "description": "Diagnosis loop for hard bugs and performance regressions. Use when the user says \"diagnose\"/\"debug this\", or reports something broken/throwing/failing/slow."
+    },
+    {
+      "id": "domain-modeling",
+      "group": "engineering",
+      "description": "Build and sharpen a project's domain model. Use when discussing codebase terminology, writing or editing a GLOSSARY.md, or recording or editing an ADR."
+    },
+    {
+      "id": "grill-with-docs",
+      "group": "engineering",
+      "description": "A relentless interview to sharpen a plan or design, which also creates docs (ADR's and glossary) as we go."
+    },
+    {
+      "id": "implement-spec",
+      "group": "engineering",
+      "description": "Implement the result of /to-spec and /to-tickets in code."
+    },
+    {
+      "id": "implement",
+      "group": "engineering",
+      "description": "Implement a piece of work based on a spec or set of tickets."
+    },
+    {
+      "id": "improve-codebase-architecture",
+      "group": "engineering",
+      "description": "Scan a codebase for deepening opportunities, present them as a visual HTML report, then grill through whichever one you pick."
+    },
+    {
+      "id": "pr",
+      "group": "engineering",
+      "description": "Use when writing a PR body."
+    },
+    {
+      "id": "prototype",
+      "group": "engineering",
+      "description": "Build a throwaway prototype to answer a design question. Use when the user wants to sanity-check whether a state model or logic feels right, or explore what a UI should look like."
+    },
+    {
+      "id": "research",
+      "group": "engineering",
+      "description": "Investigate a question against high-trust primary sources and capture the findings as a Markdown file in the repo. Use when the user wants a topic researched, docs or API facts gathered, or reading legwork delegated to a background agent."
+    },
+    {
+      "id": "retro",
+      "group": "engineering",
+      "description": "Conduct a retrospective on a coding session."
+    },
+    {
+      "id": "setup-matt-pocock-skills",
+      "group": "engineering",
+      "description": "Configure this repo for the engineering skills: set up its issue tracker, triage label vocabulary, and domain doc layout. Run once before first use of the other engineering skills."
+    },
+    {
+      "id": "tdd",
+      "group": "engineering",
+      "description": "Test-driven development. Use when the user wants to build features or fix bugs test-first, mentions \"red-green-refactor\", or wants integration tests."
+    },
+    {
+      "id": "to-spec",
+      "group": "engineering",
+      "description": "Turn the current conversation into a spec and publish it to the project issue tracker: no interview, just synthesis of what you've already discussed."
+    },
+    {
+      "id": "to-tickets",
+      "group": "engineering",
+      "description": "Break a plan, spec, or the current conversation into a set of tracer-bullet tickets, each declaring its blocking edges, published to the configured tracker (edges as text in one file per ticket locally, or native blocking links on a real tracker)."
+    },
+    {
+      "id": "triage",
+      "group": "engineering",
+      "description": "Move issues and external PRs through a state machine of triage roles, categorise, verify, grill if needed, and write agent-ready briefs."
+    },
+    {
+      "id": "wayfinder",
+      "group": "engineering",
+      "description": "Plan a huge chunk of work (more than one agent session can hold) as a shared map of decision tickets on your issue tracker, and resolve them one at a time until the way to the destination is clear."
+    },
+    {
+      "id": "wizard",
+      "group": "engineering",
+      "description": "Generate an interactive bash wizard that walks a human through steps only they can perform. Use when provisioning infrastructure, setting up credentials or CI secrets, walking an unfamiliar third-party dashboard, or running a one-off migration or cutover. Don't invoke this for steps the agent can perform itself."
+    },
+    {
+      "id": "chief-of-staff",
+      "group": "in-progress",
+      "description": "Delegate the work to fresh subagents and remember what it taught you in a dated wiki, so the next session picks up the thread."
+    },
+    {
+      "id": "claude-handoff",
+      "group": "in-progress",
+      "description": "Hand the current conversation off to a fresh background agent that picks up the work immediately."
+    },
+    {
+      "id": "loop-me",
+      "group": "in-progress",
+      "description": "Grill me about specs for the workflows I want to build, within this workspace."
+    },
+    {
+      "id": "perfect-docs",
+      "group": "in-progress",
+      "description": "The target state for a library's documentation site: quick starts, Learn, Guides and Reference, one home per fact, concepts taught in learning-graph order, every code example checked against the source, every export covered, rigorous cross-links, redirects for every moved URL. Use when writing, restructuring or auditing a docs site, deciding where a piece of documentation belongs, or adding a check that keeps docs true to the code."
+    },
+    {
+      "id": "setup-ts-deep-modules",
+      "group": "in-progress",
+      "description": "Wire dependency-cruiser into a TypeScript repo so each package is a deep module, with implementation hidden in subfolders and reachable only through its entry-point files. User-invoked."
+    },
+    {
+      "id": "software-factory",
+      "group": "in-progress",
+      "description": "Shared language for designing a software factory: the tasks it runs and the services it plugs into."
+    },
+    {
+      "id": "writing-beats",
+      "group": "in-progress",
+      "description": "Writing, exploit; assemble raw material into a journey of beats, grounding each term before a beat leans on it."
+    },
+    {
+      "id": "writing-fragments",
+      "group": "in-progress",
+      "description": "Writing, explore: mine raw fragments, no structure yet."
+    },
+    {
+      "id": "writing-shape",
+      "group": "in-progress",
+      "description": "Writing, exploit: shape raw material into an article, paragraph by paragraph."
+    },
+    {
+      "id": "git-guardrails-claude-code",
+      "group": "misc",
+      "description": "Set up Claude Code hooks to block dangerous git commands (push, reset --hard, clean, branch -D, etc.) before they execute. Use when user wants to prevent destructive git operations, add git safety hooks, or block git push/reset in Claude Code."
+    },
+    {
+      "id": "migrate-to-shoehorn",
+      "group": "misc",
+      "description": "Migrate test files from `as` type assertions to @total-typescript/shoehorn. Use when user mentions shoehorn, wants to replace `as` in tests, or needs partial test data."
+    },
+    {
+      "id": "scaffold-exercises",
+      "group": "misc",
+      "description": "Create exercise directory structures with sections, problems, solutions, and explainers that pass linting. Use when user wants to scaffold exercises, create exercise stubs, or set up a new course section."
+    },
+    {
+      "id": "setup-pre-commit",
+      "group": "misc",
+      "description": "Set up Husky pre-commit hooks with lint-staged (Prettier), type checking, and tests in the current repo. Use when user wants to add pre-commit hooks, set up Husky, configure lint-staged, or add commit-time formatting/typechecking/testing."
+    },
+    {
+      "id": "grill-me",
+      "group": "productivity",
+      "description": "A relentless interview to sharpen a plan or design."
+    },
+    {
+      "id": "grilling",
+      "group": "productivity",
+      "description": "Grill the user relentlessly about a plan, decision, or idea. Use when the user wants to stress-test their thinking, or uses any 'grill' trigger phrases."
+    },
+    {
+      "id": "handoff",
+      "group": "productivity",
+      "description": "Compact the current conversation into a handoff document for another agent to pick up."
+    },
+    {
+      "id": "teach",
+      "group": "productivity",
+      "description": "Teach the user a new skill or concept, within this workspace."
+    },
+    {
+      "id": "to-questionnaire",
+      "group": "productivity",
+      "description": "Turn a decision you can't fully answer into a questionnaire for someone else to fill in."
+    },
+    {
+      "id": "wait-what",
+      "group": "productivity",
+      "description": "Stop. That last message did not land: re-pitch it."
+    },
+    {
+      "id": "writing-for-agents",
+      "group": "productivity",
+      "description": "Writing documents for agents. Use when creating or editing skills, or modifying AGENTS.md or CLAUDE.md."
+    }
+  ]
+}

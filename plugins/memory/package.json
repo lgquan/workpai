@@ -1,0 +1,9 @@
+{
+  "name": "memory",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.mjs",
+    "./cordis": "./cordis.mjs"
+  }
+}

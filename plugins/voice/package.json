@@ -1,0 +1,92 @@
+{
+  "name": "voice",
+  "version": "0.6.0",
+  "description": "WorkPai 桌面实时语音通话，使用 Qwen Audio 3.1 Realtime Flash、DSH Agent 和按轮次屏幕共享。",
+  "private": true,
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./desktop-entry": {
+      "types": "./lib/desktop-entry.d.ts",
+      "default": "./lib/desktop-entry.js"
+    },
+    "./client": "./lib/client.js",
+    "./binaries": "./lib/binaries.js",
+    "./capture": {
+      "types": "./lib/capture.d.ts",
+      "default": "./lib/capture.js"
+    },
+    "./voice-runtime": {
+      "types": "./lib/voice-runtime.d.ts",
+      "default": "./lib/voice-runtime.js"
+    },
+    "./voice-bailian": {
+      "types": "./lib/voice-bailian.d.ts",
+      "default": "./lib/voice-bailian.js"
+    },
+    "./voice-web": {
+      "types": "./lib/voice-web.d.ts",
+      "default": "./lib/voice-web.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ],
+      "platform": "web"
+    }
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0",
+    "electron": "45.5.0",
+    "onnxruntime-node": "1.24.3",
+    "ws": "8.23.1"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/build-client.mjs",
+    "typecheck": "tsc -p tsconfig.type-tests.json",
+    "test": "npm run build && node --test test/*.test.js",
+    "check": "npm run typecheck && npm test"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "4.1.0",
+    "@deepseek-ai/dsh-credentials": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-session": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    }
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "20.19.43",
+    "@types/react": "19.3.0",
+    "@types/ws": "8.18.2",
+    "typescript": "5.9.3"
+  },
+  "types": "./lib/index.d.ts"
+}

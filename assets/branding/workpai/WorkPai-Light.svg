@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1608" height="432" viewBox="0 -14 536 144">
+<title>WorkPai Light</title>
+<g transform="translate(-1 -26.34) scale(1.35)">
+<path d="M61 84C61 71 64 54 73 48C82 39 94 44 94 55C94 69 79 83 61 84Z" fill="#141414"/>
+<path d="M74 58.5L83.8 68.3 M76.2 51.4L88 63.2 M85.8 51.4L74 63.2 M89 57.5L78.1 68.4" fill="none" stroke="#FFFEFC" stroke-width="2.55" stroke-linecap="round"/>
+<circle cx="19" cy="24" r="8.5" fill="#141414"/>
+<circle cx="59" cy="24" r="8.5" fill="#141414"/>
+<circle cx="19" cy="24" r="4.4" fill="#FFFEFC"/>
+<circle cx="59" cy="24" r="4.4" fill="#FFFEFC"/>
+<path d="M10 86C9.7 78 10.6 73 14 66C5 60 4 51 10 40C14 24 25 17 39 17C53 17 64 24 68 40C74 51 73 60 64 66C67.4 73 68.3 78 68 86" fill="#FFFEFC" stroke="#141414" stroke-linecap="round" stroke-linejoin="round" stroke-width="4.8"/>
+<circle cx="22.8" cy="42" r="3.2" fill="#141414"/>
+<circle cx="55.2" cy="42" r="3.2" fill="#141414"/>
+<path fill="#141414" d="M39 43C43.5 43 46.8 43.4 46.8 46C46.8 48.7 41.2 52 39 52C36.8 52 31.2 48.7 31.2 46C31.2 43.4 34.5 43 39 43Z"/>
+<path d="M39 50V52C39 58 30 60 26.5 55M39 52C39 58 48 60 51.5 55" stroke="#141414" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</g>
+<g transform="translate(148 23)">
+<g fill="#141414" fill-rule="evenodd">
+<path transform="translate(0 0)" d="M0 0H14.4L26.8 51.5L40.8 0H53L67 51.5L79.5 0H93.4L74.9 70H60L46.7 21L33.4 70H18.7Z"/>
+
+<path transform="translate(93.2 0)" d="M27.3 16.4C11.6 16.4 0 27.4 0 43.8C0 60.3 11.6 71.3 27.3 71.3C43 71.3 54.6 60.3 54.6 43.8C54.6 27.4 43 16.4 27.3 16.4ZM27.3 27.9C35.6 27.9 41.2 34.2 41.2 43.8C41.2 53.5 35.6 59.8 27.3 59.8C19 59.8 13.4 53.5 13.4 43.8C13.4 34.2 19 27.9 27.3 27.9Z"/>
+
+<path transform="translate(155 0)" d="M0 17.7H12.85V27.1C15.9 19.7 21.9 16.8 29.4 16.8H32V30H28.3C19.3 30 13.3 34.4 13.3 44.3V70H0Z"/>
+
+<path transform="translate(193.7 0)" d="M0 -1H13.25V40L33.1 17.7H49.3L28.8 39.8L50.2 70H34.3L19.65 48.8L13.25 55.5V70H0Z"/>
+
+<path transform="translate(250 0)" d="M0 0H27.4C44.3 0 54.3 9.4 54.3 24.25C54.3 39 44.3 48.6 27.4 48.6H14V70H0ZM14 11.95V36.65H26.65C35.55 36.65 40 32.2 40 24.25C40 16.55 35.55 11.95 26.65 11.95Z"/>
+
+<path transform="translate(306 0)" d="M23.95 16.4C32.15 16.4 37.15 19.8 40.7 24.85V17.7H53.8V70H40.7V62.75C37.35 67.75 31.95 71.3 23.95 71.3C10.6 71.3 0 60.7 0 43.8C0 27.1 10.6 16.4 23.95 16.4ZM27.1 28C19.1 28 13.5 34.3 13.5 43.8C13.5 53.5 19.1 59.7 27.1 59.7C34.9 59.7 40.9 53.5 40.9 43.8C40.9 34.3 34.9 28 27.1 28Z"/>
+
+<path transform="translate(370 0)" d="M0 17.7H13.3V70H0Z"/>
+
+<circle cx="376.65" cy="1.8" r="7.55"/>
+
+</g>
+</g>
+</svg>

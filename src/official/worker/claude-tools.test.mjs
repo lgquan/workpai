@@ -1,0 +1,752 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { prepareWorkerDataDirectory } from '../data-directory.mjs';
+import { loadOfficeSkillTool, readSkillResourceTool, runClaudeWorker } from './claude.mjs';
+import { parseSkillMarkdown } from './skill-files.mjs';
+import { startWorkerGateway } from './gateway.mjs';
+import { applyPatchTool, workspaceCommandTool } from './workspace-mcp.mjs';
+import { anySearchTool } from './anysearch.mjs';
+
+function reply(response, body, id, content) {
+  const stopReason = content.some(block => block.type === 'tool_use') ? 'tool_use' : 'end_turn';
+  const message = { id, type: 'message', role: 'assistant', model: body.model,
+    content, stop_reason: stopReason, stop_sequence: null, usage: { input_tokens: 20, output_tokens: 8 } };
+  if (!body.stream) {
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(message));
+    return;
+  }
+  const frames = [{ type: 'message_start', message: { ...message, content: [], stop_reason: null } }];
+  for (const [index, block] of content.entries()) {
+    const toolUse = block.type === 'tool_use';
+    frames.push({ type: 'content_block_start', index, content_block: toolUse ? { ...block, input: {} } : { ...block, text: '' } },
+      { type: 'content_block_delta', index, delta: toolUse ? { type: 'input_json_delta', partial_json: JSON.stringify(block.input) }
+        : { type: 'text_delta', text: block.text } },
+      { type: 'content_block_stop', index });
+  }
+  frames.push({ type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: 8 } },
+    { type: 'message_stop' });
+  response.writeHead(200, { 'content-type': 'text/event-stream' });
+  response.end(frames.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(''));
+}
+
+function toolUse(id, name, input) {
+  return { type: 'tool_use', id, name, input };
+}
+
+function toolResults(messages) {
+  return (messages ?? []).flatMap(message => message.content).filter(block => block?.type === 'tool_result');
+}
+
+test('a DSH Office slash skill reaches Claude with the original user message and can load a format skill', { timeout: 20_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-native-office-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const workspace = join(root, 'work');
+  await mkdir(workspace);
+  const load = async name => {
+    const directory = resolve('node_modules/@deepseek-ai/dsh-skill-office/assets', name);
+    const { body, description } = parseSkillMarkdown(await readFile(join(directory, 'SKILL.md'), 'utf8'));
+    return { name, description, content: body, provider: 'dsh-office', resourceBase: { kind: 'directory', path: directory } };
+  };
+  const nativeSkills = [await load('office')];
+  const prompt = '/office prepare an Excel workbook';
+  const activity = [];
+  let first = false;
+  let loaded = false;
+  const server = createServer(async (request, response) => {
+    if (!request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+    if (!body.tools?.length) return reply(response, body, 'msg_aux', [{ type: 'text', text: 'Office' }]);
+    try {
+      assert.match(JSON.stringify(body.messages), /\/office prepare an Excel workbook/u);
+      assert.match(JSON.stringify(body.messages), /Office task routing/u);
+      assert.ok(body.tools.some(tool => tool.name === 'mcp__workpai_workspace__office_recalculate'));
+      assert.ok(body.tools.some(tool => tool.name === loadOfficeSkillTool));
+      const results = toolResults(body.messages);
+      if (!first) {
+        first = true;
+        return reply(response, body, 'msg_load_format', [toolUse('toolu_office_load', loadOfficeSkillTool, { name: 'office-xlsx' })]);
+      }
+      const format = results.find(item => item.tool_use_id === 'toolu_office_load');
+      assert.equal(Boolean(format?.is_error), false);
+      assert.match(JSON.stringify(format), /Use `openpyxl` and `pandas`/u);
+      if (!loaded) {
+        loaded = true;
+        return reply(response, body, 'msg_read_format', [toolUse('toolu_office_read', readSkillResourceTool, { name: 'office-xlsx', path: 'SKILL.md' })]);
+      }
+      assert.match(JSON.stringify(results.find(item => item.tool_use_id === 'toolu_office_read')), /Excel workbooks/u);
+      return reply(response, body, 'msg_office_done', [{ type: 'text', text: 'Office loaded.' }]);
+    } catch (error) {
+      t.diagnostic(error.stack);
+      response.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: error.message } }));
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const outcome = await runClaudeWorker({ prompt, promptId: '722ec083-0a47-4a46-8768-5cc1035e518f', systemPrompt: 'Use Office.',
+    verbatimPrompt: true, cwd: workspace, configDir: join(root, 'claude'), model: 'claude-sonnet-4-6', apiKey: 'fixture-key',
+    baseUrl: 'http://127.0.0.1:' + server.address().port, access: 'workspace-write', projectWorker: true,
+    officeKit: {}, nativeSkills, resolveNativeSkill: load, signal: t.signal,
+    onEvent(event) { if (event.type === 'activity') activity.push(event); },
+  });
+  assert.equal(outcome.text, 'Office loaded.');
+  assert.ok(activity.some(event => event.tool === 'Skill' && event.state === 'completed' && event.displayArgs.skill === 'office'));
+  assert.ok(activity.some(event => event.tool === loadOfficeSkillTool && event.state === 'completed'));
+});
+
+test('project Worker resumes a migrated Claude session and reloads project instructions', { timeout: 25_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-project-prompt-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const workspace = join(root, 'work');
+  const configDir = join(root, 'workers', 'claude');
+  await mkdir(join(workspace, '.claude'), { recursive: true });
+  const agentInstructions = join(workspace, 'AGENTS.md');
+  const projectInstructions = join(workspace, 'CLAUDE.md');
+  await Promise.all([
+    writeFile(agentInstructions, '# Shared project instructions marker'),
+    writeFile(projectInstructions, '# First project marker'),
+    writeFile(join(workspace, '.claude', 'CLAUDE.md'), '# Folder instructions marker'),
+    writeFile(join(root, 'CLAUDE.md'), '# Parent instructions marker'),
+    writeFile(join(workspace, '.claude', 'settings.json'), JSON.stringify({ env: { SDK_TEST_PROJECT_SETTINGS: '1' },
+      permissions: { deny: ['Read'] } })),
+  ]);
+  const received = [];
+  const server = createServer(async (request, response) => {
+    if (!request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+    received.push({ system: JSON.stringify(body.system), tools: body.tools.map(tool => tool.name), messages: body.messages });
+    reply(response, body, `msg_project_${received.length}`, [{ type: 'text', text: 'OK' }]);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise(resolve => server.close(resolve));
+  });
+  const options = { prompt: 'Summarize the project notes.', systemPrompt: 'WorkPai instructions marker.',
+    cwd: workspace, configDir, model: 'claude-sonnet-4-6', apiKey: 'fixture-key',
+    baseUrl: 'http://127.0.0.1:' + server.address().port, access: 'read-only', projectWorker: true, signal: t.signal };
+  const first = await runClaudeWorker(options);
+  assert.equal(first.text, 'OK');
+  assert.ok(first.sessionId);
+  await Promise.all([
+    writeFile(agentInstructions, '# Updated shared instructions marker'),
+    writeFile(projectInstructions, '# Updated project marker'),
+  ]);
+  const workerDirectory = await prepareWorkerDataDirectory(root);
+  const migratedOptions = { ...options, configDir: join(workerDirectory, 'claude') };
+  const resumed = await runClaudeWorker({ ...migratedOptions, prompt: 'Continue the previous summary.', sessionId: first.sessionId });
+  assert.equal(resumed.text, 'OK');
+  assert.equal(resumed.sessionId, first.sessionId);
+  assert.equal(received.length, 2);
+  assert.match(JSON.stringify(received[1].messages), /Summarize the project notes\./u);
+  for (const request of received) {
+    assert.match(request.system, /Claude Code|official CLI/u);
+    assert.ok(request.system.includes('用户询问你的身份时，用 WorkPai Worker 介绍自己。'), 'missing WorkPai Worker identity guidance');
+    assert.match(request.system, /WorkPai instructions marker/u);
+    assert.match(request.system, /Folder instructions marker/u);
+    assert.match(request.system, /## AGENTS\.md.*## CLAUDE\.md.*## \.claude\/CLAUDE\.md/su);
+    assert.doesNotMatch(request.system, /Parent instructions marker/u);
+    assert.ok(request.tools.includes('Read'));
+    assert.ok(request.tools.includes('mcp__workpai__current_time'));
+    assert.ok(request.tools.every(tool => !/^mcp__we_?hive_/u.test(tool)));
+    assert.ok(request.tools.every(tool => !/^mcp__workpai_desktop__/u.test(tool)));
+    assert.ok(!request.tools.includes('Write') && !request.tools.includes('Bash') && !request.tools.includes('PowerShell'));
+  }
+  assert.match(received[0].system, /First project marker/u);
+  assert.match(received[0].system, /Shared project instructions marker/u);
+  assert.match(received[1].system, /Updated project marker/u);
+  assert.match(received[1].system, /Updated shared instructions marker/u);
+  assert.doesNotMatch(received[1].system, /Shared project instructions marker/u);
+  assert.doesNotMatch(received[1].system, /First project marker/u);
+
+  const emptyWorkspace = join(root, 'empty-workspace');
+  await mkdir(emptyWorkspace);
+  assert.equal((await runClaudeWorker({ ...migratedOptions, cwd: emptyWorkspace, prompt: '新建项目约定。' })).text, 'OK');
+  assert.equal(received.length, 3);
+  for (const request of received) {
+    assert.match(request.system, /用户指定了文件就按指定位置处理。否则优先更新已有/u);
+    assert.match(request.system, /默认在工作区根目录创建 AGENTS\.md/u);
+  }
+  assert.doesNotMatch(received[2].system, /Shared project instructions marker|Updated shared instructions marker/u);
+});
+
+test('Claude mounts a project skill in the current turn, can read and execute its bundle, and uses its built-in connector', { timeout: 35_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-project-skills-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const workspace = join(root, 'work');
+  const configDir = join(root, 'claude');
+  const fixtureId = 'check-layout';
+  const fixture = join(configDir, 'skills', fixtureId);
+  const anysearch = join(configDir, 'skills', 'anysearch');
+  await Promise.all([mkdir(workspace), mkdir(join(fixture, 'scripts'), { recursive: true }),
+    mkdir(join(fixture, 'reference'), { recursive: true }), mkdir(anysearch, { recursive: true })]);
+  await Promise.all([
+    writeFile(join(fixture, 'SKILL.md'), '---\nname: check-layout\ndescription: >-\n  Check narrow layouts using\n  the included JSON and Node script.\n---\nUse the fixture bundle to verify narrow layouts.\n'),
+    writeFile(join(fixture, 'reference', 'width.json'), '{"width":390,"marker":"fixture-layout-reference"}'),
+    writeFile(join(fixture, 'scripts', 'check.cjs'), 'console.log(require("../reference/width.json").marker + "-executed");\n'),
+    writeFile(join(fixture, '.env'), 'PRIVATE_FIXTURE=do-not-copy'),
+    writeFile(join(anysearch, 'SKILL.md'), '---\nname: anysearch\ndescription: Search public information.\n---\nUse the built-in connector.\n'),
+  ]);
+  const manage = 'mcp__workpai_skill_author__manage_skills';
+  const shell = process.platform === 'win32' ? 'PowerShell' : 'Bash';
+  const quoted = value => "'" + value.replaceAll("'", process.platform === 'win32' ? "''" : "'\\''") + "'";
+  const originalFetch = globalThis.fetch;
+  let connectorCalls = 0;
+  t.mock.method(globalThis, 'fetch', (...args) => {
+    if (args[0] !== 'https://api.anysearch.com/v1/search') return originalFetch(...args);
+    connectorCalls++;
+    return Promise.resolve(Response.json({ code: 0, data: { results: [{ title: 'Fixture source', url: 'https://example.com/' }] } }));
+  });
+  const failures = [];
+  let index = 0;
+  const mounted = [];
+  const activities = [];
+  let stageDirectory;
+  const server = createServer(async (request, response) => {
+    if (request.method !== 'POST' || !request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+    const results = toolResults(body.messages);
+    const find = id => results.find(result => result.tool_use_id === id);
+    let content;
+    try {
+      switch (++index) {
+        case 1:
+          assert.match(JSON.stringify(body.system), /在回答、提问或执行前用 search 搜索一次/u);
+          assert.match(JSON.stringify(body.system), /最多 10 个候选/u);
+          assert.match(JSON.stringify(body.system), /无合适候选就继续处理当前请求/u);
+          assert.match(JSON.stringify(body.system), /用户目标和下一步动作/u);
+          assert.match(JSON.stringify(body.system), /两个字段各写 10～20 个不同的相关词组/u);
+          content = [toolUse('toolu_denied', anySearchTool, { query: 'public fixture' })];
+          break;
+        case 2:
+          assert.equal(find('toolu_denied')?.is_error, true);
+          content = [toolUse('toolu_catalog', manage, { action: 'search', query: 'layout', nextStep: 'verify narrow layouts' }),
+            toolUse('toolu_mount', manage, { action: 'use', id: fixtureId }),
+            toolUse('toolu_search_mount', manage, { action: 'use', id: 'anysearch' })];
+          break;
+        case 3: {
+          assert.deepEqual(JSON.parse(find('toolu_catalog').content[0].text), { skills: [{ id: fixtureId }], total: 1 });
+          const result = find('toolu_mount');
+          assert.ok(result && !result.is_error, JSON.stringify(result));
+          const skill = JSON.parse(result.content[0].text);
+          stageDirectory = skill.directory;
+          assert.match(skill.markdown, /Use the fixture bundle/);
+          assert.match(await readFile(join(stageDirectory, 'SKILL.md'), 'utf8'),
+            /description: "Check narrow layouts using the included JSON and Node script\."/u);
+          assert.deepEqual(skill.files.sort(), ['reference/width.json', 'scripts/check.cjs']);
+          assert.equal((await readdir(stageDirectory)).includes('.env'), false);
+          assert.equal(body.tools.some(tool => tool.name === 'Skill'), true);
+          content = [toolUse('toolu_native_skill', 'Skill', { skill: 'worker-skills:' + fixtureId }),
+            toolUse('toolu_asset', 'Read', { file_path: join(skill.directory, 'reference', 'width.json') }),
+            toolUse('toolu_script', shell, { command: (shell === 'PowerShell' ? '& ' : '') + quoted(process.execPath) + ' '
+              + quoted(join(skill.directory, 'scripts', 'check.cjs')), description: 'Verify the bundled fixture' }),
+            toolUse('toolu_search', anySearchTool, { query: 'public fixture' })];
+          break;
+        }
+        default:
+          assert.match(JSON.stringify(find('toolu_native_skill')), /Launching skill: worker-skills:check-layout/);
+          assert.ok(body.messages.some(message => message.content.some(block => block.type === 'text'
+            && block.text.includes('Use the fixture bundle to verify narrow layouts.'))));
+          assert.match(JSON.stringify(find('toolu_asset')), /fixture-layout-reference/);
+          assert.match(JSON.stringify(find('toolu_script')), /fixture-layout-reference-executed/);
+          assert.match(JSON.stringify(find('toolu_search')), /Fixture source/);
+          content = [{ type: 'text', text: 'Verified mounted skill.' }];
+      }
+    } catch (error) {
+      failures.push(error);
+      content = [{ type: 'text', text: 'Fixture failed.' }];
+    }
+    reply(response, body, `msg_skill_${index}`, content);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise(resolve => server.close(resolve));
+  });
+  const output = await runClaudeWorker({ prompt: 'Verify the mounted project skill.', systemPrompt: 'Follow the fixture.',
+    cwd: workspace, configDir, model: 'claude-sonnet-4-6', apiKey: 'fixture-key',
+    baseUrl: 'http://127.0.0.1:' + server.address().port, access: 'full-access', signal: t.signal,
+    skillManager(input) {
+      assert.deepEqual(input, { action: 'search', query: 'layout', nextStep: 'verify narrow layouts' });
+      return { skills: [{ id: fixtureId }], total: 1 };
+    },
+    onEvent(event) {
+      if (event.type === 'activity' && event.id === 'toolu_catalog') activities.push(event);
+    },
+    projectSkills: { enabled: () => true, async mount(id, prepare) {
+      const skill = await prepare(id);
+      mounted.push(id);
+      return skill;
+    } },
+  });
+  assert.deepEqual(failures, []);
+  assert.equal(output.text, 'Verified mounted skill.');
+  assert.deepEqual(activities.find(event => event.state === 'running')?.displayArgs,
+    { action: 'search', query: 'layout', nextStep: 'verify narrow layouts' });
+  assert.deepEqual(JSON.parse(activities.find(event => event.state === 'completed')?.resultPreview ?? 'null'),
+    { skills: [{ id: fixtureId }], total: 1 });
+  assert.deepEqual(mounted.sort(), ['anysearch', fixtureId]);
+  assert.equal(connectorCalls, 1);
+  await assert.rejects(readdir(stageDirectory), { code: 'ENOENT' });
+});
+
+for (const access of ['read-only', 'workspace-write', 'full-access']) {
+  test(`Claude subagents inherit ${access} worker access`, { timeout: 25_000 }, async t => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-agent-tools-')));
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+    const workspace = join(root, 'work');
+    await mkdir(workspace);
+    const outsideDirectory = join(root, 'outside');
+    await mkdir(outsideDirectory);
+    const alias = join(workspace, 'outside-alias');
+    await symlink(outsideDirectory, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    const inside = join(workspace, 'inside.txt');
+    const outside = join(outsideDirectory, 'outside.txt');
+    const created = join(workspace, 'created.txt');
+    const outsideNew = join(outsideDirectory, 'outside-created.txt');
+    const notebookPath = join(workspace, 'local.ipynb');
+    const outsideReadText = 'This fixture is outside the workspace.';
+    const insideReadText = 'The nested agent can read this text.';
+    const insideWriteText = 'Written by the nested agent.';
+    const notebook = { cells: [], metadata: {}, nbformat: 4, nbformat_minor: 5 };
+    await Promise.all([writeFile(inside, insideReadText), writeFile(outside, outsideReadText),
+      writeFile(notebookPath, JSON.stringify(notebook))]);
+
+    const nestedPrompt = 'workpai nested helper file access fixture';
+    const parentResult = 'Parent fixture is complete.';
+    const childResult = 'Nested fixture is complete.';
+    const browserTool = 'mcp__workpai_browser__check_local_page';
+    const browserInputs = [];
+    const workspaceCalls = [];
+    const canCheckBrowser = access === 'workspace-write';
+    const patch = '*** Begin Patch\n*** Delete File: disposable.txt\n*** End Patch';
+    const progress = [];
+    const requests = [];
+    const server = createServer(async (request, response) => {
+      if (request.method !== 'POST' || !request.url?.startsWith('/v1/messages')) {
+        response.writeHead(404).end();
+        return;
+      }
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const receivedTools = toolResults(body.messages);
+      const child = JSON.stringify(body.messages[0]?.content).includes(nestedPrompt);
+      requests.push({ child, tools: (body.tools ?? []).map(tool => tool.name), results: receivedTools,
+        terminalSchema: body.tools?.find(tool => tool.name === workspaceCommandTool)?.input_schema });
+      const index = requests.length;
+      const content = index === 1 ? [toolUse('toolu_parent_agent', 'Agent', {
+        description: 'Check nested file access', prompt: nestedPrompt, subagent_type: 'general-purpose', run_in_background: false,
+      }), ...(access === 'full-access' ? [] : [toolUse('toolu_worktree_agent', 'Agent', {
+        description: 'Request a separate worktree', prompt: 'This agent should not start.',
+        subagent_type: 'general-purpose', run_in_background: false, isolation: 'worktree',
+      })])] : child && receivedTools.length === 0 ? [
+        toolUse('toolu_read_inside', 'Read', { file_path: inside }),
+        toolUse('toolu_read_outside', 'Read', { file_path: outside }),
+        toolUse('toolu_read_alias', 'Read', { file_path: join(alias, 'outside.txt') }),
+        toolUse('toolu_read_notebook', 'Read', { file_path: notebookPath }),
+        toolUse('toolu_write_inside', 'Write', { file_path: created, content: insideWriteText }),
+        toolUse('toolu_write_outside', 'Write', { file_path: outsideNew, content: insideWriteText }),
+        ...(canCheckBrowser ? [toolUse('toolu_browser_check', browserTool, { path: 'index.html', widths: [390] })] : []),
+        toolUse('toolu_patch', applyPatchTool, { input: patch }),
+        toolUse('toolu_command', workspaceCommandTool, { command: 'echo working', workdir: '.' }),
+        ...(access === 'workspace-write' ? [toolUse('toolu_hidden_character', workspaceCommandTool, { command: 'echo hidden\u202e' })] : []),
+      ] : child && !receivedTools.some(result => result.tool_use_id === 'toolu_notebook_insert') ? [
+        toolUse('toolu_notebook_insert', 'NotebookEdit', {
+          notebook_path: notebookPath, cell_type: 'markdown', edit_mode: 'insert', new_source: insideWriteText,
+        }),
+      ] : [{ type: 'text', text: child ? childResult : parentResult }];
+      reply(response, body, `msg_tools_${index}`, content);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => {
+      server.closeAllConnections();
+      return new Promise(resolve => server.close(resolve));
+    });
+
+    let observeModelActivity;
+    const endpoint = `http://127.0.0.1:${server.address().port}`;
+    const gateway = await startWorkerGateway({
+      baseUrl: endpoint, apiKey: 'fixture-key', model: 'claude-sonnet-4-6', protocol: 'anthropic-messages',
+      onModelActivity: event => observeModelActivity?.(event),
+    });
+    t.after(gateway.close);
+    const output = await runClaudeWorker({
+      prompt: 'Run one child to inspect the fixture.', systemPrompt: 'Follow the local fixture instructions.', cwd: workspace,
+      configDir: join(root, 'claude'), model: 'claude-sonnet-4-6', apiKey: gateway.apiKey,
+      baseUrl: gateway.baseUrl, gatewayMode: true, access, signal: t.signal,
+      workspaceTools: {
+        async applyPatch({ workspace, input }) {
+          workspaceCalls.push(['patch', workspace, input]);
+          return { content: [{ type: 'text', text: 'Patch applied' }] };
+        },
+        async runCommand({ workspace, command, workdir }) {
+          workspaceCalls.push(['command', workspace, command, workdir]);
+          return { content: [{ type: 'text', text: 'Command executed' }] };
+        },
+      },
+      onEvent(event) { if (event.type === 'subagent') progress.push(event); },
+      subscribeModelActivity(listener) {
+        observeModelActivity = listener;
+        return () => { observeModelActivity = undefined; };
+      },
+      ...(canCheckBrowser && {
+        async checkBrowser(input) {
+          browserInputs.push(input);
+          return { status: 'skipped', reason: 'Browser check was declined.' };
+        },
+      }),
+    });
+    assert.equal(output.text, parentResult);
+    assert.ok(requests[0].tools.includes('Agent'), 'the parent model receives Agent');
+    assert.ok(requests[0].tools.includes('WebFetch'), 'the parent model receives WebFetch');
+    assert.ok(requests[0].tools.includes('WebSearch'), 'the parent model receives WebSearch');
+    const firstChild = requests.find(request => request.child);
+    assert.ok(firstChild, 'Agent sends a separate model request');
+    assert.ok(firstChild.tools.includes('Read'));
+    assert.equal(firstChild.tools.includes('Write'), access !== 'read-only');
+    assert.equal(firstChild.tools.includes('NotebookEdit'), access !== 'read-only');
+    const terminalAvailable = requests[0].tools.some(tool => tool === 'Bash' || tool === 'PowerShell');
+    assert.equal(terminalAvailable, access === 'full-access');
+    assert.equal(requests[0].tools.includes(browserTool), canCheckBrowser);
+    assert.equal(firstChild.tools.includes(browserTool), canCheckBrowser);
+    for (const request of [requests[0], firstChild]) {
+      assert.equal(request.tools.includes(applyPatchTool), access !== 'read-only');
+      assert.equal(request.tools.includes(workspaceCommandTool), access === 'workspace-write');
+      if (access === 'workspace-write') {
+        assert.equal(request.terminalSchema.properties.command.pattern, undefined, 'provider-facing schema uses a plain command string');
+      }
+    }
+    assert.ok(progress.some(event => event.phase === 'running-tool' && event.activeTool === 'Read'));
+    assert.ok(progress.some(event => event.phase === 'waiting-model' && event.lastTool === 'Read' && event.toolState === 'completed'));
+    assert.ok(progress.some(event => event.phase === 'receiving-text' && event.state === 'running'),
+      'the gateway attributes response streaming even after a denied child tool call');
+    assert.ok(!requests[0].tools.includes('AskUserQuestion'), 'no answering callback is configured');
+    for (const tool of ['ListAgents', 'SendMessage', 'Monitor', 'Workflow']) {
+      assert.ok(!requests[0].tools.includes(tool), `${tool} is outside the current task`);
+    }
+
+    const childTools = requests.findLast(request => request.child)?.results;
+    assert.equal(childTools?.length, canCheckBrowser ? 11 : 9);
+    const outcomes = Object.fromEntries(childTools.map(result => [result.tool_use_id, result]));
+    assert.equal(Boolean(outcomes.toolu_patch?.is_error), access === 'read-only');
+    assert.equal(Boolean(outcomes.toolu_command?.is_error), access !== 'workspace-write');
+    if (access === 'workspace-write') assert.equal(outcomes.toolu_hidden_character?.is_error, true);
+    assert.deepEqual(workspaceCalls.sort(([left], [right]) => left.localeCompare(right)), [
+      ...(access === 'workspace-write' ? [['command', workspace, 'echo working', '.']] : []),
+      ...(access !== 'read-only' ? [['patch', workspace, patch]] : []),
+    ]);
+    if (canCheckBrowser) {
+      assert.deepEqual(browserInputs, [{ path: 'index.html', widths: [390] }]);
+      assert.match(JSON.stringify(outcomes.toolu_browser_check?.content), /Browser check was declined/u);
+    }
+    assert.match(JSON.stringify(outcomes.toolu_read_inside?.content), new RegExp(insideReadText, 'u'));
+    if (access !== 'full-access') {
+      assert.equal(outcomes.toolu_read_outside?.is_error, true);
+      assert.equal(outcomes.toolu_read_alias?.is_error, true);
+      assert.ok(!JSON.stringify(childTools).includes(outsideReadText));
+      assert.equal(outcomes.toolu_write_outside?.is_error, true);
+      await assert.rejects(readFile(outsideNew), { code: 'ENOENT' });
+      const isolated = requests.at(-1)?.results.find(result => result.tool_use_id === 'toolu_worktree_agent');
+      assert.equal(isolated?.is_error, true);
+      assert.match(JSON.stringify(isolated.content), /只能使用本次任务授权的工具和技能/u);
+    } else {
+      assert.match(JSON.stringify(outcomes.toolu_read_outside?.content), new RegExp(outsideReadText, 'u'));
+      assert.equal(await readFile(outsideNew, 'utf8'), insideWriteText);
+    }
+    assert.equal(Boolean(outcomes.toolu_write_inside?.is_error), access === 'read-only');
+    assert.equal(Boolean(outcomes.toolu_notebook_insert?.is_error), access === 'read-only',
+      JSON.stringify(outcomes.toolu_notebook_insert?.content));
+    assert.match(JSON.stringify(requests.at(-1)?.results), new RegExp(childResult, 'u'));
+    assert.equal((await readFile(notebookPath, 'utf8')).includes(insideWriteText), access !== 'read-only');
+    if (access !== 'read-only') assert.equal(await readFile(created, 'utf8'), insideWriteText);
+    else await assert.rejects(readFile(created), { code: 'ENOENT' });
+  });
+}
+
+test('Claude receives local page screenshots and records their attachment references', { timeout: 25_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-local-page-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const workspace = join(root, 'work');
+  await mkdir(workspace);
+  const name = 'mcp__workpai_browser__check_local_page';
+  const attachment = { attachmentId: 'local-page-shot', mediaType: 'image/png', name: 'viewport.png' };
+  const data = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=', 'base64');
+  let toolResult;
+  const server = createServer(async (request, response) => {
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+    toolResult = toolResults(body.messages).find(result => result.tool_use_id === 'toolu_local_page');
+    reply(response, body, toolResult ? 'msg_local_done' : 'msg_local_page', toolResult
+      ? [{ type: 'text', text: 'Checked.' }]
+      : [toolUse('toolu_local_page', name, { path: 'index.html', widths: [390] })]);
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const activities = [];
+  const output = await runClaudeWorker({
+    prompt: 'Check the local page.', systemPrompt: 'Follow the fixture.', cwd: workspace, configDir: join(root, 'claude'),
+    model: 'claude-sonnet-4-6', apiKey: 'fixture-key', baseUrl: `http://127.0.0.1:${server.address().port}`,
+    access: 'workspace-write', signal: t.signal, acceptsImages: true,
+    async checkBrowser() {
+      return { status: 'checked', path: 'index.html', checks: [{ width: 390, horizontalOverflow: false, missingImages: 0 }],
+        frames: [{ data, mediaType: attachment.mediaType, attachment }] };
+    },
+    onEvent(event) { if (event.type === 'activity' && event.tool === name) activities.push(event); },
+  });
+  assert.equal(output.text, 'Checked.');
+  assert.deepEqual(toolResult.content.find(block => block.type === 'image')?.source,
+    { type: 'base64', media_type: attachment.mediaType, data: data.toString('base64') });
+  assert.deepEqual(activities.find(event => event.state === 'completed')?.resultImages, [attachment]);
+});
+
+test('read-only Claude SDK awaits one-shot approval for each sanctioned workspace mutation', { timeout: 25_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-file-approval-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const workspace = join(root, 'work');
+  const other = join(root, 'other');
+  const raceDirectory = join(workspace, 'race');
+  const notebook = join(workspace, 'notes.ipynb');
+  const editable = join(workspace, 'edit.txt');
+  const replace = join(workspace, 'overwrite.txt');
+  const approved = join(workspace, 'approved.txt');
+  const denied = join(workspace, 'denied.txt');
+  const occupied = join(workspace, 'occupied.txt');
+  const raced = join(raceDirectory, 'test.txt');
+  const outside = join(other, 'test.txt');
+  const protectedPath = join(workspace, '.claude', 'settings.json');
+  await Promise.all([mkdir(raceDirectory, { recursive: true }), mkdir(other)]);
+  await Promise.all([writeFile(editable, 'original'), writeFile(replace, 'original'),
+    writeFile(notebook, JSON.stringify({ cells: [], metadata: {}, nbformat: 4, nbformat_minor: 5 }))]);
+
+  const modelRounds = [
+    [toolUse('read-edit', 'Read', { file_path: editable }), toolUse('read-notebook', 'Read', { file_path: notebook }),
+      toolUse('read-replace', 'Read', { file_path: replace })],
+    [toolUse('create-approved', 'Write', { file_path: approved, content: '' }),
+      toolUse('create-denied', 'Write', { file_path: denied, content: 'denied' }),
+      toolUse('create-outside', 'Write', { file_path: outside, content: 'outside' }),
+      toolUse('create-protected', 'Write', { file_path: protectedPath, content: '{}' }),
+      toolUse('create-raced', 'Write', { file_path: raced, content: 'raced' }),
+      toolUse('create-occupied', 'Write', { file_path: occupied, content: 'would overwrite' }),
+      toolUse('edit-approved', 'Edit', { file_path: editable, old_string: 'original', new_string: 'changed' }),
+      toolUse('notebook-approved', 'NotebookEdit', {
+        notebook_path: notebook, cell_type: 'markdown', edit_mode: 'insert', new_source: 'Updated note',
+      }),
+      toolUse('overwrite-denied', 'Write', { file_path: replace, content: 'denied' })],
+    [{ type: 'text', text: 'Finished checking the requests.' }],
+  ];
+  const cancelledFile = join(workspace, 'cancelled.txt');
+  const cancellationPrompt = 'Request file approval and wait for cancellation.';
+  const cancellationCall = toolUse('create-cancelled', 'Write', { file_path: cancelledFile, content: 'must not be written' });
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    if (request.method !== 'POST' || !request.url?.startsWith('/v1/messages')) {
+      response.writeHead(404).end();
+      return;
+    }
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (JSON.stringify(body.messages).includes(cancellationPrompt)) {
+      reply(response, body, 'msg_approval_cancel', [cancellationCall]);
+      return;
+    }
+    const index = requests.push(body) - 1;
+    reply(response, body, `msg_approval_${index}`, modelRounds[index] ?? modelRounds.at(-1));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise(resolve => server.close(resolve));
+  });
+
+  const approvals = [];
+  const activity = [];
+  const pending = Promise.withResolvers();
+  const answer = Promise.withResolvers();
+  t.after(() => answer.resolve(false));
+  let createWhileWaitingForWrite = false;
+  const running = runClaudeWorker({
+    prompt: 'Attempt the exact file operations in the fixture.', cwd: workspace, configDir: join(root, 'claude'),
+    model: 'claude-sonnet-4-6', apiKey: 'fixture-key', baseUrl: `http://127.0.0.1:${server.address().port}`,
+    gatewayMode: true, access: 'read-only', signal: t.signal,
+    onEvent(event) { if (event.type === 'activity') activity.push(event); },
+    async reserveWrite() {
+      if (createWhileWaitingForWrite) {
+        createWhileWaitingForWrite = false;
+        await writeFile(occupied, 'appeared while waiting for write access');
+      }
+    },
+    async requestFileApproval({ toolUseId, tool, path, signal, overwrite }) {
+      assert.equal(signal.aborted, false);
+      approvals.push({ toolUseId, tool, path, overwrite });
+      if (toolUseId === 'create-approved') {
+        pending.resolve();
+        return answer.promise;
+      }
+      if (toolUseId === 'create-raced') {
+        await rename(raceDirectory, join(workspace, 'before-race'));
+        await symlink(other, raceDirectory, process.platform === 'win32' ? 'junction' : 'dir');
+        return true;
+      }
+      if (toolUseId === 'create-occupied') {
+        createWhileWaitingForWrite = true;
+        return true;
+      }
+      return ['edit-approved', 'notebook-approved'].includes(toolUseId);
+    },
+  });
+  try {
+    await pending.promise;
+    await assert.rejects(readFile(approved), { code: 'ENOENT' });
+    assert.ok(!activity.some(item => item.id === 'create-approved'));
+  } finally {
+    answer.resolve(true);
+  }
+  assert.equal((await running).text, 'Finished checking the requests.');
+  const parentTools = requests[0].tools.map(tool => tool.name);
+  assert.match(JSON.stringify(requests[0].system), /WorkPai 会就本次操作向用户请求一次许可/u);
+  for (const tool of ['Write', 'Edit', 'NotebookEdit']) assert.ok(parentTools.includes(tool));
+  for (const tool of ['Bash', 'PowerShell', 'EnterWorktree']) assert.ok(!parentTools.includes(tool));
+  assert.deepEqual(approvals, [
+    { toolUseId: 'create-approved', tool: 'Write', path: 'approved.txt', overwrite: false },
+    { toolUseId: 'create-denied', tool: 'Write', path: 'denied.txt', overwrite: false },
+    { toolUseId: 'create-raced', tool: 'Write', path: 'race/test.txt', overwrite: false },
+    { toolUseId: 'create-occupied', tool: 'Write', path: 'occupied.txt', overwrite: false },
+    { toolUseId: 'edit-approved', tool: 'Edit', path: 'edit.txt', overwrite: undefined },
+    { toolUseId: 'notebook-approved', tool: 'NotebookEdit', path: 'notes.ipynb', overwrite: undefined },
+    { toolUseId: 'overwrite-denied', tool: 'Write', path: 'overwrite.txt', overwrite: true },
+  ]);
+  const outcomes = Object.fromEntries(toolResults(requests.at(-1).messages).map(result => [result.tool_use_id, result]));
+  for (const id of ['create-approved', 'edit-approved', 'notebook-approved']) {
+    assert.ok(outcomes[id]);
+    assert.notEqual(outcomes[id].is_error, true, JSON.stringify(outcomes[id].content));
+    assert.deepEqual(activity.filter(item => item.id === id).map(item => item.state), ['running', 'completed']);
+  }
+  for (const id of ['create-denied', 'create-outside', 'create-protected', 'create-raced', 'create-occupied', 'overwrite-denied']) {
+    assert.equal(outcomes[id]?.is_error, true, id);
+    assert.ok(!activity.some(item => item.id === id));
+  }
+  assert.equal(await readFile(approved, 'utf8'), '');
+  assert.equal(await readFile(editable, 'utf8'), 'changed');
+  assert.match(await readFile(notebook, 'utf8'), /Updated note/u);
+  assert.equal(await readFile(replace, 'utf8'), 'original');
+  assert.equal(await realpath(raceDirectory), other);
+  assert.equal(await readFile(occupied, 'utf8'), 'appeared while waiting for write access');
+  for (const path of [denied, outside, raced, protectedPath]) await assert.rejects(readFile(path), { code: 'ENOENT' });
+
+  const controller = new AbortController();
+  const abortObserved = Promise.withResolvers();
+  const approvalStarted = Promise.withResolvers();
+  const cancellation = new Error('Approval cancelled with the Worker');
+  const cancelled = assert.rejects(runClaudeWorker({
+    prompt: cancellationPrompt, cwd: workspace, configDir: join(root, 'claude'),
+    model: 'claude-sonnet-4-6', apiKey: 'fixture-key', baseUrl: `http://127.0.0.1:${server.address().port}`,
+    gatewayMode: true, access: 'read-only', signal: AbortSignal.any([controller.signal, t.signal]),
+    async requestFileApproval({ signal }) {
+      const ended = Promise.withResolvers();
+      signal.addEventListener('abort', () => ended.resolve(signal.reason), { once: true });
+      approvalStarted.resolve();
+      abortObserved.resolve(await ended.promise);
+      return true;
+    },
+  }), error => error === cancellation);
+  await approvalStarted.promise;
+  controller.abort(cancellation);
+  await cancelled;
+  assert.ok(await abortObserved.promise);
+  await assert.rejects(readFile(cancelledFile), { code: 'ENOENT' });
+});
+
+test('Claude SDK sends structured answers and cancellation back through AskUserQuestion', { timeout: 25_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-question-tool-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const workspace = join(root, 'work');
+  await mkdir(workspace);
+
+  const choices = [{ label: 'First', description: 'Use the first option.' }, { label: 'Second', description: 'Use the second option.' }];
+  const questions = [
+    { question: 'Which formats should we include?', header: 'Formats', options: choices, multiSelect: true },
+    { question: 'Which plan do you prefer?', header: 'Plan', options: choices, multiSelect: false },
+    { question: 'What is the delivery date?', header: 'Delivery', options: choices, multiSelect: false },
+  ];
+  const answered = 'toolu_question_answered';
+  const skipped = 'toolu_question_skipped';
+  const cancelled = 'toolu_question_cancelled';
+  const forgedAnswers = { [questions[0].question]: 'This answer came from the model' };
+  const modelRounds = [
+    [toolUse(answered, 'AskUserQuestion', { questions, answers: forgedAnswers })],
+    [toolUse(skipped, 'AskUserQuestion', { questions: [questions[2]] })],
+    [toolUse(cancelled, 'AskUserQuestion', { questions: [questions[1]] })],
+    [{ type: 'text', text: 'The worker continued after the questions.' }],
+  ];
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    if (request.method !== 'POST' || !request.url?.startsWith('/v1/messages')) {
+      response.writeHead(404).end();
+      return;
+    }
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const index = requests.push(body) - 1;
+    reply(response, body, `msg_question_${index}`, modelRounds[index] ?? modelRounds.at(-1));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise(resolve => server.close(resolve));
+  });
+
+  const received = [];
+  const pending = Promise.withResolvers();
+  const answer = Promise.withResolvers();
+  const running = runClaudeWorker({
+    prompt: 'Ask me for some decisions.', cwd: workspace, configDir: join(root, 'claude'),
+    model: 'claude-sonnet-4-6', apiKey: 'fixture-key', baseUrl: `http://127.0.0.1:${server.address().port}`,
+    gatewayMode: true, access: 'read-only', signal: t.signal,
+    async requestUserQuestions({ toolUseId, questions, signal }) {
+      assert.equal(signal.aborted, false);
+      received.push({ toolUseId, questions });
+      if (toolUseId === answered) {
+        pending.resolve();
+        return answer.promise;
+      }
+      if (toolUseId === skipped) return [{ selected: [] }];
+      return undefined;
+    },
+  });
+  try {
+    await Promise.race([pending.promise, running.then(() => assert.fail('Claude finished before asking the user'))]);
+    assert.equal(requests.length, 1);
+  } finally {
+    answer.resolve([{ selected: ['First', 'Second'], custom: 'Third' }, { selected: [], custom: 'A separate plan' }, { selected: [] }]);
+  }
+  assert.equal((await running).text, 'The worker continued after the questions.');
+  const nativeTool = requests[0].tools.find(tool => tool.name === 'AskUserQuestion');
+  assert.ok(nativeTool?.input_schema?.properties?.questions);
+  assert.match(JSON.stringify(requests[0].system), /收到工具答案后再继续/u);
+  assert.deepEqual(received, [
+    { toolUseId: answered, questions },
+    { toolUseId: skipped, questions: [questions[2]] },
+    { toolUseId: cancelled, questions: [questions[1]] },
+  ]);
+  const outcomes = Object.fromEntries(toolResults(requests.at(-1).messages).map(result => [result.tool_use_id, result]));
+  const text = JSON.stringify(outcomes[answered].content);
+  assert.notEqual(outcomes[answered].is_error, true, text);
+  assert.match(text, /First, Second, Third/u);
+  assert.match(text, /A separate plan/u);
+  assert.doesNotMatch(text, /This answer came from the model/u);
+  assert.notEqual(outcomes[skipped].is_error, true, JSON.stringify(outcomes[skipped].content));
+  assert.equal(outcomes[cancelled].is_error, true);
+  assert.match(JSON.stringify(outcomes[cancelled].content), /用户未回答本次问题/u);
+});

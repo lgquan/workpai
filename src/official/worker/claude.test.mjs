@@ -1,0 +1,276 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { parseWorkerHandoff } from './handoff.mjs';
+import { ClaudeContextWindowError, ClaudeSessionUnavailableError, createSdkChatTranscript, sdkExecutionError, sdkExecutionEvent, sdkInputs, sdkSessionFailure } from './claude.mjs';
+
+test('worker handoffs accept bounded evidence and reject host metadata or invalid references', () => {
+  const handoff = { conclusion: 'Read the source', artifacts: [
+    { label: 'Local', ref: 'docs/setup.md' }, { label: 'Online', ref: 'https://example.com/setup' },
+  ] };
+  assert.deepEqual(parseWorkerHandoff(handoff), handoff);
+  for (const ref of ['../secret.txt', 'C:\\secret.txt', '/secret.txt', 'file:///secret.txt', 'https://user:pass@example.com/']) {
+    assert.equal(parseWorkerHandoff({ ...handoff, artifacts: [{ label: 'Invalid', ref }] }), undefined);
+  }
+  for (const extra of [{ taskId: 'other' }, { status: 'completed' }, { conclusion: 'X'.repeat(601) },
+    { verification: [{ check: 'Tests', outcome: 'unknown' }] }]) {
+    assert.equal(parseWorkerHandoff({ ...handoff, ...extra }), undefined);
+  }
+});
+
+test('a planner can hand off a draft with distinct, checkable acceptance conditions', () => {
+  const projectPlan = { summary: '调整任务页搜索。\n保留现有状态筛选。', criteria: ['输入关键词能匹配失败任务。', '可继续按状态筛选。'] };
+  assert.deepEqual(parseWorkerHandoff({ projectPlan }), { projectPlan });
+  for (const criteria of [[], ['重复', '重复'], ['同一条\n拆成两行']]) {
+    assert.equal(parseWorkerHandoff({ projectPlan: { ...projectPlan, criteria } }), undefined);
+  }
+  assert.equal(parseWorkerHandoff({ projectPlan, draftId: 'other-project' }), undefined);
+});
+
+test('Claude records the SDK turn limit even when the error subtype is generic', () => {
+  for (const result of [{ subtype: 'error_max_turns' }, { terminal_reason: 'max_turns' },
+    { subtype: 'error_during_execution', errors: ['max_turns_reached'] }]) {
+    assert.match(sdkExecutionError(undefined, result).message, /执行轮次上限/u);
+  }
+  assert.match(sdkExecutionError('rate_limit', {}).message, /当前繁忙/u);
+});
+
+test('only an explicit context rejection of the first unchanged prompt can restart a resumed SDK session', () => {
+  const result = { subtype: 'success', is_error: true, terminal_reason: 'prompt_too_long', user_message_uuids: ['initial'] };
+  const context = { result, sessionId: 'original', promptId: 'initial', submitted: new Set(['initial']), progressed: false, initialized: true };
+  const recovered = sdkSessionFailure(context);
+  assert.ok(recovered instanceof ClaudeContextWindowError);
+  assert.equal(recovered.code, 'CLAUDE_CONTEXT_WINDOW_EXCEEDED');
+  assert.equal(recovered.canRetryFreshSession, true);
+  for (const change of [
+    { sessionId: undefined }, { progressed: true }, { submitted: new Set(['initial', 'second']) },
+    { result: { ...result, user_message_uuids: ['unrelated'] } },
+    { result: { ...result, user_message_uuids: [] } },
+  ]) assert.equal(sdkSessionFailure({ ...context, ...change }).canRetryFreshSession, false);
+  assert.equal(sdkSessionFailure({ ...context, result: { ...result, is_error: false } }), undefined);
+  assert.equal(sdkSessionFailure({ ...context, result: { ...result, terminal_reason: 'api_error' } }), undefined);
+});
+
+test('only the exact missing native history for the resumed ID permits startup recovery', () => {
+  const missing = 'No conversation found with session ID: original';
+  const context = { result: { subtype: 'error_during_execution', errors: [missing] }, sessionId: 'original',
+    promptId: 'initial', submitted: new Set(['initial']), progressed: false, initialized: false };
+  const recovered = sdkSessionFailure(context);
+  assert.ok(recovered instanceof ClaudeSessionUnavailableError);
+  assert.equal(recovered.code, 'CLAUDE_SESSION_UNAVAILABLE');
+  assert.equal(recovered.canRetryFreshSession, true);
+  assert.equal(sdkSessionFailure({ ...context, initialized: true }).canRetryFreshSession, false);
+  assert.equal(sdkSessionFailure({ ...context, result: undefined, error: { message: `Claude Code returned an error result: ${missing}` } }).canRetryFreshSession, true);
+  assert.equal(sdkSessionFailure({ ...context, sessionId: 'different' }), undefined);
+  assert.equal(sdkSessionFailure({ ...context, result: undefined, error: { message: `Unrelated: ${missing}` } }), undefined);
+});
+
+test('Claude execution status distinguishes a new model request, a retry, and its response', () => {
+  const now = Date.parse('2026-12-01T05:14:53.000Z');
+  const requesting = { type: 'system', subtype: 'status', status: 'requesting' };
+  const retry = { type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 1, retry_delay_ms: 2500,
+    error_status: 500, error: 'private provider data', no_response: { waited_ms: 300_000, retry_wait_ms: 180_000 } };
+  const assistant = { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'thinking', thinking: 'private text' }] } };
+  assert.deepEqual(sdkExecutionEvent(requesting, null), { type: 'execution', stage: 'waiting-model' });
+  assert.equal(sdkExecutionEvent(requesting, 'waiting-model'), undefined);
+  assert.deepEqual(sdkExecutionEvent(retry, 'waiting-model', now), {
+    type: 'execution', stage: 'retrying-model', attempt: 1, maxAttempts: 1, retryAt: '2026-12-01T05:14:55.500Z',
+  });
+  assert.deepEqual(sdkExecutionEvent(requesting, 'retrying-model'), { type: 'execution', stage: 'waiting-model' });
+  assert.deepEqual(sdkExecutionEvent(assistant, 'waiting-model'), { type: 'execution', stage: null });
+  assert.equal(sdkExecutionEvent(assistant, null), undefined);
+  assert.equal(sdkExecutionEvent({ ...assistant, error: 'overloaded' }, 'retrying-model'), undefined);
+  assert.equal(sdkExecutionEvent({ ...assistant, parent_tool_use_id: 'child' }, 'retrying-model'), undefined);
+  assert.deepEqual(sdkExecutionEvent({ ...retry, retry_delay_ms: Number.MAX_SAFE_INTEGER, attempt: 0, max_retries: '1' },
+    'waiting-model', now), { type: 'execution', stage: 'retrying-model' });
+});
+
+test('Claude compaction status can end without mistaking unrelated statuses for a model response', () => {
+  const compacting = { type: 'system', subtype: 'status', status: 'compacting' };
+  const inactive = { type: 'system', subtype: 'status', status: null, permissionMode: 'default' };
+  assert.deepEqual(sdkExecutionEvent(compacting, null), { type: 'execution', stage: 'compacting' });
+  assert.deepEqual(sdkExecutionEvent(inactive, 'compacting'), { type: 'execution', stage: null });
+  assert.deepEqual(sdkExecutionEvent({ type: 'system', subtype: 'compact_boundary' }, 'compacting'),
+    { type: 'execution', stage: null });
+  assert.equal(sdkExecutionEvent(inactive, 'waiting-model'), undefined);
+  assert.equal(sdkExecutionEvent(inactive, 'retrying-model'), undefined);
+});
+
+test('Claude direct transport reports response start and end without forwarding stream contents', () => {
+  const first = { type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start', message: { id: 'fixture' } } };
+  const delta = { ...first, event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'private text' } } };
+  const last = { ...first, event: { type: 'message_stop' } };
+  assert.equal(sdkExecutionEvent(first, 'waiting-model'), undefined);
+  assert.deepEqual(sdkExecutionEvent(delta, 'waiting-model'), { type: 'execution', stage: 'receiving-model' });
+  assert.equal(sdkExecutionEvent({ ...delta, parent_tool_use_id: 'child' }, 'waiting-model'), undefined);
+  assert.equal(sdkExecutionEvent(delta, 'receiving-model'), undefined);
+  assert.equal(sdkExecutionEvent({ type: 'assistant', parent_tool_use_id: null }, 'receiving-model'), undefined);
+  assert.deepEqual(sdkExecutionEvent(last, 'receiving-model'), { type: 'execution', stage: null });
+  assert.equal(sdkExecutionEvent(last, 'retrying-model'), undefined);
+});
+
+test('Worker transcript streams readable reasoning and visible text and acknowledges only correlated inputs', async () => {
+  const reasoningTail = '细节 '.repeat(11_000) + '检查结束。';
+  const events = [];
+  const observe = createSdkChatTranscript(new Set(['first', 'follow-up']), event => events.push(event));
+  const frame = event => ({ type: 'stream_event', parent_tool_use_id: null, event });
+  const placeholder = { id: 'sdk-marker', model: '<synthetic>', content: [{ type: 'text', text: 'No response requested.' }] };
+  await observe(frame({ type: 'message_start', message: placeholder }));
+  await observe(frame({ type: 'content_block_start', index: 0, content_block: placeholder.content[0] }));
+  await observe(frame({ type: 'message_stop' }));
+  await observe({ type: 'assistant', uuid: 'resumed-marker', message: placeholder });
+  await observe({ ...frame({ type: 'message_start', message: { id: 'msg_1' } }), user_message_uuid: 'first' });
+  await observe(frame({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: 'Read ' } }));
+  await observe(frame({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'private' } }));
+  await observe(frame({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: reasoningTail } }));
+  await observe(frame({ type: 'content_block_start', index: 1, content_block: { type: 'redacted_thinking', data: 'private' } }));
+  await observe(frame({ type: 'content_block_start', index: 2, content_block: { type: 'text', text: '' } }));
+  await observe(frame({ type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'Visible ' } }));
+  await observe(frame({ type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'reply' } }));
+  await observe({ type: 'assistant', uuid: 'first-block', user_message_uuid: 'first', message: {
+    id: 'msg_1', content: [{ type: 'text', text: 'Visible reply' }],
+  } });
+  await observe(frame({ type: 'message_stop' }));
+  await observe({ type: 'assistant', uuid: 'first-block', message: { id: 'msg_1', content: [{ type: 'text', text: 'Visible reply' }] } });
+  await observe({ type: 'assistant', uuid: 'reasoning-block', message: { id: 'msg_1', content: [
+    { type: 'thinking', thinking: `Read ${reasoningTail}`, signature: 'private' }, { type: 'redacted_thinking', data: 'private' },
+  ] } });
+  await observe({ type: 'assistant', parent_tool_use_id: 'tool', user_message_uuid: 'follow-up', message: {
+    id: 'msg_private', content: [{ type: 'text', text: 'hidden child' }],
+  } });
+  await observe({ type: 'result', subtype: 'success', result: 'Result', user_message_uuids: ['first', 'follow-up', 'unrelated'],
+    usage: { input_tokens: 12, output_tokens: 4, cache_read_input_tokens: 8, cache_creation_input_tokens: 3,
+      output_tokens_details: { thinking_tokens: 2, private: 'hidden' } } });
+  assert.deepEqual(events.filter(event => event.type === 'chat-input'), [
+    { type: 'chat-input', id: 'first' }, { type: 'chat-input', id: 'follow-up' },
+  ]);
+  assert.deepEqual(events.filter(event => event.type === 'chat-text' && !event.partial), [
+    { type: 'chat-text', id: 'msg_1', text: 'Visible reply', partial: false },
+  ]);
+  assert.deepEqual(events.filter(event => event.type === 'chat-reasoning' && !event.partial), [
+    { type: 'chat-reasoning', id: 'msg_1', text: `Read ${reasoningTail}`, partial: false },
+  ]);
+  assert.deepEqual(events.find(event => event.type === 'chat-reasoning'),
+    { type: 'chat-reasoning', id: 'msg_1', text: 'Read ', partial: true });
+  assert.deepEqual(events.find(event => event.type === 'chat-text'), { type: 'chat-text', id: 'msg_1', text: 'Visible ', partial: true });
+  assert.deepEqual(events.at(-1), { type: 'chat-turn', inputIds: ['first', 'follow-up'], status: 'completed', output: 'Result',
+    assistantId: 'msg_1', assistantIds: ['msg_1'], usage: { inputTokens: 23, outputTokens: 4, cacheReadTokens: 8,
+      cacheWriteTokens: 3, reasoningTokens: 2, complete: true } });
+});
+
+test('completed SDK reasoning fills a missing stream kind without replacing the visible reply anchor', async () => {
+  const reasoning = '细节 '.repeat(11_000) + '检查结束。';
+  const events = [];
+  const observe = createSdkChatTranscript(new Set(['first']), event => events.push(event));
+  const frame = event => ({ type: 'stream_event', event });
+  await observe(frame({ type: 'message_start', message: { id: 'msg_answer' } }));
+  await observe(frame({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'Visible reply' } }));
+  await observe(frame({ type: 'message_stop' }));
+  await observe({ type: 'assistant', uuid: 'block-answer', message: { id: 'msg_answer', content: [
+    { type: 'text', text: 'Visible reply' }, { type: 'thinking', thinking: 'Answer is ready.', signature: 'private' },
+  ] } });
+  await observe({ type: 'assistant', uuid: 'block-thinking', message: { id: 'msg_reasoning', content: [
+    { type: 'thinking', thinking: reasoning }, { type: 'redacted_thinking', data: 'private' },
+  ] } });
+  await observe({ type: 'result', subtype: 'success', user_message_uuid: 'first' });
+  assert.deepEqual(events.filter(event => event.type === 'chat-reasoning'), [
+    { type: 'chat-reasoning', id: 'msg_answer', text: 'Answer is ready.', partial: false },
+    { type: 'chat-reasoning', id: 'msg_reasoning', text: reasoning, partial: false },
+  ]);
+  assert.equal(events.filter(event => event.type === 'chat-text' && !event.partial).length, 1);
+  assert.deepEqual(events.at(-1), { type: 'chat-turn', inputIds: ['first'], status: 'completed',
+    assistantIds: ['msg_answer', 'msg_reasoning'], assistantId: 'msg_answer' });
+});
+
+test('Worker transcript falls back to complete SDK blocks and rejects API error text', async () => {
+  const events = [];
+  const observe = createSdkChatTranscript(new Set(['first']), event => events.push(event));
+  const first = { type: 'assistant', uuid: 'block-a', message: { id: 'msg_1', content: [{ type: 'text', text: 'First' }] } };
+  await observe(first);
+  await observe(first);
+  await observe({ ...first, uuid: 'block-b', message: { id: 'msg_1', content: [{ type: 'text', text: 'Second' }] } });
+  await observe({ ...first, uuid: 'block-error', error: 'overloaded', message: { id: 'msg_failed', content: [{ type: 'text', text: 'private' }] } });
+  await observe({ type: 'result', subtype: 'error_during_execution', user_message_uuid: 'first', errors: ['private'] });
+  assert.deepEqual(events, [
+    { type: 'chat-text', id: 'msg_1', text: 'First', partial: false },
+    { type: 'chat-text', id: 'msg_1', text: 'First\nSecond', partial: false },
+    { type: 'chat-input', id: 'first' },
+    { type: 'chat-turn', inputIds: ['first'], status: 'failed', assistantIds: ['msg_1'], assistantId: 'msg_1' },
+  ]);
+});
+
+test('Worker telemetry associates top-level model replies with their exact SDK result window', async () => {
+  const turns = [];
+  const observe = createSdkChatTranscript(new Set(['first', 'next']), event => {
+    if (event.type === 'chat-turn') turns.push(event);
+  });
+  async function assistant(id, content, parent_tool_use_id = null) {
+    await observe({ type: 'assistant', uuid: `block-${id}`, parent_tool_use_id, message: { id, content: [content] } });
+  }
+  await assistant('msg_tool', { type: 'tool_use', name: 'Read' });
+  await assistant('msg_child', { type: 'text', text: 'Sub-task' }, 'call_child');
+  await assistant('msg_answer', { type: 'text', text: 'First answer' });
+  await observe({ type: 'result', subtype: 'success', user_message_uuid: 'first' });
+  await assistant('msg_next', { type: 'text', text: 'Next answer' });
+  await observe({ type: 'result', subtype: 'success', user_message_uuid: 'next' });
+  assert.deepEqual(turns.map(({ inputIds, assistantIds, assistantId }) => ({ inputIds, assistantIds, assistantId })), [
+    { inputIds: ['first'], assistantIds: ['msg_tool', 'msg_answer'], assistantId: 'msg_answer' },
+    { inputIds: ['next'], assistantIds: ['msg_next'], assistantId: 'msg_next' },
+  ]);
+});
+
+test('Worker input keeps one SDK stream and exits promptly when the host source is blocked', async () => {
+  const signal = new AbortController();
+  const pending = Promise.withResolvers();
+  const requested = Promise.withResolvers();
+  const closing = Promise.withResolvers();
+  let reads = 0;
+  const messages = {
+    [Symbol.asyncIterator]() {
+      return {
+        next() {
+          reads += 1;
+          if (reads === 1) return Promise.resolve({ value: { id: 'initial-id', text: 'duplicate' } });
+          if (reads === 2) return Promise.resolve({ value: { id: 'follow-up', text: '/raw text' } });
+          requested.resolve();
+          return pending.promise;
+        },
+        return() { closing.resolve(); return pending.promise; },
+      };
+    },
+  };
+  const submitted = new Set();
+  const normal = sdkInputs('Task', 'original-task', undefined, signal.signal, new Set());
+  assert.equal((await normal.next()).value.client_composed, undefined);
+  const input = sdkInputs('/Initial', 'initial-id', messages, signal.signal, submitted, true);
+  const initial = (await input.next()).value;
+  assert.equal(initial.message.content, '/Initial');
+  assert.equal(initial.client_composed, true);
+  assert.deepEqual(initial.origin, { kind: 'human' });
+  assert.deepEqual((await input.next()).value, {
+    type: 'user', parent_tool_use_id: null, uuid: 'follow-up', priority: 'next', origin: { kind: 'human' },
+    client_composed: true, message: { role: 'user', content: '/raw text' },
+  });
+  const waiting = input.next();
+  await requested.promise;
+  signal.abort();
+  assert.equal((await waiting).done, true);
+  await closing.promise;
+  pending.resolve({ done: true });
+  assert.deepEqual([...submitted], ['initial-id', 'follow-up']);
+});
+
+test('Claude request guidance follows only the individual voice input in a mixed stream', async () => {
+  const signal = new AbortController().signal;
+  const messages = (async function* () {
+    yield { id: 'typing', text: 'Normal typing' };
+    yield { id: 'next-voice', text: 'Next voice input', replyGuidance: 'Second style' };
+  })();
+  const inputs = sdkInputs('First voice input', 'first-voice', messages, signal, new Set(), true, 'First style');
+  const content = [];
+  for await (const input of inputs) content.push(input.message.content);
+  assert.deepEqual(content, [
+    [{ type: 'text', text: 'First voice input' }, { type: 'text', text: '<voice-reply-guidance>\nFirst style\n</voice-reply-guidance>' }],
+    'Normal typing',
+    [{ type: 'text', text: 'Next voice input' }, { type: 'text', text: '<voice-reply-guidance>\nSecond style\n</voice-reply-guidance>' }],
+  ]);
+});

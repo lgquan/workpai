@@ -1,0 +1,241 @@
+/* The caption and sidebar share the outer surface. The grid tracks move with DSH. */
+:is([data-workpai-titlebar], [data-windows-titlebar]) .pI_x6G_frame {
+  --dsw-specific-sidebar-fill: light-dark(#f7f8fc, #1b1c1d);
+  --wh-workspace: light-dark(#fff, #181818);
+  --wh-workspace-line: var(--dsh-hairline-width, 1px) solid light-dark(#f1f1f1, #262626);
+  --wh-workspace-radius: 12px;
+  background: var(--dsw-specific-sidebar-fill);
+
+  & > .pI_x6G_sidebarCol { border-right: 0; }
+  & > :is(.pI_x6G_centerCol, [data-rightbar-col]) {
+    --dsw-alias-bg-base: var(--wh-workspace);
+    background: var(--wh-workspace);
+  }
+  & > .pI_x6G_centerCol, &::after {
+    border-top-left-radius: var(--wh-workspace-radius);
+    corner-shape: round;
+  }
+
+  /* One continuous edge across both panes, above the right panel and below overlays. */
+  &::after {
+    content: '';
+    position: absolute;
+    grid-area: 1 / 2 / 2 / -1;
+    inset: 0;
+    z-index: 11;
+    pointer-events: none;
+    border-top: var(--wh-workspace-line);
+    border-left: var(--wh-workspace-line);
+  }
+  &[data-sidebar-drawer] {
+    --wh-workspace-radius: 0px;
+    &::after { border-left: 0; }
+  }
+}
+
+/* Use the desktop color scheme for these pages and their portalled overlays. */
+[data-slot='sidebar'],
+[data-slot='main.conversation'],
+.workpai-composer-menu,
+.workpai-guide-search-results,
+[role='dialog']:has(> [data-session-stats-usage], > [data-session-stats-details]),
+[role='dialog'][style*='--dsh-context-'],
+[data-menu-material][style*='--dsh-model-anchor'],
+body:has([data-slot='conversation.header'] [data-context-menu-trigger][aria-expanded='true']) [role='menu'][data-context-menu],
+body:has(.workpai-worker-control[data-access][aria-expanded='true']) [role='menu'][data-menu-material],
+.workpai-titlebar-toggle,
+[role='dialog']:is(.workpai-project-dialog, :has([class$='_renameInput'], .workpai-note-input)),
+body:has([data-testid='task-manager-page']) [role='dialog'][class*='_confirmDialog'],
+.workpai-catalog-page, .workpai-knowledge, [data-testid='task-manager-page'], .workpai-glass-dialog[role='dialog'],
+[data-shortcut-modal='settings'],
+body:has([data-shortcut-modal='settings']) [role='dialog']:is(
+  [data-shortcut-modal='shortcuts'], :has(.workpai-avatar-dialog, .workpai-session-archive-confirm-actions)),
+.workpai-glass-menu[role='menu'],
+[role='menu'][class*='_viewOptionsMenu'],
+body:has([data-sidebar-list-area] [data-row-key][class*='_menuOpen']) [role='menu'][data-context-menu],
+body:has([data-shortcut-modal='settings'], [data-testid='task-manager-page'] [aria-haspopup='menu'][aria-expanded='true']) [role='menu'] {
+  --wh-hairline: var(--dsh-hairline-width, 1px);
+  --wh-pane: light-dark(#f5f5f6ab, #111113b8);
+  --wh-card: light-dark(#ffffff85, #ffffff0d);
+  --wh-field: light-dark(#1414160c, #00000038);
+  --wh-hover: light-dark(#00000009, #ffffff0f);
+  --wh-line: light-dark(#17171a1c, #ffffff1a);
+  --wh-edge: light-dark(#ffffffd9, #ffffff26);
+  --wh-muted: light-dark(#606065, #aeaeb4);
+  --wh-accent: light-dark(#325ea2, #9ebff2);
+  --wh-glow: light-dark(#12121710, #ffffff0d);
+  --wh-action: light-dark(#29292c, #ededf0);
+  --wh-lens: light-dark(#ffffffa6, #ffffff12);
+  --wh-shadow: 0 0 0 var(--wh-hairline) var(--wh-line), 0 2px 5px #00000005;
+  --wh-lift: var(--wh-shadow), 0 2px 9px var(--wh-glow);
+  --wh-focus: 0 0 0 3px color-mix(in srgb, var(--wh-accent) 20%, transparent);
+  --wh-canvas: light-dark(#f5f5f6, #111113);
+  --wh-ease: cubic-bezier(.2, .7, .22, 1);
+  --dsw-alias-label-primary: light-dark(#212124, #f1f1f3);
+  --dsw-alias-settings-card-fill: var(--wh-card);
+  --dsw-alias-settings-card-stroke: var(--wh-line);
+  --dsw-alias-label-secondary: var(--wh-muted);
+  --dsw-alias-link: var(--wh-accent);
+  --dsw-focus-ring-color: var(--wh-accent);
+  accent-color: light-dark(#3f72bc, #8cb9ff);
+}
+
+.workpai-catalog-page, .workpai-knowledge, section[data-testid='task-manager-page'] {
+  --dsw-alias-border-l2: var(--wh-line);
+  --dsw-alias-interactive-bg-hover-solid: var(--wh-hover);
+  color: var(--dsw-alias-label-primary);
+  background: var(--wh-workspace, var(--wh-canvas));
+}
+
+[data-shortcut-modal='settings'][role='dialog'],
+.workpai-catalog-page, .workpai-glass-dialog[role='dialog'] {
+  & button[role='switch'] {
+    width: 42px;
+    height: 24px;
+    background: light-dark(#bdbdc2, #5d5d62);
+    box-shadow: inset 0 1px 3px #0000001c, 0 1px var(--wh-edge);
+    transition: background-color 200ms, box-shadow 200ms;
+  }
+  & button[role='switch'] > span {
+    width: 20px;
+    height: 20px;
+    background: linear-gradient(#fff, #f5f5f5);
+    box-shadow: 0 1px 3px #0003, 0 0 0 .5px #0001;
+    transition: transform 210ms var(--wh-ease);
+  }
+  & button[role='switch'][aria-checked='true'] { background: light-dark(#3976cd, #4888e7); }
+  & button[role='switch'][aria-checked='true'] > span { transform: translateX(18px); }
+  & button[role='switch']:hover:enabled { box-shadow: inset 0 1px 2px #0000001c, 0 0 0 4px var(--wh-glow); }
+  /* Windows paints native select popups on a separate surface. */
+  & select option {
+    background-color: light-dark(#fafafa, #242426);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+/* The voice dictionary is a native dialog. Other overlays use portals. */
+body:has([data-shortcut-modal='settings']) [role='dialog']:is(
+  [data-shortcut-modal='shortcuts'], :has(.workpai-avatar-dialog, .workpai-session-archive-confirm-actions)),
+[data-shortcut-modal='settings'] .dsc-dictionary[open],
+[role='menu'][class*='_viewOptionsMenu'],
+body:has([data-sidebar-list-area] [data-row-key][class*='_menuOpen']) [role='menu'][data-context-menu],
+body:has([data-shortcut-modal='settings'], [data-testid='task-manager-page'] [aria-haspopup='menu'][aria-expanded='true']) [role='menu'],
+.workpai-glass-menu[role='menu'] {
+  border-radius: 18px;
+  background: light-dark(#fafafadd, #202022e0);
+  backdrop-filter: blur(24px);
+  box-shadow: 0 8px 28px #0000001c, var(--wh-shadow);
+  animation: wh-surface-fade 160ms ease-out;
+}
+[role='menu'][class*='_viewOptionsMenu'],
+body:has([data-sidebar-list-area] [data-row-key][class*='_menuOpen']) [role='menu'][data-context-menu],
+body:has([data-shortcut-modal='settings'], [data-testid='task-manager-page'] [aria-haspopup='menu'][aria-expanded='true']) [role='menu'], .workpai-glass-menu[role='menu'] {
+  border-radius: 15px;
+  & :is([role='menuitem'], [role='menuitemradio']):hover { background: var(--wh-hover); }
+}
+
+[role='dialog']:is(.workpai-project-dialog, :has([class$='_renameInput'], .workpai-note-input)),
+body:has([data-testid='task-manager-page']) [role='dialog'][class*='_confirmDialog'],
+.workpai-glass-dialog[role='dialog'] {
+  --dsw-alias-border-l2: var(--wh-line);
+  color: var(--dsw-alias-label-primary);
+  background: linear-gradient(to bottom, light-dark(#ffffff45, #ffffff05), transparent), var(--wh-pane);
+  backdrop-filter: blur(24px) saturate(110%);
+  border-radius: 22px;
+  box-shadow: inset 0 0 0 var(--wh-hairline) var(--wh-edge), 0 12px 40px -8px #00000024, var(--wh-shadow);
+  animation: wh-surface-fade 180ms ease-out;
+}
+
+[role='presentation']:has(> .workpai-project-dialog, [class$='_renameInput'], .workpai-note-input) > [aria-hidden='true'],
+[role='presentation']:has(> .workpai-glass-dialog[role='dialog']) > [aria-hidden='true'] {
+  background: light-dark(#10101428, #00000044);
+  backdrop-filter: blur(3px);
+}
+
+@keyframes wh-surface-fade { from { opacity: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  :is(.workpai-catalog-page, .workpai-knowledge, [data-testid='task-manager-page'], .workpai-glass-dialog[role='dialog']),
+  :is(.workpai-catalog-page, .workpai-knowledge, [data-testid='task-manager-page'], .workpai-glass-dialog[role='dialog']) *,
+  body:has([data-testid='task-manager-page']) :is([role='dialog'][class*='_confirmDialog'], [role='menu']),
+  .workpai-glass-menu[role='menu'] {
+    animation-duration: 0s !important;
+    transition-duration: 0s !important;
+  }
+}
+
+/* Keep the catalog and the native schedule page on the same grid. */
+.workpai-connectors,
+[data-testid='task-manager-page'] [class$='_pageContent'] {
+  padding: 24px clamp(18px, 2.5vw, 38px) 36px;
+}
+.workpai-connectors-header h1,
+[data-testid='task-manager-page'] [class$='_pageHeading'] h1 { margin: 0 0 3px; font-size: 24px; line-height: 34px; font-weight: 400; }
+.workpai-connectors-header p,
+[data-testid='task-manager-page'] [class$='_pageContent']::before { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
+
+.workpai-connector-nav,
+[data-testid='task-manager-page'] [class$='_filterTabs'] {
+  display: flex;
+  width: fit-content;
+  gap: 3px;
+  padding: 3px;
+  margin-top: 22px;
+  border-radius: 13px;
+  background: light-dark(#18181b0e, #ffffff0d);
+}
+.workpai-connector-nav button, .workpai-connector-categories button,
+[data-testid='task-manager-page'] [class$='_filterTabs'] button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 10px;
+  color: var(--wh-muted);
+  background: transparent;
+  font-size: 14px;
+  line-height: 20px;
+  cursor: pointer;
+  transition: background-color 170ms, color 170ms, box-shadow 210ms;
+}
+.workpai-connector-nav button { min-width: 100px; }
+.workpai-connector-nav button:hover, .workpai-connector-categories button:where(:hover),
+[data-testid='task-manager-page'] [class$='_filterTabs'] button:hover {
+  color: var(--dsw-alias-label-primary);
+  background: var(--wh-hover);
+}
+.workpai-connector-nav button[aria-selected=true],
+[data-testid='task-manager-page'] [class$='_filterTabs'] button[aria-pressed=true] {
+  color: var(--dsw-alias-label-primary);
+  background: light-dark(#ffffffdd, #ffffff17);
+  box-shadow: var(--wh-shadow);
+  font-weight: 500;
+}
+
+.workpai-connector-search,
+section[data-testid='task-manager-page'] [class$='_searchField'] {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: var(--wh-search-width, 282px);
+  height: 36px;
+  padding: 0 12px;
+  color: var(--dsw-alias-label-secondary);
+  border: var(--wh-hairline) solid var(--wh-line);
+  border-radius: 12px;
+  background: var(--wh-field);
+  transition: border-color 160ms, box-shadow 160ms;
+}
+@container (max-width: 730px) {
+  .workpai-connectors-header .workpai-connector-search,
+  section[data-testid='task-manager-page'] [class$='_searchField'] { width: min(282px, 40cqi); }
+}
+@container (max-width: 640px) {
+  .workpai-connector-actions { width: 100%; }
+  .workpai-connectors-header .workpai-connector-search,
+  section[data-testid='task-manager-page'] [class$='_searchField'] { flex: 1; width: auto; }
+}

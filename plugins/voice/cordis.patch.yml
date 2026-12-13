@@ -1,0 +1,19 @@
+- insert:
+    - id: voice-runtime
+      name: voice/voice-runtime
+      config:
+        provider: bailian
+
+    - id: voice-bailian
+      name: voice/voice-bailian
+
+    - id: voice-web
+      name: voice/voice-web
+      inject: [webServer, webStartup, connection]
+      config:
+        trustedHosts: !!js ctx.webStartup.trustedHosts
+        maxAudioFrameBytes: 65536
+
+    - id: voice
+      name: voice
+      inject: [tools, webServer, connection]
