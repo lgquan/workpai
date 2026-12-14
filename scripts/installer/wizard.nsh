@@ -47,10 +47,17 @@ Function workpaiInit
       Quit
     ${EndIf}
     !insertmacro setInstallModePerAllUsers
+  ${ElseIf} $hasPerUserInstallation == "1"
+  ${AndIf} $hasPerMachineInstallation == "1"
+    ; Prefer the existing user installation when both scopes are registered.
+    !insertmacro setInstallModePerUser
   ${EndIf}
   ${If} $installMode == "all"
     ${IfNot} ${UAC_IsAdmin}
       !insertmacro UAC_RunElevated
+      ${If} $0 != 0
+        SetErrorLevel $0
+      ${EndIf}
       Quit
     ${EndIf}
     StrCpy $6 "all"

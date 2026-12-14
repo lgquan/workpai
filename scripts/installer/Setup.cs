@@ -37,7 +37,6 @@ internal sealed class Setup {
     readonly string version;
     string timingFile;
     readonly string initial;
-    readonly string defaultPath;
     readonly long required;
     readonly int maxPath;
     readonly TextBox folder;
@@ -72,8 +71,7 @@ internal sealed class Setup {
         version = args[4];
         maxPath = int.Parse(args[3]);
         string[] config = File.ReadAllLines(Local("location.txt"), Encoding.Unicode);
-        initial = InitialPath(config, args[0] == "check", Path.GetPathRoot(Environment.SystemDirectory));
-        if (initial != config[0]) defaultPath = initial;
+        initial = config[0];
         registered = config[1];
         perUser = config[4] == "current";
         exact = args[0] == "check" || config[2] == "1";
@@ -140,48 +138,24 @@ internal sealed class Setup {
         return sid.Equals(user) || sid.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
             sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
     }
-    static void CheckDirectory(DirectoryInfo dir, bool target) {
+    static void CheckUpgradeTemp(DirectoryInfo dir) {
         if ((dir.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException();
         var acl = dir.GetAccessControl();
         using (var identity = WindowsIdentity.GetCurrent()) {
             var owner = (SecurityIdentifier)acl.GetOwner(typeof(SecurityIdentifier));
-            if (!Trusted(owner, identity.User) || (target && !identity.Owner.Equals(owner) && !identity.User.Equals(owner)))
+            if (!Trusted(owner, identity.User) || (!identity.Owner.Equals(owner) && !identity.User.Equals(owner)))
                 throw new UnauthorizedAccessException();
             var unsafeRights = FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
-                FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership | FileSystemRights.WriteAttributes;
-            if (target) unsafeRights |= FileSystemRights.Write;
+                FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership | FileSystemRights.Write;
             foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier))) {
                 if (rule.AccessControlType == AccessControlType.Allow && (rule.FileSystemRights & unsafeRights) != 0 &&
                     (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0 &&
                     !Trusted((SecurityIdentifier)rule.IdentityReference, identity.User)) throw new UnauthorizedAccessException();
             }
         }
-        if (target && dir.EnumerateFileSystemInfos().Any()) throw new IOException();
+        if (dir.EnumerateFileSystemInfos().Any()) throw new IOException();
     }
-    static void ProbeFolder(DirectoryInfo parent) {
-        // A standard user may be allowed to create folders but not files at the drive root.
-        var probe = parent.CreateSubdirectory(Path.GetRandomFileName());
-        try {
-            using (File.Create(Path.Combine(probe.FullName, Path.GetRandomFileName()), 4096, FileOptions.DeleteOnClose)) { }
-        } finally { probe.Delete(); }
-    }
-    internal static string InitialPath(string[] config, bool silent, string root) {
-        if (silent || config[1] != "" || config[2] == "1" || config[4] == "all") return config[0];
-        var target = new DirectoryInfo(Path.Combine(root, "Programs", "WorkPai"));
-        var parent = target.Parent;
-        try {
-            if (File.Exists(parent.FullName) || File.Exists(target.FullName)) return config[0];
-            if (parent.Exists) CheckDirectory(parent, false);
-            if (target.Exists) CheckDirectory(target, true);
-            var writable = target.Exists ? target : parent;
-            ProbeFolder(writable.Exists ? writable : writable.Parent);
-            return target.FullName;
-        } catch (IOException) { return config[0]; }
-          catch (UnauthorizedAccessException) { return config[0]; }
-          catch (System.Security.SecurityException) { return config[0]; }
-    }
-    static void CreatePrivateFolder(DirectoryInfo dir, bool parent) {
-        // The system drive may grant inherited Modify rights to all authenticated users.
+    static void CreatePrivateFolder(DirectoryInfo dir) {
         var acl = new DirectorySecurity();
         acl.SetAccessRuleProtection(true, false);
         using (var identity = WindowsIdentity.GetCurrent()) {
@@ -191,20 +165,8 @@ internal sealed class Setup {
                     InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
             }
         }
-        if (parent) {
-            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
-                FileSystemRights.ReadAndExecute, AccessControlType.Allow));
-        }
         dir.Create(acl);
         dir.Refresh();
-    }
-    internal static void PrepareDefault(string path) {
-        var target = new DirectoryInfo(path);
-        var parent = target.Parent;
-        if (!parent.Exists) CreatePrivateFolder(parent, true);
-        CheckDirectory(parent, false);
-        if (!target.Exists) CreatePrivateFolder(target, false);
-        CheckDirectory(target, true);
     }
     internal static string Normalize(string input, string registered, bool exact) {
         string value = input.Trim().Replace('/', '\\');
@@ -245,7 +207,6 @@ internal sealed class Setup {
     }
     string Validate(string input) {
         string path = Inspect(input);
-        if (path.Equals(defaultPath, StringComparison.OrdinalIgnoreCase)) PrepareDefault(path);
         var target = new DirectoryInfo(path);
         if (target.Exists && ((target.Attributes & FileAttributes.ReparsePoint) != 0 ||
             (!path.Equals(registered, StringComparison.OrdinalIgnoreCase) && target.EnumerateFileSystemInfos().Any())))
@@ -274,7 +235,7 @@ internal sealed class Setup {
         var dir = new DirectoryInfo(Path.Combine(install.Parent.FullName, Path.GetRandomFileName()));
         // Allow room for the NSIS plugin directory and old-install subdirectory.
         if (dir.FullName.Length + 26 > maxPath || dir.Exists) return null;
-        CreatePrivateFolder(dir, false);
+        CreatePrivateFolder(dir);
         return dir;
     }
     void PrepareUpgradeTemp() {
@@ -282,7 +243,7 @@ internal sealed class Setup {
         try {
             upgradeTemp = UpgradeTemp(registered, Path.GetTempPath(), maxPath);
             if (upgradeTemp == null) return;
-            CheckDirectory(upgradeTemp, true);
+            CheckUpgradeTemp(upgradeTemp);
             File.WriteAllText(Local("upgrade-temp.tmp"), upgradeTemp.FullName, new UnicodeEncoding(false, false));
             File.Move(Local("upgrade-temp.tmp"), Local("upgrade-temp.txt"));
         } catch (IOException) { }

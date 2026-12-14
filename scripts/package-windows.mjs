@@ -275,7 +275,9 @@ try {
 
   const installerOptions = {
     oneClick: false,
+    // Keep both scopes available for upgrades. Fresh installs use 64-bit Program Files.
     perMachine: false,
+    selectPerMachineByDefault: true,
     allowToChangeInstallationDirectory: true,
     differentialPackage: false,
     deleteAppDataOnUninstall: false,
