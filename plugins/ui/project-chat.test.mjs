@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import * as React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { chromium } from 'playwright-core';
 
 function projectChatViews() {
   const client = readFileSync(new URL('./client.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
@@ -18,7 +20,7 @@ function projectChatViews() {
     },
   };
   runInNewContext(client.replace(registration,
-    `    window.views = { workerTaskDefinition, groupRouterTurnRows };\n${registration}`),
+    `    window.views = { workerTaskDefinition, groupRouterTurnRows, hasCurrentTurn };\n${registration}`),
   { window });
   return window.views;
 }
@@ -48,6 +50,22 @@ test('restored task cards keep their original turn position when appended after 
   assert.equal(node.anchorSeq, 80.2);
 });
 
+test('the live clock follows a resumed process without requiring another user message', () => {
+  const { hasCurrentTurn } = projectChatViews();
+  function row(kind, status, time) {
+    const turn = { status, start: { time } };
+    const nodeStore = new Map([[kind, { kind, location: { turn } }]]);
+    return { props: { nodeKey: kind, nodeStore } };
+  }
+  const previous = row('turn-process', 'closed', 100);
+  const resumed = row('turn-process', 'open', 200);
+  assert.equal(hasCurrentTurn([previous], 100), false);
+  assert.equal(hasCurrentTurn([previous, resumed], 200), true);
+  assert.equal(hasCurrentTurn([previous, resumed], 100), false);
+  assert.equal(hasCurrentTurn([resumed], undefined), false);
+  assert.equal(hasCurrentTurn([row('user', 'open', 300)], 300), true);
+});
+
 test('the first live clock belongs to the next Worker reply before its turn is recorded', () => {
   const { groupRouterTurnRows } = projectChatViews();
   const previousTurn = {
@@ -71,6 +89,130 @@ test('the first live clock belongs to the next Worker reply before its turn is r
   assert.equal(groupRouterTurnRows([history], true)[0].props['data-workpai-turn-completed'], undefined);
   assert.equal(groupRouterTurnRows([history])[0].props['data-workpai-turn-completed'], undefined);
 });
+
+test('accepted steering starts a new project bubble and moves the only clock, control and actions to the tail', () => {
+  const { workerTaskDefinition, groupRouterTurnRows } = projectChatViews();
+  const turn = { turn: 2, status: 'open' };
+  const location = { kind: 'step', turn };
+  const row = (kind, groupTree, data) => React.createElement('div', { key: kind, nodeKey: kind,
+    nodeStore: new Map([[kind, { kind, groupTree, location, data }]]) });
+  const control = row('turn-process', 'turn');
+  const first = React.createElement('div', { key: 'first', groupKey: 'first' });
+  const steering = row('steering', 'input');
+  const extra = row('user', 'input');
+  const second = React.createElement('div', { key: 'second', groupKey: 'second' });
+  const reply = row('assistant-step', 'reply');
+  const task = row(workerTaskDefinition.kind, 'turn', { projectWorker: true, turn: turn.turn });
+  const clock = React.createElement('div', { key: 'running' });
+  const rows = [control, first, steering, extra];
+  const members = bubble => Array.from(bubble.props.children[0].props.children);
+  const waiting = groupRouterTurnRows([...rows, clock], true);
+  assert.equal(waiting.length, 4);
+  assert.deepEqual(members(waiting[0]), [first]);
+  assert.equal(waiting[1], steering);
+  assert.equal(waiting[2], extra);
+  assert.deepEqual(members(waiting[3]), [control, clock]);
+  for (const running of [true, false]) {
+    if (!running) Object.assign(turn, { status: 'closed', end: { data: { reason: { kind: 'completed' } } } });
+    const actions = [];
+    const status = running ? [clock] : [];
+    const groups = groupRouterTurnRows([...rows, second, task, reply, ...status], true, id => actions.push(id));
+    assert.equal(groups.length, 4);
+    assert.deepEqual(actions, [2]);
+    assert.deepEqual(members(groups[0]), [first]);
+    assert.equal(groups[0].props['data-chat-turn'], undefined);
+    assert.equal(groups[0].props.children[1], undefined);
+    assert.deepEqual(members(groups[3]), [control, second, reply, ...status]);
+    assert.equal(groups[3].props['data-chat-turn'], 2);
+    assert.deepEqual(Array.from(groups[3].props.children[1]), [task]);
+  }
+});
+
+test('only the last successful project bubble folds its own steps after steering', () => {
+  const { groupRouterTurnRows } = projectChatViews();
+  const turn = { turn: 1, status: 'closed', end: { data: { reason: { kind: 'completed' } } } };
+  const spec = { answerStep: 3 };
+  const process = { spec, turnClosed: true, hasInterleavedInput: true, hasExternalProcess: true, hasNonReplyProcess: true };
+  const useChatNodeProcess = () => process;
+  const nodeStore = new Map();
+  function row(kind, groupTree, data) {
+    nodeStore.set(kind, { kind, groupTree, location: { turn }, data });
+    return React.createElement('div', { key: kind, nodeKey: kind, nodeStore, useChatNodeProcess });
+  }
+  const tools = key => React.createElement('div', { key, groupKey: key, nodeStore, useChatNodeProcess });
+  const control = row('turn-process', 'turn', spec);
+  const input = row('steering', 'input');
+  const reply = row('assistant-step', 'reply', { step: 3 });
+  const opening = [control, tools('Shanghai'), input];
+  const members = bubble => bubble.props.children[0].props.children;
+  const [first, , last] = groupRouterTurnRows([...opening, tools('Ningbo'), reply], true);
+  assert.equal(members(first)[0].props.useChatNodeProcess(), process);
+  for (const seat of members(last)) {
+    const local = seat.props.useChatNodeProcess(seat.props.nodeKey);
+    assert.equal(local.hasInterleavedInput, false);
+    assert.equal(local.hasNonReplyProcess, true);
+    assert.equal(local.spec, spec);
+  }
+  assert.equal(process.hasInterleavedInput, true);
+  const plain = groupRouterTurnRows([...opening, reply], true).at(-1);
+  assert.equal(members(plain)[0].props.useChatNodeProcess().hasExternalProcess, false);
+  const noAnswer = groupRouterTurnRows([...opening, tools('unfinished')], true).at(-1);
+  assert.equal(members(noAnswer)[1].props.useChatNodeProcess(), process);
+  turn.end.data.reason.kind = 'error';
+  const failed = groupRouterTurnRows([...opening, tools('failed'), reply], true).at(-1);
+  assert.equal(members(failed)[1].props.useChatNodeProcess(), process);
+});
+
+test('a Worker avatar appears only when its bubble has visible content',
+  { skip: process.env.WORKPAI_TEST_EDGE !== '1', timeout: 15_000 }, async t => {
+    const browser = await chromium.launch({ channel: 'msedge' });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent(`<main data-workpai-direct-chat>
+      <div class="workpai-router-turn" data-workpai-worker-turn>
+        <div class="workpai-router-bubble"><div data-chat-running data-holding></div></div>
+      </div>
+    </main>`);
+    await page.addStyleTag({ content: readFileSync(new URL('./chat.css', import.meta.url), 'utf8') });
+    const turn = page.locator('[data-workpai-worker-turn]');
+    assert.equal(await turn.evaluate(el => getComputedStyle(el, '::before').content), 'none');
+    await page.locator('[data-chat-running]').evaluate(el => el.removeAttribute('data-holding'));
+    assert.match(await turn.evaluate(el => getComputedStyle(el, '::before').backgroundImage), /workpai-logo/u);
+  });
+
+test('the final steered reply reveals elapsed time on hover while a manually opened reply stays expanded',
+  { skip: process.env.WORKPAI_TEST_EDGE !== '1', timeout: 15_000 }, async t => {
+    const { groupRouterTurnRows } = projectChatViews();
+    const browser = await chromium.launch({ channel: 'msedge' });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.addStyleTag({ content: readFileSync(new URL('./chat.css', import.meta.url), 'utf8') });
+    const turn = { turn: 1, status: 'closed', end: { data: { reason: { kind: 'completed' } } } };
+    function row(kind, groupTree, content) {
+      const node = { kind, groupTree, location: { turn } };
+      const seat = () => React.createElement('div', { 'data-chat-flow-kind': kind }, content);
+      return React.createElement(seat, { key: kind, nodeKey: kind, nodeStore: new Map([[kind, node]]) });
+    }
+    const render = (steered, disabled = false) => {
+      const button = React.createElement('button', { 'data-turn-process': 1, 'data-open': true, disabled }, '25 s');
+      const rows = [row('turn-process', 'turn', button)];
+      if (steered) rows.push(row('tool', 'process', 'Shanghai'), row('steering', 'input', 'Ningbo'));
+      rows.push(row('next-tool', 'process', React.createElement('button', null, 'Tool details')));
+      rows.push(row('assistant-step', 'reply', 'Ningbo weather'));
+      return renderToStaticMarkup(groupRouterTurnRows(rows, true));
+    };
+    const replies = render(true, true) + render(true) + render(false);
+    await page.locator('body').evaluate((body, html) => { body.innerHTML = html; }, replies);
+    const titles = page.locator('[data-chat-flow-kind="turn-process"]');
+    const clipped = () => titles.evaluateAll(rows => rows.map(row => getComputedStyle(row).clipPath !== 'none'));
+    assert.deepEqual(await clipped(), [true, false, false]);
+    await page.getByText('Ningbo weather').first().hover();
+    assert.deepEqual(await clipped(), [false, false, false]);
+    await page.mouse.move(0, 0);
+    assert.deepEqual(await clipped(), [true, false, false]);
+    await page.keyboard.press('Tab');
+    assert.deepEqual(await clipped(), [false, false, false]);
+  });
 
 test('a Worker task stays below its reply and the running clock stays inside the same bubble', () => {
   const { workerTaskDefinition, groupRouterTurnRows } = projectChatViews();

@@ -318,6 +318,38 @@ test('exposes exact SDK turn usage through the native disclosure without inflati
   assert.deepEqual(events.filter(event => event.type === 'assistant/attempt').map(event => event.data.stream[0].chunk.usage.totalTokens), [12]);
 });
 
+test('steering separates tool steps before the result and preserves one turn on replay', () => {
+  const original = { ...assistant, id: 'assistant:original', reasoning: 'Inspect Shanghai', text: '' };
+  const firstTool = { ...tool, assistantId: original.id, state: 'completed', text: 'Shanghai' };
+  const updates = ['Ningbo', 'Tomorrow'].map(text => ({
+    id: 'user:' + text, type: 'user', state: 'accepted', text, steeredAfter: sourceId, at: assistant.at,
+  }));
+  const nextTool = { ...tool, id: 'tool:second', state: 'completed', text: 'Ningbo' };
+  const next = { ...updates[0], id: 'user:last', text: 'Summarize' };
+  const entries = [user, original, firstTool, ...updates, nextTool, next];
+  const completed = { entries: [...entries, assistant], session: { status: 'completed' },
+    turnMetrics: [{ inputIds: [sourceId, 'Ningbo', 'Tomorrow', 'last'], assistantId: assistant.id }] };
+  for (const live of [true, false]) {
+    const session = Session.create('steering-' + live);
+    const history = createNativeWorkerHistory({ session, model, projectQueue: true });
+    if (live) {
+      history.sync({ entries: [user, original, firstTool, ...updates.map(row => ({ ...row, steered: true, state: 'queued' }))],
+        session: { status: 'running' }, turnMetrics: [] });
+      history.sync({ entries, session: { status: 'running' }, turnMetrics: [] });
+      assert.equal(entriesFor(session).filter(event => event.type === 'user/message').length, 4);
+      assert.ok(!entriesFor(session).some(event => event.type === 'turn/end'));
+    }
+    history.sync(completed);
+    const events = entriesFor(session).filter(event => event.type !== 'agent/inbox/spliced');
+    assert.deepEqual(events.map(event => event.type === 'user/message' ? event.data.id : event.type), [
+      'turn/start', 'step/start', user.id, 'tool/call', 'tool/result', 'assistant/message', 'step/end',
+      'step/start', 'user:Ningbo', 'user:Tomorrow', 'tool/call', 'tool/result', 'step/end',
+      'step/start', 'user:last', 'assistant/message', 'step/end', 'turn/end',
+    ]);
+    assert.equal(history.turnForMessage(user.id).reply.messageId, assistant.id);
+  }
+});
+
 test('uses SDK ownership for merged inputs and correlates request usage for visible intermediate text', () => {
   const session = Session.create('native-projection');
   const history = createNativeWorkerHistory({ session, model });

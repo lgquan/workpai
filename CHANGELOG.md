@@ -1,5 +1,25 @@
 # 更新记录
 
+## 0.1.4 Windows release
+
+- Fixed a delay of several seconds before Continue became available after stopping a project chat on Windows.
+- 修复 Windows 上停止项目会话后需等待数秒才能继续的问题。
+
+- Click Continue to resume an interrupted project task without adding a chat message, even after restarting WorkPai. If you switch models before clicking Continue, the new model receives the original request and recent progress. Project chats now identify HTTP 402 quota errors and preserve stopped and failed turns in history.
+- 项目会话中断后，点击输入框右侧的 ▶ 即可直接恢复执行，聊天中不会额外出现「继续」气泡。重启后也能接着做。切换模型后点击继续，新模型会收到原始要求和近期进度。明确返回 HTTP 402 时会提示额度问题，历史气泡也会保留停止和失败状态。
+
+- Fixed text steering in project chats. Send a follow-up directly or select a queued message to guide the next step of a running task. Later tool calls and the reply appear in a new bubble below your message. Completed replies collapse their steps by default. Hover over the reply and click the elapsed time to review them.
+- 修复项目会话插话失败的问题。任务执行中可直接补充文字，也可选择一条排队消息插话，模型会在下一步收到补充。后续思考、工具调用和回复会在插话下方的新气泡中显示，完成后默认收起过程，悬停并点击用时可回看这段步骤。
+
+- Knowledge bases created in a project chat are now shared with that project across chats and restarts. Removing the project revokes its access and keeps the notes.
+- 修复项目会话新建知识库后下一轮无法读取的问题。新库自动授权给创建项目，移除项目时自动解除授权并保留笔记。
+
+- Fixed conversation messages showing zero tokens in project chats. Context estimates now use the latest reported model input as their total.
+- 修复项目会话中对话消息误显示为零的问题。上下文总量优先采用模型最近一次回报的输入量，三项估算按实际请求内容分摊。
+
+- WorkPai remembers the last permission you chose for each project. Existing and new chats in the same project share it across restarts.
+- 每个项目自动记住上次选择的权限。同一项目的新旧会话共享该选择，重启后自动恢复。
+
 ## 0.1.3 Windows release
 
 - Show progress before extraction and keep temporary rollback files on the same drive when possible during per-user upgrades.

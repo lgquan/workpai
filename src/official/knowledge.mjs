@@ -295,7 +295,7 @@ export async function createKnowledgeBase(dataRoot) {
   return {
     ...knowledgeReader(dataRoot),
     locate: (libraryId, kind, id) => withKnowledgeFiles(dataRoot, (db, root) => locate(db, root, libraryId, kind, id)),
-    saveLibrary(id, input) {
+    saveLibrary(id, input, newLibraryId) {
       const name = value(input.name, 80, '知识库名称');
       let description = input.description;
       if (description !== undefined) {
@@ -317,7 +317,7 @@ export async function createKnowledgeBase(dataRoot) {
           db.prepare('UPDATE knowledge_libraries SET name = ?, disk_name = ?, description = ? WHERE id = ?')
             .run(name, diskName, description, id);
         } else {
-          id = randomUUID();
+          id = newLibraryId ?? randomUUID();
           const diskName = allocateKnowledgeName(root, name, '');
           db.prepare('INSERT INTO knowledge_libraries (id, name, created_at, disk_name, description) VALUES (?, ?, ?, ?, ?)')
             .run(id, name, new Date().toISOString(), diskName, description ?? null);

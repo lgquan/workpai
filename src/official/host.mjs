@@ -35,7 +35,7 @@ import { adaptPreviewSettingsClient, createPreviewPreferences } from './preview-
 import { adaptModelProviderOrderClient, createModelProviderOrder } from './model-provider-order.mjs';
 import { createWechatBridge } from './wechat.mjs';
 import { createWorkerModels } from './worker/models.mjs';
-import { createNativeWorkerConversations } from './worker/native-conversation.mjs';
+import { createNativeWorkerConversations, projectResumeProjection } from './worker/native-conversation.mjs';
 import { resolveOfficePython } from './worker/native-skills.mjs';
 import { createProjectMemoryRunner } from './worker/memory-agent.mjs';
 import { createNativeTaskQuestions } from './worker/native-task-question.mjs';
@@ -231,11 +231,10 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
           ...(reasoningEffort && reasoningEffort !== 'default' && { reasoningEffort }) });
         await ctx.sessionController.rename({ sessionId, title: request.title });
         if (!await ctx.sessions.flush(resolved.agent.session)) throw new WorkerError('会话设置尚未保存。', 503);
-        await workers.saveSessionWorker(sessionId, projectWorkerId, workspace, { access: 'workspace-write' }, true);
         signal.throwIfAborted();
         checkAccess();
         await workers.createWorkerSession({ conversationId: sessionId, workerId: projectWorkerId, cwd: workspace, id: randomUUID(),
-          text: request.text, imageAttachments, fileAttachments, resolveModel, signal });
+          text: request.text, imageAttachments, fileAttachments, resolveModel, signal, accessLimit: 'workspace-write' });
         publishProjectChat(ctx, resolved.agent, Date.now());
         started.push({ title: request.title, sessionId });
       } catch (error) {
@@ -272,6 +271,7 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
     workerWorkspaceTools = await createWorkerWorkspaceTools(ctx);
     await ctx.sessionProjections.register(workerPerformanceProjection);
     await ctx.sessionProjections.register(workerContextProjection);
+    await ctx.sessionProjections.register(projectResumeProjection);
     await ctx.sessionProjections.register(workerSubagentProjection);
     await ctx.sessionProjections.register(workerTrajectoryTimingProjection);
     await ctx.sessionProjections.register(workerTodoProjection);
@@ -349,6 +349,7 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
       try {
         taskChats.reconcileProjects();
         await ctx.parallel('workpai/workspaces-changed');
+        await workers.pruneProjectPermissions();
         await workers.pruneKnowledgeProjects();
       }
       finally { await projectRouter.closeRemovedProjects(); }
@@ -504,7 +505,6 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
           await ctx.sessionController.rename({ sessionId: result.sessionId,
             title: `${title ? `${Array.from(title).slice(0, 40).join('')} · ` : ''}${separateDirectory ? '工作树分支' : '聊天分支'}` });
           if (!await ctx.sessions.flush(child.agent.session)) throw new WorkerError('续接会话设置尚未保存。', 503);
-          await workers.saveSessionWorker(result.sessionId, projectWorkerId, workspace.path, { access: workers.projectWorkerAccess(source) }, true);
           publishProjectChat(ctx, child.agent, Date.now());
           return Response.json(result, { status: 201 });
         } catch (error) {

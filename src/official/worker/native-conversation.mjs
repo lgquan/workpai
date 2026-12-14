@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import { appendPluginRecord } from '@deepseek-ai/dsh-session';
 import {
   DEFAULT_SESSION_LOG_COMPRESSION_LEVEL, SESSION_LOG_EXPORT_PATH,
@@ -17,6 +18,14 @@ import { isDirectProjectChat, publishProjectChat, worktreeProjectionEvent } from
 import { projectWorkerId, projectWorkerName } from './service.mjs';
 import { projectClaudeSessionPrefix, workerSessionPrefix } from './native-composer.mjs';
 import { readNativeSkill } from './native-skills.mjs';
+
+const resumeEvent = 'plugin:workpai/project-resume';
+const resumeSchema = z.string().nullable();
+export const projectResumeProjection = {
+  key: 'workPaiProjectResume', stateVersion: 1, stateSchema: resumeSchema, init: () => null,
+  apply: (state, event) => event.type === resumeEvent ? event.data.taskId : state,
+  wire: { viewSchema: resumeSchema, view: state => state, summary: false },
+};
 
 const promptMethod = 'subagents/prompt';
 const stopMethod = 'subagents/interruptByUser';
@@ -88,13 +97,13 @@ async function readPrompt(content, view, { attachments, fileUploads }) {
 
 export function createNativeWorkerConversations(ctx, workers, resolveModel, worktrees) {
   const views = new Map();
-  async function submitPrompt(view, content, requestId, signal) {
+  async function submitPrompt(view, content, requestId, signal, mode = 'queue') {
     const { imageReceipts, ...prompt } = await readPrompt(content, view, ctx);
     using binding = imageReceipts.length
       ? ctx.fileUploads.bindPrompt(view.agent, imageReceipts, requestId.toLowerCase())
       : undefined;
     await workers.createWorkerSession({ ...view.scope, id: requestId,
-      ...prompt, ...(view.direct && { fromProjectComposer: true }), resolveModel, signal });
+      ...prompt, ...(view.direct && { fromProjectComposer: true, mode }), resolveModel, signal });
     binding?.commit();
     schedule(view);
   }
@@ -158,7 +167,7 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
     const conversationId = view.scope.conversationId;
     const isArchived = () => ctx.workspaceRegistry?.archivedSessionIds?.includes(conversationId);
     const isPrompt = row => row.type === 'user' && !row.inherited && row.state !== 'cancelled';
-    const updatedAt = Date.parse(entries.findLast(isPrompt)?.at);
+    const updatedAt = Date.parse(entries.findLast(row => isPrompt(row) || row.type === 'resume')?.at);
     if (!Number.isFinite(updatedAt) || updatedAt <= view.projectActivityAt || isArchived() || view.disposed) return;
 
     if (view.projectActivityAt === undefined) {
@@ -217,6 +226,11 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
       view.history.sync(snapshot);
       if (view.direct) {
         synchronizePlanReview(view, snapshot.planReview);
+        const resumeTaskId = snapshot.session?.resumeTaskId;
+        if (resumeTaskId !== view.resumeTaskId) {
+          view.resumeTaskId = resumeTaskId;
+          appendPluginRecord(view.session, resumeEvent, { taskId: resumeTaskId ?? null });
+        }
         const waiting = snapshot.session?.execution?.stage === 'waiting-workspace-write';
         if (waiting !== Boolean(view.waitingForWrite)) {
           view.waitingForWrite = waiting;
@@ -538,7 +552,16 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
         if (method === promptMethod || method === ordinaryPromptMethod) {
           const mode = method === ordinaryPromptMethod ? input.mode : input.delivery;
           if (mode !== 'queue' && mode !== 'steer') throw new WorkerError('消息的发送方式无效。');
-          await submitPrompt(view, input.content, input.requestId, request.signal);
+          // The native Continue button submits an empty prompt. Only accept it for the displayed project turn.
+          if (view.direct && method === ordinaryPromptMethod && mode === 'queue' && Array.isArray(input.content)
+              && input.content.length === 0 && typeof input.resumeFrom === 'string') {
+            await workers.createWorkerSession({ ...view.scope, id: input.requestId, resumeFrom: input.resumeFrom,
+              resumeLanguage: input.resumeLanguage, fromProjectComposer: true,
+              mode, resolveModel, signal: request.signal });
+            schedule(view);
+          } else {
+            await submitPrompt(view, input.content, input.requestId, request.signal, mode);
+          }
           return accepted(method === ordinaryPromptMethod ? { accepted: true } : { messageId: `user:${input.requestId.toLowerCase()}` });
         }
         await workers.stopWorker(view.scope);

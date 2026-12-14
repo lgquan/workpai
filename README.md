@@ -4,7 +4,7 @@
 
 WorkPai is a local-first AI workspace for software projects on Windows. Write and review code with WorkPai Worker, find past decisions with the project assistant, or talk to Marina, your personal assistant, by voice or through WeChat.
 
-**0.1.3 Windows release** · [Download installer](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js 24.9.0 or later for source builds · Requires your own API key
+**0.1.4 Windows release** · [Download installer](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js 24.9.0 or later for source builds · Requires your own API key
 
 ## Quick start
 
@@ -42,7 +42,7 @@ Create the provider and select the model in a project conversation. Your provide
 
 | What you want to do | Where to start |
 | --- | --- |
-| Write and review code | Choose the model and file permissions for each conversation. Ask WorkPai Worker to propose a change, implement it, and run tests. |
+| Write and review code | Choose a model for each conversation and set file permissions once per project. Ask WorkPai Worker to propose a change, implement it, and run tests. |
 | Find a past decision | Search **Memory** (记忆) within a conversation or across the project. The project assistant can also look up original messages and tasks. |
 | Track progress | Open **Tasks** (任务) to review progress, next steps, and supporting evidence. You and the Worker can both update the board. |
 | Use tools and reference material | Select **+** in the message box to choose a skill, an MCP connector, or a knowledge base authorized for the project. The skill marketplace installs skills bundled with the source. |

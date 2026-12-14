@@ -157,6 +157,29 @@ test('Worker transcript streams readable reasoning and visible text and acknowle
       cacheWriteTokens: 3, reasoningTokens: 2, complete: true } });
 });
 
+test('project steering is acknowledged at its first top-level model request and respects result boundaries', async () => {
+  const events = [];
+  const inputs = new Set(['first', 'update', 'next', 'extra']);
+  const observe = createSdkChatTranscript(inputs, event => events.push(event), undefined, new Set(), 'first');
+  const request = { type: 'system', subtype: 'status', status: 'requesting', user_message_uuids: ['first', 'update', 'unknown'] };
+  await observe({ ...request, user_message_uuids: ['first'] });
+  await observe({ ...request, parent_tool_use_id: 'child' });
+  await observe({ ...request, status: 'compacting' });
+  assert.deepEqual(events, []);
+  await observe({ type: 'stream_event', user_message_uuid: 'first' });
+  await observe(request);
+  await observe(request);
+  assert.equal(events.length, 2);
+  assert.equal(events[1].sameTurnAs, 'first');
+  assert.ok(Number.isFinite(Date.parse(events[1].admittedAt)));
+  await observe({ type: 'result', subtype: 'success', user_message_uuids: ['first', 'update'] });
+  await observe({ ...request, user_message_uuids: ['next', 'extra'] });
+  assert.deepEqual(events.filter(event => event.type === 'chat-input').map(event => [event.id, event.sameTurnAs]), [
+    ['first', undefined], ['update', 'first'], ['next', undefined], ['extra', 'next'],
+  ]);
+  assert.equal(events.at(-1).admittedAt, events.at(-2).admittedAt);
+});
+
 test('completed SDK reasoning fills a missing stream kind without replacing the visible reply anchor', async () => {
   const reasoning = '细节 '.repeat(11_000) + '检查结束。';
   const events = [];

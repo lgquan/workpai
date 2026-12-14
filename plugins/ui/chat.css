@@ -307,8 +307,12 @@ body[data-ds-dark-theme] :is([data-workpai-main-chat], .workpai-session-coordina
 }
 
 @media (hover: hover) {
-  [data-workpai-turn-completed] > .workpai-router-bubble:not(:hover, :has(:focus-visible), :has([data-turn-process][data-open])) {
-    &:has(> [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'], [data-turn-process-hidden], [hidden]))
+  [data-workpai-turn-completed] > .workpai-router-bubble:not(:hover, :has(:focus-visible)) {
+    /* Keep the elapsed time visible when the reader opens the process. */
+    &:is(
+      [data-workpai-steered]:has([data-turn-process]:disabled),
+      :not(:has([data-turn-process][data-open]))
+    ):has(> [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'], [data-turn-process-hidden], [hidden]))
       > [data-chat-flow-kind='turn-process'] {
       /* Take the header out of the bubble layout while keeping its button in the tab order. */
       position: absolute;
@@ -343,11 +347,6 @@ body[data-ds-dark-theme] :is([data-workpai-main-chat], .workpai-session-coordina
 
 .workpai-router-turn[data-workpai-worker-turn] {
   --workpai-assistant-name: 'Worker';
-
-  &::before {
-    content: 'W';
-    background: var(--dsw-alias-bg-layer-2);
-  }
 
   & > .workpai-router-bubble {
     --workpai-chat-bubble-bg: var(--dsw-alias-bg-layer-2);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { sampleClaudeContext, sampleCompactedContext } from './context-usage.mjs';
+import { contextForRecord, measureRequestContext, sampleClaudeContext, sampleCompactedContext } from './context-usage.mjs';
 
 test('Claude context uses a summary sample and the resolved model capacity when available', async () => {
   const signal = new AbortController().signal;
@@ -42,6 +42,65 @@ test('Claude context details count only categories occupying the context window'
   }, undefined, signal);
   assert.deepEqual(sample, { usedTokens: 2_000, contextWindow: 100_000,
     breakdown: { systemTokens: 400, toolsTokens: 400, messageTokens: 900 } });
+});
+
+test('a reported input needs only a window from the model or SDK', async () => {
+  const request = measureRequestContext({ messages: [{ role: 'user', content: 'Hi' }] }, 28_016);
+  const signal = new AbortController().signal;
+  let calls = 0;
+  const query = { async getContextUsage() {
+    calls++;
+    return { totalTokens: 30_697, rawMaxTokens: 200_000 };
+  } };
+  assert.deepEqual(await sampleClaudeContext(query, 1_048_576, signal, request), { ...request, contextWindow: 1_048_576 });
+  assert.equal(calls, 0);
+  assert.deepEqual(await sampleClaudeContext(query, undefined, signal, request), { ...request, contextWindow: 200_000 });
+  assert.equal(calls, 1);
+});
+
+test('a missing SDK message category is unavailable even when other categories sum to the total', async () => {
+  const query = { getContextUsage: async () => ({ totalTokens: 30_697, categories: [
+    { id: 'system_prompt', kind: 'used', tokens: 3253 }, { id: 'system_tools', kind: 'used', tokens: 25377 },
+    { id: 'skills', kind: 'used', tokens: 2067 },
+  ] }) };
+  assert.deepEqual(await sampleClaudeContext(query, 1_048_576, new AbortController().signal),
+    { usedTokens: 30_697, contextWindow: 1_048_576 });
+});
+
+test('request categories share the provider input total even with large tool schemas and short messages', () => {
+  const body = { system: [{ type: 'text', text: 'Instructions' }], tools: [{ name: 'Read', description: 'x'.repeat(120_000) }],
+    messages: [{ role: 'user', content: 'Hi' }] };
+  for (const total of [1, 27_961, 28_003, 28_016]) {
+    const { usedTokens, breakdown } = measureRequestContext(body, total);
+    assert.equal(usedTokens, total);
+    assert.equal(breakdown.systemTokens + breakdown.toolsTokens + breakdown.messageTokens, total);
+    assert.ok(breakdown.messageTokens > 0 && breakdown.systemTokens >= 0 && breakdown.toolsTokens >= 0);
+  }
+  const before = measureRequestContext(body, 28_016);
+  body.messages.push({ role: 'assistant', content: 'y'.repeat(4000) });
+  assert.ok(measureRequestContext(body, 28_016).breakdown.messageTokens > before.breakdown.messageTokens);
+  for (const invalid of [undefined, 0, -1, NaN]) assert.equal(measureRequestContext(body, invalid), undefined);
+});
+
+test('inline media bytes are not counted as dialogue text in either protocol', () => {
+  for (const block of [data => ({ type: 'image_url', image_url: { url: 'data:image/png;base64,' + data } }),
+    data => ({ type: 'tool_result', content: [{ type: 'image', source: { type: 'base64', data } }] })]) {
+    const measure = data => measureRequestContext({ system: 'instructions', messages: [{ role: 'user', content: [block(data)] }] }, 5000);
+    assert.deepEqual(measure('abc'), measure('abc'.repeat(30_000)));
+  }
+});
+
+test('legacy zero breakdowns recover only the corresponding input without inventing categories', () => {
+  const contextUsage = { sessionId: 'session', sampledAt: '2026-12-14T17:45:00.498Z', usedTokens: 30_697, contextWindow: 1_048_576,
+    breakdown: { systemTokens: 3253, toolsTokens: 25377, messageTokens: 0 } };
+  const record = { contextUsage, sessionId: 'session', turnMetrics: [{ outcome: 'completed', assistantId: 'assistant:last:session',
+    requests: [{ assistantId: 'last', finishedAt: '2026-12-14T17:45:00.477Z', usage: { inputTokens: 28_016, complete: true } }] }] };
+  const original = structuredClone(record);
+  assert.equal(contextForRecord(record).usedTokens, 28_016);
+  assert.equal(contextForRecord(record).breakdown, undefined);
+  assert.deepEqual(record, original);
+  assert.equal(contextForRecord({ ...record, chatInputs: [{ manualCompact: true }] }).usedTokens, 30_697);
+  assert.equal(contextForRecord({ ...record, sessionId: 'other' }).usedTokens, 30_697);
 });
 
 test('confirmed compaction uses a live sample or the boundary count and a known window', async () => {

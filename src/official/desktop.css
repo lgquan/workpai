@@ -101,8 +101,8 @@
     transform: none;
   }
 
-  /* Use the desktop primary action for send and both DSH stop variants. */
-  [data-workpai-send]:is([data-sending], :has(> svg > path[fill="currentColor"])),
+  /* Send, continue and stop share the primary action. Stop can also appear separately. */
+  [data-workpai-send],
   button:not([aria-haspopup]):has(> svg > rect) {
     --dsw-alias-button-info-fill: var(--wh-action, light-dark(#29292c, #ededf0));
     --dsw-alias-button-info-hover: color-mix(in srgb, var(--dsw-alias-button-info-fill) 90%, currentColor);

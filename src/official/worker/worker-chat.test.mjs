@@ -34,7 +34,10 @@ async function workerFixture(t, run, { resolveModel = () => selectedModel, ...de
   } };
   const history = new Map();
   const modelResolutions = [];
-  const workspaces = new Map([['work', { id: 'work', path: workspace }], ['other', { id: 'other', path: otherWorkspace }]]);
+  const workspaces = new Map([
+    ['work', { id: 'work', path: workspace, sessionIds: ['session-main', 'session-unused'] }],
+    ['other', { id: 'other', path: otherWorkspace, sessionIds: ['session-other'] }],
+  ]);
   const options = {
     dataRoot: join(root, 'data'), run,
     workspaceRegistry: { list: () => [...workspaces.values()], get: id => workspaces.get(id) },
@@ -52,7 +55,7 @@ async function workerFixture(t, run, { resolveModel = () => selectedModel, ...de
     await rm(root, { recursive: true, force: true });
   });
   return {
-    get service() { return service; }, workspace, history, modelResolutions, dataRoot: options.dataRoot,
+    get service() { return service; }, workspace, workspaces, history, modelResolutions, dataRoot: options.dataRoot,
     async restart(rewriteState) {
       await service.close();
       if (rewriteState) await inspectWorkerState(options.dataRoot, rewriteState);
@@ -214,6 +217,192 @@ test('project chat reuses its Claude session and retains execution evidence with
   assert.equal(calls[2].resume, undefined);
   assert.equal(fixture.service.projectWorkerWorkspace(fixture.workspace).id, 'work');
   await assert.rejects(fixture.service.runProjectWorker({ ...scope, cwd: join(fixture.workspace, 'unregistered'), id: randomUUID(), text: '未登记' }), /工作区/u);
+});
+
+test('project continuation targets the last stopped turn once and hands off evidence after a model change', async t => {
+  const calls = [];
+  const ready = Promise.withResolvers();
+  const fixture = await workerFixture(t, async input => {
+    calls.push({ prompt: input.prompt, sessionId: input.sessionId });
+    await input.onEvent({ type: 'started', sessionId: calls.length < 3 ? sdkSession : randomUUID() });
+    await input.onEvent({ type: 'chat-input', id: input.promptId });
+    if (calls.length === 1) {
+      await input.onEvent({ type: 'activity', id: 'write', tool: 'Write', target: 'index.html', state: 'running' });
+      await input.onEvent({ type: 'activity', id: 'write', tool: 'Write', state: 'completed', resultPreview: 'saved hero layout' });
+      ready.resolve();
+      await once(input.signal, 'abort');
+      throw input.signal.reason;
+    }
+    if (calls.length === 2) throw new Error('billing_error');
+    await input.onEvent({ type: 'chat-turn', inputIds: [input.promptId], status: 'completed', output: 'Done' });
+    return { text: 'Done' };
+  }, { workerOnly: true });
+  const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace };
+  const resume = (id, resumeFrom, model = selectedModel) => fixture.service.createWorkerSession({
+    ...scope, id, resumeFrom, resumeLanguage: 'en', fromProjectComposer: true, resolveModel: () => model,
+  });
+  const first = randomUUID();
+  const detail = sessionPath(scope.conversationId, projectWorkerId) + '/' + first;
+  await fixture.service.createWorkerSession({ ...scope, id: first, text: 'Implement the landing page',
+    fromProjectComposer: true, resolveModel: () => selectedModel });
+  await ready.promise;
+  await fixture.service.stopWorker(scope);
+  await workerStatus(fixture.request, detail, 'cancelled');
+  await fixture.restart();
+  assert.equal((await fixture.service.readWorkerSession(scope)).session.resumeTaskId, first);
+  const second = randomUUID();
+  await Promise.all([
+    resume(second, first),
+    assert.rejects(resume(randomUUID(), first), { status: 409 }),
+  ]);
+  const failed = await workerStatus(fixture.request, detail, 'failed');
+  assert.equal(calls[1].sessionId, sdkSession);
+  assert.equal(failed.session.resumeTaskId, second);
+  await fixture.restart();
+  await resume(randomUUID(), second, { ...selectedModel, model: 'other' });
+  const finished = await workerStatus(fixture.request, detail, 'completed');
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].sessionId, undefined);
+  assert.match(calls[2].prompt, /Implement the landing page/u);
+  assert.match(calls[2].prompt, /saved hero layout/u);
+  assert.equal(finished.session.resumeTaskId, undefined);
+  assert.deepEqual(finished.entries.filter(row => row.type === 'user').map(row => row.text),
+    ['Implement the landing page']);
+  assert.equal(finished.entries.filter(row => row.type === 'resume').length, 2);
+  assert.match(calls[1].prompt, /^Resume the interrupted task/u);
+  const memory = await fixture.service.readProjectMemoryHistory(scope.conversationId, scope.cwd, t.signal);
+  assert.deepEqual(memory.entries.map(row => row.text), ['Implement the landing page', 'Done']);
+  assert.deepEqual(memory.turns.map(turn => turn.id), [`user:${first}`]);
+  for (const live of [false, true]) {
+    const session = Session.create('project-resume');
+    const history = createNativeWorkerHistory({ session, projectQueue: true });
+    if (live) history.sync({ entries: [{ ...finished.entries[0], turnOutcome: undefined }], task: { status: 'running' } });
+    history.sync(finished);
+    assert.deepEqual(session.snapshotEvents().filter(event => event.type === 'user/message').map(event => event.data.id),
+      [`user:${first}`]);
+    assert.deepEqual(session.snapshotEvents().filter(event => event.type === 'turn/end').map(event => event.data.reason.kind),
+      ['aborted', 'error', 'completed']);
+  }
+  await assert.rejects(resume(randomUUID(), second), { status: 409 });
+});
+
+test('project continuation retains the request and accepted steering when the SDK rejects its prior session', { timeout: 5000 }, async t => {
+  const calls = [];
+  const started = Promise.withResolvers();
+  const fixture = await workerFixture(t, async input => {
+    calls.push({ prompt: input.prompt, sessionId: input.sessionId });
+    if (calls.length === 2) throw new ClaudeContextWindowError(true);
+    await input.onEvent({ type: 'started', sessionId: calls.length === 1 ? sdkSession : randomUUID() });
+    await input.onEvent({ type: 'chat-input', id: input.promptId });
+    if (calls.length === 1) {
+      started.resolve();
+      for await (const message of input.messages) {
+        await input.onEvent({ type: 'chat-input', id: message.id, sameTurnAs: input.promptId, admittedAt: new Date().toISOString() });
+        throw new Error('fixture service unavailable');
+      }
+    }
+    return { text: 'Done' };
+  }, { workerOnly: true });
+  const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace,
+    fromProjectComposer: true, resolveModel: () => selectedModel };
+  const first = randomUUID();
+  const detail = sessionPath(scope.conversationId, projectWorkerId) + '/' + first;
+  await fixture.service.createWorkerSession({ ...scope, id: first, text: 'Update the page' });
+  await started.promise;
+  await fixture.service.createWorkerSession({ ...scope, id: randomUUID(), mode: 'steer', text: 'Keep the title' });
+  await workerStatus(fixture.request, detail, 'failed');
+  await fixture.service.createWorkerSession({ ...scope, id: randomUUID(), resumeFrom: first });
+  await workerStatus(fixture.request, detail, 'completed');
+  assert.deepEqual(calls.map(call => call.sessionId), [undefined, sdkSession, undefined]);
+  assert.match(calls[2].prompt, /Update the page.*Keep the title.*先核对/su);
+});
+
+test('project permissions follow the last selection across chats and restarts, isolated by workspace', async t => {
+  const fixture = await workerFixture(t, undefined, { workerOnly: true });
+  const access = async id => (await responseJson(await fixture.request('?conversationId=' + id))).projectWorker.access;
+  const change = async (id, value) => responseJson(await fixture.request('/conversations/' + id + '/' + projectWorkerId, 'PATCH', { access: value }));
+  assert.equal(await access('session-main'), 'workspace-write');
+  assert.deepEqual(await change('session-main', 'full-access'), { override: { access: 'full-access' } });
+  assert.equal(await access('session-unused'), 'full-access');
+  assert.equal(await access('session-other'), 'workspace-write');
+  await fixture.restart();
+  assert.equal((await fixture.service.snapshot('session-new', fixture.workspace)).projectWorker.access, 'full-access');
+  await change('session-unused', 'read-only');
+  assert.equal(await access('session-main'), 'read-only');
+  await change('session-other', 'full-access');
+  await fixture.restart();
+  assert.equal(await access('session-main'), 'read-only');
+  assert.equal(await access('session-other'), 'full-access');
+  const workspace = fixture.workspaces.get('work');
+  fixture.workspaces.delete('work');
+  await fixture.service.pruneProjectPermissions();
+  fixture.workspaces.set('work', workspace);
+  assert.equal(await access('session-main'), 'workspace-write');
+  assert.equal(await access('session-other'), 'full-access');
+});
+
+test('legacy project permissions migrate in save order without moving model settings', async t => {
+  const fixture = await workerFixture(t, undefined, { workerOnly: true });
+  await fixture.restart(state => {
+    delete state.projectPermissions;
+    state.overrides = [
+      { conversationId: 'session-unused', workerId: projectWorkerId, settings: { access: 'read-only', model: selectedModel } },
+      { conversationId: 'session-other', workerId: projectWorkerId, settings: { access: 'read-only' } },
+      { conversationId: 'session-main', workerId: projectWorkerId, settings: { access: 'full-access' } },
+    ];
+  });
+  assert.equal((await fixture.service.snapshot('session-unused', fixture.workspace)).projectWorker.access, 'full-access');
+  await fixture.restart(state => {
+    assert.deepEqual(state.projectPermissions, { work: 'full-access', other: 'read-only' });
+    assert.deepEqual(state.overrides, [{ conversationId: 'session-unused', workerId: projectWorkerId, settings: { model: selectedModel } }]);
+  });
+});
+
+test('project permission increases apply to future turns and parallel work keeps its own ceiling', { timeout: 10000 }, async t => {
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const calls = [];
+  const fixture = await workerFixture(t, async input => {
+    calls.push(input.access);
+    await input.onEvent({ type: 'started', sessionId: sdkSession });
+    started.resolve(input.signal);
+    await finish.promise;
+    return { text: input.prompt, sessionId: sdkSession };
+  }, { workerOnly: true });
+  const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace, resolveModel: () => selectedModel };
+  async function submit(text, accessLimit) {
+    const id = randomUUID();
+    await fixture.service.createWorkerSession({ ...scope, text, id, accessLimit });
+    return sessionPath(scope.conversationId, projectWorkerId) + '/' + id;
+  }
+  const first = await submit('First');
+  const signal = await started.promise;
+  const queued = await submit('Already queued');
+  await fixture.service.saveSessionWorker('session-unused', projectWorkerId, fixture.workspace, { access: 'full-access' }, true);
+  assert.equal(signal.aborted, false);
+  finish.resolve();
+  await workerStatus(fixture.request, first, 'completed');
+  await workerStatus(fixture.request, queued, 'completed');
+  await workerStatus(fixture.request, await submit('Parallel', 'workspace-write'), 'completed');
+  await workerStatus(fixture.request, await submit('Next'), 'completed');
+  assert.deepEqual(calls, ['workspace-write', 'workspace-write', 'workspace-write', 'full-access']);
+});
+
+test('project permission revocation stops active writes in another chat', { timeout: 10000 }, async t => {
+  const started = Promise.withResolvers();
+  const fixture = await workerFixture(t, async ({ signal, access }) => {
+    started.resolve({ signal, access });
+    await once(signal, 'abort');
+    signal.throwIfAborted();
+  }, { workerOnly: true });
+  const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace };
+  const id = randomUUID();
+  await fixture.service.createWorkerSession({ ...scope, id, text: 'Write', resolveModel: () => selectedModel });
+  const active = await started.promise;
+  assert.equal(active.access, 'workspace-write');
+  await fixture.service.saveSessionWorker('session-unused', projectWorkerId, fixture.workspace, { access: 'read-only' }, true);
+  assert.equal(active.signal.aborted, true);
+  await workerStatus(fixture.request, sessionPath(scope.conversationId, projectWorkerId) + '/' + id, 'cancelled');
 });
 
 test('project activity lookup reads the latest uncancelled direct chat input from Worker state', async t => {
@@ -506,6 +695,7 @@ test('WorkPai Worker exposes knowledge tools for arbitrary follow-ups and requir
   const folderToKeep = knowledge.saveFolder(library.id, undefined, { name: '旧资料' });
   const childNote = knowledge.saveDocument(library.id, undefined, { title: '原记录', text: '# 内容', folderId: folderToKeep.id });
   const privateNote = knowledge.saveDocument(other.id, undefined, { title: 'README', text: '# 私有原文' });
+  let published;
   const reference = '嗯，刚提到的那份可以下架了。';
   const fixture = await workerFixture(t, async input => {
     assert.equal(input.access, 'read-only');
@@ -539,6 +729,14 @@ test('WorkPai Worker exposes knowledge tools for arbitrary follow-ups and requir
         title: '第一份', text: '# 内容' });
       await input.manageKnowledge({ action: 'edit_note', libraryId: createdLibrary.id, documentId: created.id, title: '验收' });
       assert.equal(knowledge.document(createdLibrary.id, created.id).title, '验收');
+      published = { libraryId: createdLibrary.id, documentId: created.id };
+    } else if (input.prompt === '读取刚建的发布资料') {
+      const result = await input.readKnowledge({ action: 'read_note', ...published });
+      assert.equal(result.text, '# 内容');
+      const search = await input.lookupKnowledge({ query: '验收', libraryId: published.libraryId });
+      assert.equal(search.matches[0].documentId, published.documentId);
+    } else if (input.prompt === '核对撤权') {
+      await assert.rejects(input.readKnowledge({ action: 'read_note', ...published }), { status: 403 });
     } else {
       const list = await input.readKnowledge({ action: 'list_libraries' });
       assert.deepEqual(list.entries.map(entry => entry.id), [library.id]);
@@ -547,10 +745,9 @@ test('WorkPai Worker exposes knowledge tools for arbitrary follow-ups and requir
     return { text: '已核对', sessionId: sdkSession };
   }, { workerOnly: true, knowledge });
   const { workspace, request } = fixture;
-  const conversationId = 'session-main';
   await fixture.service.updateKnowledgeProjects(library.id, ['work']);
-  await fixture.service.saveSessionWorker(conversationId, projectWorkerId, workspace, { access: 'read-only' }, true);
-  async function send(text, decisions = []) {
+  await fixture.service.saveSessionWorker('session-main', projectWorkerId, workspace, { access: 'read-only' }, true);
+  async function send(text, decisions = [], conversationId = 'session-main') {
     const id = randomUUID();
     const outcome = fixture.service.runProjectWorker({ conversationId, cwd: workspace, resolveModel: () => selectedModel, id, text });
     const answered = new Set();
@@ -564,6 +761,7 @@ test('WorkPai Worker exposes knowledge tools for arbitrary follow-ups and requir
       assert.ok(question, 'Missing confirmation ' + index + ' for ' + text);
       assert.equal(question.taskId, id);
       assert.match(question.questions[0].question, /允许/u);
+      if (question.questions[0].question.includes('创建知识库')) assert.match(question.questions[0].question, /授权当前项目/u);
       answered.add(question.id);
       await responseJson(await request('/questions/' + question.id, 'POST', { conversationId, answers: [{ selected: [selected] }] }));
     }
@@ -578,6 +776,28 @@ test('WorkPai Worker exposes knowledge tools for arbitrary follow-ups and requir
   await send('给我找找我自己存的东西。', ['允许一次']);
   await send('再查本项目资料');
   await send('给发布材料单开一套。', Array(4).fill('允许一次'));
+  await send('读取刚建的发布资料');
+  await fixture.restart();
+  await send('读取刚建的发布资料', [], 'session-unused');
+  const selectedProjects = () => fixture.service.knowledgeProjects(published.libraryId).filter(row => row.selected).map(row => row.id);
+  assert.deepEqual(selectedProjects(), ['work']);
+  assert.ok(fixture.service.projectKnowledgeLibraries(workspace).some(row => row.id === published.libraryId));
+  assert.deepEqual(fixture.service.projectKnowledgeLibraries(fixture.workspaces.get('other').path), []);
+  await fixture.service.updateKnowledgeProjects(published.libraryId, []);
+  await send('核对撤权');
+  await fixture.service.updateKnowledgeProjects(published.libraryId, ['work', 'other']);
+  const original = fixture.workspaces.get('work');
+  fixture.workspaces.delete('work');
+  await fixture.service.pruneKnowledgeProjects();
+  fixture.workspaces.set('work', original);
+  assert.deepEqual(selectedProjects(), ['other']);
+  await fixture.restart(state => {
+    state.projectKnowledge[published.libraryId].push('removed-project');
+    state.projectKnowledge['interrupted-creation'] = ['work'];
+  });
+  const restored = await inspectWorkerState(fixture.dataRoot);
+  assert.deepEqual(restored.projectKnowledge, { [published.libraryId]: ['other'] });
+  assert.equal(knowledge.document(published.libraryId, published.documentId).text, '# 内容');
   assert.equal(knowledge.document(other.id, privateNote.id).text, privateNote.text);
   assert.deepEqual(knowledge.detail(library.id).documents.map(document => document.id), [childNote.id]);
   await responseJson(await request(`/knowledge/${library.id}/folders/${folderToKeep.id}`, 'DELETE'));
@@ -617,6 +837,91 @@ test('WorkPai Worker inspects and updates disabled skills on request without mak
     assert.equal(result.text, '已核对', `${text}: ${JSON.stringify(result)}`);
   }
   assert.ok(!(await fixture.service.marketSkills()).some(skill => skill.id === id));
+});
+
+test('project steering moves only the selected queue row and delivers direct input once to the running turn', { timeout: 6000 }, async t => {
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const settled = Promise.withResolvers();
+  let admittedAt;
+  const release = Promise.withResolvers();
+  const runs = [];
+  const received = [];
+  const fixture = await workerFixture(t, async input => {
+    runs.push(input.prompt);
+    await input.onEvent({ type: 'started', sessionId: sdkSession });
+    await input.onEvent({ type: 'chat-input', id: input.promptId });
+    if (runs.length === 1) {
+      started.resolve();
+      for await (const message of input.messages) {
+        received.push(message);
+        if (received.length === 2) {
+          await finish.promise;
+          admittedAt = new Date().toISOString();
+          for (const row of received) {
+            await input.onEvent({ type: 'chat-input', id: row.id, sameTurnAs: input.promptId, admittedAt });
+          }
+          await input.onEvent({ type: 'chat-turn', inputIds: [input.promptId, ...received.map(row => row.id)],
+            status: 'completed', output: 'Updated' });
+        }
+      }
+      settled.resolve();
+      await release.promise;
+    } else {
+      await input.onEvent({ type: 'chat-turn', inputIds: [input.promptId], status: 'completed', output: input.prompt });
+    }
+    return { text: input.prompt, sessionId: sdkSession };
+  }, { workerOnly: true });
+  const scope = { conversationId: 'session-main', cwd: fixture.workspace, workerId: projectWorkerId };
+  const send = (id, text, mode = 'queue') => fixture.service.createWorkerSession({
+    ...scope, id, text, mode, fromProjectComposer: true, resolveModel: () => selectedModel,
+  });
+  const steer = id => fixture.service.updateProjectQueue({ ...scope, itemId: 'user:' + id, action: { kind: 'steer' } });
+  const session = Session.create('project-steering');
+  const history = createNativeWorkerHistory({ session, projectQueue: true });
+  const sync = async () => history.sync(await fixture.service.readWorkerSession(scope));
+  const inbox = target => session.snapshotEvents().filter(event => event.type === 'agent/inbox/spliced' && event.data.target === target)
+    .reduce((items, { data }) => {
+      items.splice(data.start, data.removedCount ?? 0, ...data.inserted.map(row => row.id));
+      return items;
+    }, []);
+  const [first, waiting, selected, direct, late] = Array.from({ length: 5 }, () => randomUUID());
+  try {
+    await send(first, 'First');
+    await started.promise;
+    await send(waiting, 'Wait');
+    await send(selected, 'Second');
+    await sync();
+    assert.deepEqual(inbox('next-turn'), ['user:' + waiting, 'user:' + selected]);
+    await fixture.service.updateProjectQueue({ ...scope, itemId: 'user:' + selected,
+      action: { kind: 'edit', content: [{ type: 'text', text: 'Edited' }] } });
+    await Promise.all([steer(selected), steer(selected)]);
+    await Promise.all([send(direct, 'Third', 'steer'), send(direct, 'Third', 'steer')]);
+    await sync();
+    assert.deepEqual(received, [{ id: selected, text: 'Edited' }, { id: direct, text: 'Third' }]);
+    assert.deepEqual(inbox('next-turn'), ['user:' + waiting]);
+    assert.deepEqual(inbox('next-step'), ['user:' + selected, 'user:' + direct]);
+    finish.resolve();
+    await settled.promise;
+    await steer(waiting);
+    await send(late, 'Late', 'steer');
+    await sync();
+    assert.deepEqual(inbox('next-step'), []);
+    assert.deepEqual(inbox('next-turn'), ['user:' + waiting, 'user:' + late]);
+    assert.deepEqual(session.snapshotEvents().filter(event => event.type === 'user/message').map(event => event.data.id),
+      [first, selected, direct].map(id => 'user:' + id));
+  } finally {
+    finish.resolve();
+    release.resolve();
+  }
+  await workerStatus(fixture.request, sessionPath(scope.conversationId, projectWorkerId) + '/' + first, 'completed');
+  assert.deepEqual(runs, ['First', 'Wait', 'Late']);
+  await fixture.restart();
+  const { entries } = await fixture.service.readWorkerSession(scope);
+  assert.deepEqual(entries.filter(row => row.steeredAfter === first).map(row => [row.id, row.at]),
+    [['user:' + selected, admittedAt], ['user:' + direct, admittedAt]]);
+  assert.deepEqual(entries.filter(row => row.type === 'user').map(row => row.id).sort(),
+    [first, waiting, selected, direct, late].map(id => 'user:' + id).sort());
 });
 
 test('a pending Claude project message survives shutdown and starts once after recovery', async t => {

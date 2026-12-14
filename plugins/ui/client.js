@@ -1,7 +1,7 @@
 window.__ModuleLoader__.load({
   id: 'ui',
   factory: require => {
-    const { Component, Fragment, createContext, createElement: h, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = require('react');
+    const { Component, Fragment, cloneElement, createContext, createElement: h, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = require('react');
     let uiLocale;
     const subscribeLanguage = notify => uiLocale.subscribe(notify);
     const currentLanguage = () => uiLocale.getSnapshot().active;
@@ -1373,16 +1373,6 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function installWorkerQueue(slots) {
-      return wrapSlotEntries(slots, 'conversation.input.dock', (options, original) => {
-        if (options.id !== 'queue') return;
-        return function WorkerQueueDock(props) {
-          const project = useContext(DirectProjectContext);
-          return h(original, { ...props, disableSteer: Boolean(project) });
-        };
-      });
-    }
-
     function installWorkerCompactionTimer(slots) {
       return wrapSlotEntries(slots, 'conversation.chat.node', (options, original) => {
         if (options.key !== 'manual-compaction') return;
@@ -1510,10 +1500,37 @@ window.__ModuleLoader__.load({
       return () => { trajectory(); messageActions(); composer(); };
     }
 
+    function foldableSteeredRows(rows) {
+      const { nodeStore, nodeKey, useChatNodeProcess } = rows[0].props;
+      const answerStep = nodeStore.get(nodeKey)?.data?.answerStep;
+      if (answerStep == null || !useChatNodeProcess) return rows;
+
+      // DSH keeps the entire turn open around interleaved input. The last bubble
+      // starts after that input, so only its own steps belong to its disclosure.
+      let hasAnswer = false;
+      let hasSteps = false;
+      let hasEarlierReply = false;
+      for (const row of rows.slice(1)) {
+        const node = nodeStore.get(row.props.nodeKey);
+        if (node?.kind !== 'assistant-step' || row.props.groupPart === 'reasoning') hasSteps = true;
+        else if (node.data.step === answerStep) hasAnswer = true;
+        else hasEarlierReply = true;
+      }
+      if (!hasAnswer) return rows;
+
+      function useBubbleProcess(key, select) {
+        const process = useChatNodeProcess(key);
+        const local = process?.hasInterleavedInput ? { ...process, hasInterleavedInput: false,
+          hasExternalProcess: hasSteps || hasEarlierReply, hasNonReplyProcess: hasSteps } : process;
+        return select ? select(local) : local;
+      }
+      return rows.map(row => cloneElement(row, { useChatNodeProcess: useBubbleProcess }));
+    }
+
     function groupRouterTurnRows(rows, directProject = false, renderReplyActions) {
       const entries = [];
       const tasksByTurn = new Map();
-      const turns = new Set();
+      const lastBubble = new Map();
       let group;
       let openWorker;
       for (const row of rows) {
@@ -1533,26 +1550,39 @@ window.__ModuleLoader__.load({
           entries.push({ row, taskTurn });
           continue;
         }
-        if (group && (groupKey !== undefined || (rowTurn?.turn === group.turn
-          && node?.groupTree !== 'exchange' && node?.groupTree !== 'input' && node?.groupTree !== 'turn'))) {
-          group.members.push(row);
-        } else if (rowTurn && node.kind === 'turn-process') {
-          group = { turn: rowTurn.turn, members: [row],
+        const previous = directProject && rowTurn && lastBubble.get(rowTurn.turn);
+        const continuation = previous && (node.kind === 'steering' || node.kind === 'user');
+        if (continuation || (rowTurn && node.kind === 'turn-process')) {
+          // DSH owns a single process control per turn. Attach it and the live clock
+          // to the latest bubble, leaving earlier steps above the accepted input.
+          if (continuation) entries.push({ row });
+          group = { turn: rowTurn.turn, members: [], steered: continuation, control: continuation ? previous.control : row,
+            key: continuation ? `after:${row.key}` : row.key,
             completed: rowTurn.status === 'closed' && rowTurn.end?.data.reason.kind === 'completed' };
-          turns.add(group.turn);
+          lastBubble.set(group.turn, group);
           if (rowTurn.status === 'open') openWorker = group;
           entries.push(group);
+        } else if (group && (groupKey !== undefined || (rowTurn?.turn === group.turn
+          && node?.groupTree !== 'exchange' && node?.groupTree !== 'input' && node?.groupTree !== 'turn'))) {
+          group.members.push(row);
         } else {
           group = undefined;
           entries.push({ row });
         }
       }
-      return entries.filter(({ taskTurn }) => !turns.has(taskTurn)).map(({ row, turn, members, completed }) =>
-        row ?? h('div', { key: members[0].key, 'data-chat-turn': turn,
-          'data-workpai-worker-turn': directProject || undefined, 'data-workpai-turn-completed': completed || undefined,
+      return entries.flatMap(entry => {
+        if (entry.row) return lastBubble.has(entry.taskTurn) ? [] : [entry.row];
+        const turn = lastBubble.get(entry.turn) === entry ? entry.turn : undefined;
+        const members = turn === undefined ? entry.members : [entry.control, ...entry.members];
+        if (!members.length) return [];
+        return [h('div', { key: entry.key ?? members[0].key, 'data-chat-turn': turn,
+          'data-workpai-worker-turn': directProject || undefined, 'data-workpai-turn-completed': entry.completed || undefined,
           className: 'workpai-router-turn' },
-          h('div', { className: 'workpai-router-bubble' }, members), directProject && tasksByTurn.get(turn),
-          turn !== undefined && renderReplyActions?.(turn)));
+          h('div', { className: 'workpai-router-bubble', 'data-workpai-steered': entry.steered || undefined },
+            turn !== undefined && entry.steered && entry.completed ? foldableSteeredRows(members) : members),
+          directProject && tasksByTurn.get(turn),
+          turn !== undefined && renderReplyActions?.(turn))];
+      });
     }
 
     const processingOrbitOrder = [0, 1, 2, 5, 8, 7, 6, 3];
@@ -1583,6 +1613,17 @@ window.__ModuleLoader__.load({
         h('span', { className: 'workpai-processing-elapsed' }, elapsed));
     }
 
+    function hasCurrentTurn(rows, startTime) {
+      if (startTime === undefined) return false;
+      // Resuming opens a process row without a new user message.
+      return rows.some(({ props: { nodeStore, nodeKey } }) => {
+        const node = nodeStore?.get(nodeKey);
+        const turn = node?.location.turn;
+        return (node?.kind === 'turn-process' || node?.kind === 'user' || node?.kind === 'steering')
+          && turn?.status === 'open' && turn.start?.time === startTime;
+      });
+    }
+
     function installChatFlow(slots) {
       return wrapSlotEntries(slots, 'conversation.chat.flow', (_options, original) => {
         const useNativeRows = original?.type;
@@ -1594,17 +1635,7 @@ window.__ModuleLoader__.load({
           const nativeRows = useNativeRows(props);
           const rows = nativeRows.flatMap(row => {
             if (row.key !== 'running') return [row];
-            if (project && !row.props.holding) {
-              const { startTime } = row.props;
-              if (startTime === undefined) return [];
-              // The native turn can open before its user message reaches the transcript.
-              const hasCurrentInput = nativeRows.some(({ props: { nodeStore, nodeKey } }) => {
-                const node = nodeStore?.get(nodeKey);
-                const turn = node?.location.turn;
-                return node?.kind === 'user' && turn?.status === 'open' && turn.start?.time === startTime;
-              });
-              if (!hasCurrentInput) return [];
-            }
+            if (project && !row.props.holding && !hasCurrentTurn(nativeRows, row.props.startTime)) return [];
             return [h(ProcessingStatus, { ...row.props, waitingForWrite: Boolean(project && waitingForWrite), key: row.key })];
           });
           return project || (mainSession && mainSession === props.sessionId) ? groupRouterTurnRows(rows, Boolean(project),
@@ -2541,7 +2572,8 @@ window.__ModuleLoader__.load({
           if (!project || !data.projectWorker) return null;
           const { id, access } = data.projectWorker;
           return h('div', { className: 'workpai-workspace-controls' },
-            h(WorkerPermissionControl, { key: project.sessionId, sessionId: project.sessionId, workerId: id, access, disabled: locked }),
+            h(WorkerPermissionControl, { key: project.sessionId, sessionId: project.sessionId, workspaceId: data.workspace.id,
+              workerId: id, access, disabled: locked }),
             project.workspaceId && h(MemoryToggle, { key: project.sessionId, sessionId: project.sessionId, workspaceId: project.workspaceId }),
             project.workspaceId && h(ProjectManagementToggle, { key: 'management:' + project.sessionId,
               sessionId: project.sessionId, workspaceId: project.workspaceId }));
@@ -2612,7 +2644,7 @@ window.__ModuleLoader__.load({
           const project = useContext(DirectProjectContext);
           return project?.workspaceId && h(MemoryTabStatus, { sessionId: project.sessionId, workspaceId: project.workspaceId });
         }
-        function WorkerPermissionControl({ sessionId, workerId, access, disabled }) {
+        function WorkerPermissionControl({ sessionId, workspaceId, workerId, access, disabled }) {
           useUiLocale();
           const { pending, error, run } = useAction();
           const basePath = `/conversations/${encodeURIComponent(sessionId)}`;
@@ -2623,7 +2655,8 @@ window.__ModuleLoader__.load({
               onSelect(next) {
                 if (next !== access) void run(async () => {
                   await request(`${basePath}/${encodeURIComponent(workerId)}`, 'PATCH', { access: next });
-                  await refreshConversationSnapshot(sessionId);
+                  const views = [...conversationStores.values()].filter(store => store.getSnapshot().data.workspace?.id === workspaceId);
+                  await Promise.all(views.map(store => store.refresh(true)));
                 });
               },
             }));
@@ -2761,7 +2794,6 @@ window.__ModuleLoader__.load({
           installWorkerCompactionTimer(ctx.slots),
           installAssistantInspection(ctx),
           installWorkerSessionStatistics(ctx.slots),
-          installWorkerQueue(ctx.slots),
           installWorkerViews(ctx, MemoryStatusMonitor),
           scopeTaskView(ctx.slots, 'conversation.session.header'),
           scopeTaskView(ctx.slots, 'conversation.session'),

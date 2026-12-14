@@ -9,6 +9,7 @@ import {
   providerReportedPrice,
   streamChatResponse, toChatRequest, usesChatReasoningReplay, validateReplayToolIds,
 } from './gateway-chat.mjs';
+import { measureRequestContext } from './context-usage.mjs';
 import { workerMessageId, sdkTurnUsage } from './usage.mjs';
 
 const host = '127.0.0.1';
@@ -172,7 +173,7 @@ function safelyNotify(observer, event) {
   }
 }
 
-function beginModelActivity(onModelActivity, onRequest, body) {
+function beginModelActivity(onModelActivity, onRequest, body, upstreamBody = body) {
   if (!onModelActivity && !onRequest) return undefined;
   const requestId = randomUUID();
   const start = performance.now();
@@ -188,11 +189,11 @@ function beginModelActivity(onModelActivity, onRequest, body) {
   const toolResultIds = latestMessage?.role === 'user' && Array.isArray(latestMessage.content)
     ? latestMessage.content.flatMap(block => block?.type === 'tool_result' && workerMessageId(block.tool_use_id)
       ? [block.tool_use_id] : []) : [];
-  const emit = (type, time = performance.now(), outputKind) => safelyNotify(onModelActivity, {
-    type, requestId, at: timestamp(time), ...(outputKind && { outputKind }),
+  const emit = (type, time, details) => safelyNotify(onModelActivity, {
+    type, requestId, at: timestamp(time), ...details,
     ...(type === 'start' && toolResultIds.length && { toolResultIds }),
   });
-  emit('start');
+  emit('start', start);
   return {
     assistant(id) { assistantId ??= workerMessageId(id); },
     toolCall(block) {
@@ -207,7 +208,7 @@ function beginModelActivity(onModelActivity, onRequest, body) {
       if (now < nextOutputAt && outputKind === previousOutputKind) return;
       previousOutputKind = outputKind;
       nextOutputAt = now + outputActivityInterval;
-      emit('output', now, outputKind);
+      emit('output', now, { outputKind });
     },
     report(usage, complete) {
       if (reported || !onRequest) return;
@@ -215,6 +216,7 @@ function beginModelActivity(onModelActivity, onRequest, body) {
       // Frames buffered in the same read have the same timestamp and provide no rate measurement.
       const duration = Math.round(lastOutput - firstOutput);
       safelyNotify(onRequest, {
+        ...(complete && { context: measureRequestContext(upstreamBody, usage.inputTokens) }),
         requestId, startedAt: timestamp(start), finishedAt: timestamp(performance.now()),
         ...(assistantId && { assistantId }),
         ...(firstOutput !== undefined && { firstOutputAt: timestamp(firstOutput), lastOutputAt: timestamp(lastOutput) }),
@@ -225,7 +227,7 @@ function beginModelActivity(onModelActivity, onRequest, body) {
         usage: { ...usage, complete: complete && usage.inputTokens !== undefined && usage.outputTokens !== undefined },
       });
     },
-    end: () => emit('end'),
+    end: httpStatus => emit('end', performance.now(), httpStatus >= 400 ? { httpStatus } : undefined),
   };
 }
 
@@ -297,29 +299,31 @@ async function forwardChat(request, response, {
         finishReasoning?.(id, text, toolIds, replayText, signal))
       : undefined;
     attempted = true;
-    activity = beginModelActivity(onModelActivity, onRequest, input);
+    activity = beginModelActivity(onModelActivity, onRequest, input, body);
     const hasInlineSystem = body.messages.some((message, index) => index > 0 && message.role === 'system');
     const singleSystem = hasInlineSystem && chatFormat.singleSystem;
-    const sendChat = messages => fetch(upstream, {
+    const sendChat = () => fetch(upstream, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: body.stream ? 'text/event-stream' : 'application/json',
         ...(apiKey && { Authorization: `Bearer ${apiKey}` }),
       },
-      body: JSON.stringify({ ...body, messages }),
+      body: JSON.stringify(body),
       redirect: 'error',
       signal,
     });
 
-    let remote = await sendChat(singleSystem ? mergeSystemMessages(body.messages) : body.messages);
+    if (singleSystem) body.messages = mergeSystemMessages(body.messages);
+    let remote = await sendChat();
     if (!remote.ok) {
       const options = { effortRequested: hasText(body.reasoning_effort), onReasoningRejection };
       const action = await forwardUpstreamError(response, remote, signal, {
         ...options, inlineSystemLastRole: hasInlineSystem && !singleSystem ? body.messages.at(-1).role : undefined,
       });
       if (action !== 'retry-single-system') return;
-      remote = await sendChat(mergeSystemMessages(body.messages));
+      body.messages = mergeSystemMessages(body.messages);
+      remote = await sendChat();
       if (!remote.ok) {
         await forwardUpstreamError(response, remote, signal, options);
         return;
@@ -381,7 +385,7 @@ async function forwardChat(request, response, {
   } finally {
     response.removeListener('close', onClose);
     activity?.report(usage, false);
-    activity?.end();
+    activity?.end(response.statusCode);
     if (attempted && typeof onUsage === 'function') onUsage({ ...usage, complete: completed && usage.inputTokens !== undefined && usage.outputTokens !== undefined });
   }
 }
@@ -559,7 +563,7 @@ async function forwardMessages(request, response, {
   } finally {
     response.removeListener('close', onClose);
     if (!completed) activity?.report(sdkTurnUsage(usage, false), false);
-    activity?.end();
+    activity?.end(response.statusCode);
     if (attempted && captureNativeUsage === true && typeof onUsage === 'function') {
       const price = usage.reportedPrice ?? providerReportedPrice(usage);
       safelyNotify(onUsage, { ...sdkTurnUsage(usage, completed), ...(price && { reportedPrice: price }) });

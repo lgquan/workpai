@@ -188,6 +188,23 @@ test('reads Worker prompts, assistant reasoning and text, and deduplicated tool 
   ]);
 });
 
+test('SDK interrupts do not create chat or memory turns, but identical user messages survive', async t => {
+  const { entry, write, read } = await fixture(t);
+  const marker = [{ type: 'text', text: '[Request interrupted by user]' }];
+  const toolMarker = [{ type: 'text', text: '[Request interrupted by user for tool use]' }];
+  await write(
+    entry(1, 'user', 'Read the file'),
+    entry(2, 'user', marker, { rowSource: 'harness' }),
+    entry(3, 'user', toolMarker, { rowSource: 'harness' }),
+    entry(4, 'user', marker, { promptSource: 'sdk', origin: { kind: 'human' } }),
+    entry(5, 'user', toolMarker),
+    entry(6, 'user', [...marker, { type: 'text', text: 'more' }], { rowSource: 'harness' }),
+  );
+  for (const options of [{}, { messagesOnly: true }, { forMemory: true }]) {
+    assert.deepEqual((await read(options)).map(row => row.id), ['user:row-1', 'user:row-4', 'user:row-5', 'user:row-6']);
+  }
+});
+
 test('replaying a withdrawn voice turn hides the SDK marker and retains actual model messages', async t => {
   const { entry, write, read } = await fixture(t);
   const placeholder = [{ type: 'text', text: 'No response requested.' }];

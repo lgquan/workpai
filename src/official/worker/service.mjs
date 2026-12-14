@@ -9,6 +9,7 @@ import { runPlaywrightCheck } from '../../../plugins/playwright-check/run.mjs';
 import { workerDataDirectory } from '../data-directory.mjs';
 import { advanceAutomaticProject, applyProjectAction, nextAutomaticProject, prepareProjectDraft, projectExecutionDetails, projectExecutionSnapshot } from '../project-execution.mjs';
 import { createChatInput } from './chat-input.mjs';
+import { contextForRecord } from './context-usage.mjs';
 import { taskFileAccess } from './attachments.mjs';
 import { workerAccessModes, limitWorkerAccess, permitsWorkerAccess } from './access.mjs';
 import { browserCheckAction, browserCheckApprovalMs, browserCheckRunMs, browserFingerprint, normalizeBrowserCheck,
@@ -65,7 +66,7 @@ const projectWorker = {
 };
 const projectKnowledgeGuidance = '知识库工具与工作区文件权限独立。知识库是知识库页面可切换的顶层资料库，库内文件夹和笔记是它的条目，项目文件夹是当前工作区。'
   + '回答权限问题时，分别说明可创建和重命名知识库及库内文件夹、可在确认后删除单篇笔记，以及库内文件夹和整库的删除由用户在知识库页面操作。只读工作区也可发起知识库管理。'
-  + '结合对话确定操作对象。对象不明确时先询问。只在用户交办时调用管理工具，由确认卡展示实际操作。日常检索用项目范围，明确需要查个人库时才请求个人范围。';
+  + '经确认新建的知识库自动授权给当前项目。结合对话确定操作对象。对象不明确时先询问。只在用户交办时调用管理工具，由确认卡展示实际操作。日常检索用项目范围，明确需要查个人库时才请求个人范围。';
 const analysisScope = '本次交办范围为只读分析。可以查资料、向用户确认需求、交付结论和供实施专家接手的材料。文件实现属于后续任务。用户答复需求问题后，按本次范围交付。';
 const starterWorkers = [
   {
@@ -303,7 +304,7 @@ function workerInput({ id, text = '', imageAttachments, fileAttachments, replyGu
 }
 
 function sameWorkerInput(left, right) {
-  return left.text === right.text && Boolean(left.manualCompact) === Boolean(right.manualCompact)
+  return left.text === right.text && left.resumeFrom === right.resumeFrom && Boolean(left.manualCompact) === Boolean(right.manualCompact)
     && isDeepStrictEqual(left.imageAttachments, right.imageAttachments) && isDeepStrictEqual(left.fileAttachments, right.fileAttachments)
     && isDeepStrictEqual(left.replyGuidance, right.replyGuidance);
 }
@@ -375,17 +376,68 @@ function saveGatewayReasoning(task, sessionId, rows, replay) {
 }
 
 function latestClaudeContext(records, sessionId, model) {
-  return records.reduce((latest, record) => {
+  const latest = records.reduce((previous, record) => {
     const sample = record.contextUsage;
     return sample && sample.sessionId === sessionId && sameModel(record.model, model)
-      && (!latest || sample.sampledAt >= latest.sampledAt) ? sample : latest;
+      && (!previous || sample.sampledAt >= previous.contextUsage.sampledAt) ? record : previous;
   }, undefined);
+  return contextForRecord(latest);
 }
 
 function latestNativeRecord(records) {
   const startedAt = record => record.sessionStartedAt ?? record.attemptCreatedAt ?? record.updatedAt;
   return records.reduce((latest, record) => record.sessionId && (!latest || startedAt(record) >= startedAt(latest))
     ? record : latest, undefined);
+}
+
+function interruptedProjectTurn(task) {
+  const first = task?.chatInputs?.[0];
+  return task?.workerId === projectWorkerId && task.origin === 'direct' && first?.fromProjectComposer
+    && !first.manualCompact && !task.queueRemoved && task.progress !== '排队消息已删除。'
+    && ['cancelled', 'failed', 'interrupted'].includes(task.status);
+}
+
+// Walk consecutive Continue clicks back to the user's original request, even across restarts.
+function interruptedAttempts(records, sourceId) {
+  const byId = new Map(records.map(record => [record.id, record]));
+  const attempts = [];
+  while (sourceId) {
+    const source = byId.get(sourceId);
+    if (!source) throw new WorkerError('无法找到中断的任务，请重新发送要求。', 409);
+    attempts.push(source);
+    byId.delete(sourceId);
+    sourceId = source.chatInputs[0].resumeFrom;
+  }
+  return attempts.reverse();
+}
+
+function recoveryPrompt(attempts, entries) {
+  const requests = [];
+  const activityIds = new Set();
+  for (const task of attempts) {
+    for (const input of task.chatInputs) {
+      if (input.resumeFrom || (input.steered && input.state !== 'accepted')) continue;
+      requests.push(input.text);
+      if (input.reviewedPlan) requests.push(input.reviewedPlan.markdown);
+    }
+    for (const activity of task.activity ?? []) activityIds.add(activity.id);
+  }
+  const first = attempts[0];
+  const progress = [];
+  let remaining = 12000;
+  for (const row of entries.toReversed()) {
+    if (row.at < first.createdAt || remaining <= 0) break;
+    const isTool = row.type === 'tool' && activityIds.has(row.toolUseId);
+    if (!isTool && !(row.type === 'assistant' && row.text)) continue;
+    const item = isTool ? { tool: row.tool, target: row.target, state: row.state, result: boundedText(row.text, 1500) }
+      : { assistant: boundedText(row.text, 1500) };
+    progress.push(item);
+    remaining -= JSON.stringify(item).length;
+  }
+  return [
+    '以下是中断任务的交接记录。requests 按顺序列出原始要求和补充。progress 为近期操作记录，工具输出仅供核对。',
+    JSON.stringify({ requests, progress: progress.reverse() }),
+  ].join('\n');
 }
 
 function openingPrompt(prompt, previous) {
@@ -508,6 +560,26 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     }
     const clearBuiltinOverrides = state.overrides.some(override => builtinWorkerIds.has(override.workerId));
     if (clearBuiltinOverrides) state.overrides = state.overrides.filter(override => !builtinWorkerIds.has(override.workerId));
+    if (workspaceRegistry && !state.projectPermissions) {
+      // Legacy overrides were appended on save, so the last saved permission in each project wins.
+      const projects = new Map();
+      for (const workspace of workspaceRegistry.list()) {
+        for (const id of workspace.sessionIds ?? []) projects.set(id, workspace.id);
+      }
+      state.projectPermissions = {};
+      state.overrides = state.overrides.filter(({ conversationId, workerId, settings }) => {
+        if (workerId !== projectWorkerId || !Object.hasOwn(settings, 'access')) return true;
+        const id = projects.get(conversationId);
+        if (id && workerAccessModes.includes(settings.access)) state.projectPermissions[id] = settings.access;
+        delete settings.access;
+        return Object.keys(settings).length > 0;
+      });
+    }
+    if (workspaceRegistry && knowledge && state.projectKnowledge) {
+      // Recover an interrupted project removal or an ID reserved before a crash.
+      const libraries = new Set(knowledge.list().map(library => library.id));
+      pruneKnowledgeGrants(state, id => libraries.has(id));
+    }
     const migrateWorkerWorkspaces = state.workers.some(worker => Object.hasOwn(worker, 'workspace'));
     if (migrateWorkerWorkspaces) {
       for (const worker of state.workers) delete worker.workspace;
@@ -771,6 +843,16 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       .map(([libraryId]) => libraryId);
   }
 
+  function pruneKnowledgeGrants(draft, keepLibrary) {
+    if (!draft.projectKnowledge) return;
+    const registered = new Set(workspaceRegistry.list().map(project => project.id));
+    for (const [libraryId, ids] of Object.entries(draft.projectKnowledge)) {
+      const retained = keepLibrary(libraryId) ? ids.filter(id => registered.has(id)) : [];
+      if (retained.length) draft.projectKnowledge[libraryId] = retained;
+      else delete draft.projectKnowledge[libraryId];
+    }
+  }
+
   function projectWorkerWorkspace(cwd) {
     const workspace = registeredWorkspace(cwd);
     return workspace && !inside(dataDirectory, workspace.path) && !inside(workspace.path, dataDirectory) ? workspace : undefined;
@@ -861,9 +943,14 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     return draft.overrides.find(row => row.conversationId === conversationId && row.workerId === workerId)?.settings;
   }
 
+  function projectAccess(draft, workspace) {
+    if (!workspace) return 'read-only';
+    const fallback = defaultProjectPermission() === 'read-only' ? 'read-only' : 'workspace-write';
+    return limitWorkerAccess(draft.projectPermissions[workspace.id] ?? fallback, projectWorker.access);
+  }
+
   function sessionWorker(worker, override) {
-    const defaultAccess = worker.id === projectWorkerId && defaultProjectPermission() === 'read-only' ? 'read-only'
-      : worker.access === 'full-access' ? 'workspace-write' : worker.access;
+    const defaultAccess = worker.access === 'full-access' ? 'workspace-write' : worker.access;
     return {
       ...worker,
       model: override && Object.hasOwn(override, 'model') ? override.model : worker.model ?? null,
@@ -915,9 +1002,12 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
   }
 
   function workerAccess(draft, task, worker, conversationId = task.conversationId, legacy = false) {
+    const ceiling = legacy ? task.initialAccess : task.workerInitialAccess ?? task.initialAccess ?? task.config.access;
+    if (worker.id === projectWorkerId) {
+      return limitWorkerAccess(projectAccess(draft, registeredWorkspace(task.workspace)), task.delegatedAccess, ceiling);
+    }
     const origin = sessionWorker(worker, workerOverride(draft, task.conversationId, worker.id));
     const current = sessionWorker(worker, workerOverride(draft, conversationId, worker.id));
-    const ceiling = legacy ? task.initialAccess : task.workerInitialAccess ?? task.initialAccess ?? task.config.access;
     return limitWorkerAccess(origin.access, current.access, task.delegatedAccess, ceiling);
   }
 
@@ -928,9 +1018,9 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
 
   function interactionPolicy(draft, task) {
     const workspace = registeredWorkspace(task.workspace);
-    if (task.status !== 'running' || !workspace
-        || (task.workerId !== projectWorkerId
-          && !draft.members.some(member => member.conversationId === task.conversationId && member.workerId === task.workerId))) return;
+    if (task.status !== 'running' || !workspace) return;
+    if (task.workerId === projectWorkerId) return JSON.stringify([workspace.id, projectAccess(draft, workspace)]);
+    if (!draft.members.some(member => member.conversationId === task.conversationId && member.workerId === task.workerId)) return;
     const worker = resolveWorker(draft, task.workerId);
     if (!worker) return;
     const origin = sessionWorker(worker, workerOverride(draft, task.conversationId, task.workerId));
@@ -1460,6 +1550,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     let translated = false;
     const usageRequests = [];
     const requestSamples = new Map();
+    const requestContexts = new Map();
     const reasoningReplay = new Map();
     const recordedReplay = new Map();
     const pendingReasoning = new Map();
@@ -1467,7 +1558,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     let output;
     let started = false;
     let runError;
-    let reasoningError;
+    let modelError;
     let modelRequest;
     let observeChildModelActivity;
     let progressInputId;
@@ -1489,14 +1580,19 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     }
     publishProjectReply({ type: 'start', ...(runtime.planModeId && { planning: true }) });
     const knowledgeAdmin = task.workerId === knowledgeAdministratorId;
-    const createdLibraries = new Set();
+    const knowledgeProjectId = projectChat && knowledge ? registeredWorkspace(task.workspace)?.id : undefined;
     let personalKnowledgeApproval;
+    function requireKnowledgeProject() {
+      signal.throwIfAborted();
+      if (!knowledgeProjectId || registeredWorkspace(task.workspace)?.id !== knowledgeProjectId) {
+        throw new WorkerError('当前项目已不可用。', 403);
+      }
+    }
     const knowledgeScope = () => {
       if (knowledgeAdmin) return undefined;
       if (!projectChat) return state.workers.find(item => item.id === task.workerId)?.knowledgeLibraryIds ?? [];
-      const workspaceId = registeredWorkspace(task.workspace)?.id;
-      if (!workspaceId) throw new WorkerError('当前项目已不可用。', 403);
-      return [...new Set([...createdLibraries, ...projectKnowledgeIds(workspaceId)])];
+      requireKnowledgeProject();
+      return projectKnowledgeIds(knowledgeProjectId);
     };
     async function confirmKnowledge(toolUseId, question, header) {
       const answer = await requestUserQuestions(task, runtime, interactionLifetime.signal, {
@@ -1525,16 +1621,35 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         await personalKnowledgeApproval;
       }
       const { operation, label, version } = prepareKnowledgeOperation(knowledge, input);
-      await confirmKnowledge(`knowledge:${browserFingerprint(JSON.stringify(operation))}`, `允许${label}吗？`, '知识库操作');
+      const creating = operation.action === 'create_library';
+      const question = creating ? `允许${label}并授权当前项目访问吗？` : `允许${label}吗？`;
+      await confirmKnowledge(`knowledge:${browserFingerprint(JSON.stringify(operation))}`, question, '知识库操作');
       if (withinProject && operation.libraryId && !knowledgeScope().includes(operation.libraryId)) {
         throw new WorkerError('该知识库的项目授权已撤销。', 403);
       }
       if (prepareKnowledgeOperation(knowledge, operation).version !== version) {
         throw new WorkerError('等待确认期间目标已有变化，请重新读取后再申请。', 409);
       }
-      const result = managePersonalKnowledge(knowledge, operation);
-      if (operation.action === 'create_library') createdLibraries.add(result.id);
-      return result;
+      if (!creating) return managePersonalKnowledge(knowledge, operation);
+
+      // Grants and libraries live in separate databases. Reserve a fresh ID first
+      // so a failed grant cannot leave a new library inaccessible to its project.
+      const libraryId = randomUUID();
+      await transaction(draft => {
+        requireKnowledgeProject();
+        draft.projectKnowledge ??= {};
+        draft.projectKnowledge[libraryId] = [knowledgeProjectId];
+      });
+      try {
+        requireKnowledgeProject();
+        return managePersonalKnowledge(knowledge, operation, libraryId);
+      } catch (error) {
+        // A failed directory operation can already have a committed library row.
+        if (!knowledge.list().some(row => row.id === libraryId)) {
+          await transaction(draft => { delete draft.projectKnowledge[libraryId]; });
+        }
+        throw error;
+      }
     }
     const skillReferences = projectChat && runtime.fromProjectComposer
       ? /(^|\s)@技能:([a-z0-9][a-z0-9_-]{0,63})(?=\s|$)/gu : undefined;
@@ -1577,7 +1692,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         return;
       }
       if (event.type === 'start') {
-        reasoningError = undefined;
+        modelError = undefined;
         modelRequest = { id: event.requestId, stage: 'waiting-model', startedAt: event.at };
       } else {
         if (event.requestId !== modelRequest?.id) return;
@@ -1585,7 +1700,12 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           const stages = { reasoning: 'receiving-reasoning', text: 'receiving-text', tool: 'receiving-tool' };
           modelRequest.stage = stages[event.outputKind] ?? 'receiving-model';
         }
-        if (event.type === 'end') modelRequest = undefined;
+        if (event.type === 'end') {
+          modelRequest = undefined;
+          if (event.httpStatus === 402) modelError = {
+            errorCode: 'QUOTA', error: '模型服务账户或额度不可用（HTTP 402）。请检查余额或切换模型后继续。',
+          };
+        }
       }
       if (runtime.execution?.stage === 'compacting') runtime.lastActivityAt = event.at;
       else setExecution(modelRequest?.stage, event);
@@ -1664,13 +1784,15 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         return reservation.then(() => toolSignal.throwIfAborted());
       };
       const { manualCompact } = runtime;
-      const imageRefs = runtime.imageAttachments ?? (task.attemptKind === undefined ? task.imageAttachments : undefined);
-      const fileRefs = runtime.fileAttachments ?? (task.attemptKind === undefined ? task.fileAttachments : undefined);
-      const images = await taskImages(imageRefs, route, signal);
+      const records = workerRecords(state, task.conversationId, task.workerId, workspace);
+      const resumeFrom = task.chatInputs?.[0]?.resumeFrom;
+      const attempts = resumeFrom && interruptedAttempts(records, resumeFrom);
+      const original = attempts?.[0].chatInputs[0];
+      const imageRefs = runtime.imageAttachments ?? original?.imageAttachments ?? (task.attemptKind === undefined ? task.imageAttachments : undefined);
+      const fileRefs = runtime.fileAttachments ?? original?.fileAttachments ?? (task.attemptKind === undefined ? task.fileAttachments : undefined);
       const visibleFiles = uniqueAttachments([...(fileRefs ?? []), ...(inherited?.rows.flatMap(row => row.fileAttachments ?? []) ?? [])]);
       const files = visibleFiles.length ? taskFileAccess(attachments, visibleFiles, signal) : undefined;
       const currentTask = getTask(state, task.id);
-      const records = workerRecords(state, task.conversationId, task.workerId, workspace);
       const reviewPlan = Boolean(runtime.planModeId);
       if (reviewPlan && state.projectPlans?.[task.conversationId]?.id !== runtime.planModeId) {
         throw new WorkerError('计划模式已退出。', 409);
@@ -1792,7 +1914,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
             ...(!usesOfficeSkill && !nativeSkills.some(skill => skill.name !== windowsDiagnosisSkill && skill.resourceBase?.kind === 'directory')
               ? [readSkillResourceTool] : []),
           ]),
-          onReasoningRejection(message = reasoningRejectionMessage) { reasoningError = message; },
+          onReasoningRejection(message = reasoningRejectionMessage) { modelError = { error: message }; },
           onReasoning: onGatewayReasoning,
           async onReasoningEnd(event) {
             if (signal.aborted) return;
@@ -1804,7 +1926,8 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
             }
             await persistReasoning(runtime.sessionId);
           },
-          onRequest(sample) {
+          onRequest({ context, ...sample }) {
+            if (context && sample.assistantId) requestContexts.set(sample.assistantId, context);
             requestSamples.set(sample.requestId, sample);
             runtime.requestSamples.set(sample.requestId, sample);
             publishWorker(task);
@@ -1840,7 +1963,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       };
       const ledger = projectChat && !manualCompact && !initializeInstructions
         ? await openProjectLedger?.(task.conversationId, signal) : undefined;
-      const runWorker = (sessionId, prompt) => run({
+      const invokeWorker = (sessionId, prompt, images) => run({
         reviewPlan,
         connectors: projectChat && !reviewPlan && !analysisOnly && !projectPlanning && !manualCompact && !initializeInstructions
           ? openConnectors?.(registeredWorkspace(workspace)?.id, task.conversationId, signal, route.acceptsImages === true) : undefined,
@@ -2003,7 +2126,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           : reviewPlan ? [] : (worker.builtin ? worker.skills : task.config.skills).filter(name => skillEnabled(name)),
         access: initializeInstructions ? 'read-only' : access, cwd, configDir, apiKey: gateway?.apiKey ?? route.apiKey,
         baseUrl: gateway?.baseUrl,
-        gatewayMode: translated, model: route.model, sessionId, signal, contextWindow: route.contextWindow,
+        gatewayMode: translated, model: route.model, sessionId, signal, contextWindow: route.contextWindow, requestContexts,
         subscribeModelActivity(listener) {
           observeChildModelActivity = listener;
           return () => { if (observeChildModelActivity === listener) observeChildModelActivity = undefined; };
@@ -2088,7 +2211,12 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
                 record.turnMetrics.push(turnMetrics);
               }
               for (const input of record.chatInputs ?? []) {
-                if (ids.includes(input.id) && input.state === 'queued') input.state = 'accepted';
+                if (!ids.includes(input.id) || input.state !== 'queued') continue;
+                input.state = 'accepted';
+                if (input.steered && event.admittedAt) {
+                  input.admittedAt = event.admittedAt;
+                  if (event.sameTurnAs) input.steeredAfter = event.sameTurnAs;
+                }
               }
             }, () => {
               if (event.type === 'chat-turn') runtime.input.settle(ids);
@@ -2177,6 +2305,15 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           if (event.type === 'started') await persistReasoning(runtime.sessionId);
         },
       });
+      const runWorker = async (sessionId, prompt) => {
+        const needsHandoff = attempts && (!sessionId || attempts.at(-1).sessionId !== sessionId);
+        if (needsHandoff) {
+          const entries = await workerEntries(attempts, cwd, signal);
+          prompt = recoveryPrompt(attempts, entries) + '\n\n' + prompt;
+        }
+        const images = await taskImages(original && !needsHandoff ? undefined : imageRefs, route, signal);
+        return invokeWorker(sessionId, prompt, images);
+      };
       // A queued follow-up can read the delivery once the preceding task finishes.
       const evidence = task.attemptKind === undefined && (task.sourceEvidence
         ?? (task.continuationTaskId && completedSourceEvidence(state.tasks.get(task.continuationTaskId))));
@@ -2184,6 +2321,12 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       let prompt = task.attemptKind === undefined && task.sourceRequests?.length
         ? promptWithUserRequests(task.sourceRequests, assignmentBrief)
         : runtime.prompt;
+      if (attempts) {
+        const source = task.chatInputs[0];
+        prompt = source.resumeLanguage === 'en' || source.text === 'Continue'
+          ? 'Resume the interrupted task. Verify progress and finish only the remaining work. Check uncertain writes, commits and sends before repeating them.'
+          : '继续上次中断的任务。先核对当前进度和实际结果，只完成剩余工作。写入、提交、发送等操作若结果不明，请先验证，避免重复执行。';
+      }
       if (runtime.reviewedPlan) {
         const { markdown, action } = runtime.reviewedPlan;
         prompt += action === 'approve'
@@ -2214,10 +2357,11 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         recordedReplay.clear();
         pendingReplay.clear();
         requestSamples.clear();
+        requestContexts.clear();
         runtime.requestSamples.clear();
         setExecution('continuing');
         await updateTask(task.id, { progress: '正在接续会话。' });
-        output = await runWorker(undefined, openingPrompt(prompt, previous));
+        output = await runWorker(undefined, attempts ? prompt : openingPrompt(prompt, previous));
       }
       signal.throwIfAborted();
     } catch (error) {
@@ -2247,7 +2391,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     } else if (runError && !skillInstallReceipt) {
       await updateTask(task.id, { ...metrics,
         status: 'failed', progress: '任务执行失败。',
-        error: reasoningError ?? executionMessage(runError),
+        error: modelError?.error ?? executionMessage(runError), errorCode: modelError?.errorCode,
       }, { delegatedOutcome });
     } else if (verifySkillInstall && !skillInstallReceipt) {
       await updateTask(task.id, { ...metrics, status: 'failed', progress: '技能安装未完成。',
@@ -2505,6 +2649,13 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     }
   }
 
+  function projectResumeId(draft, task) {
+    if (!interruptedProjectTurn(task)) return;
+    const first = task.chatInputs[0];
+    if (first.planModeId !== planState(draft, task.conversationId)?.id) return;
+    return task.id;
+  }
+
   function workerSession(records, worker, conversationId, readOnly = false) {
     const task = workerFocus(records);
     const runtime = running.get(task.id);
@@ -2520,6 +2671,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       sessionId: task.sessionId ?? latestNativeRecord(records)?.sessionId,
       execution: task.status === 'running' ? runtime?.execution : undefined,
       progress: task.progress, canSend,
+      ...(canSend && projectResumeId(state, task) && { resumeTaskId: task.id }),
       ...(task.error && { error: task.error }),
     };
   }
@@ -2575,10 +2727,21 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           });
           continue;
         }
+        // The SDK transcript can contain only the last message of a batch. Use the
+        // live receipt and reinsert the batch in submission order for timestamp ties.
+        if (input.steered && (task === live || input.admittedAt)) rows.delete(id);
         const state = rows.has(id) ? 'accepted' : input.state;
         const isAssignment = input === inputs[0] && input.text === task.prompt;
-        rows.set(id, { id, type: 'user', text: isAssignment ? assignmentText : input.text, state, at: input.at, ...(isAssignment && assignment),
+        // Replace the SDK's internal resume prompt, including receipts saved by earlier versions.
+        const entry = input.resumeFrom ? { type: 'resume' } : { type: 'user', text: isAssignment ? assignmentText : input.text };
+        // A queued prompt may have been written long before the step that first used it.
+        rows.set(id, { id, ...entry, state, at: input.admittedAt ?? input.at, ...(isAssignment && assignment),
+          ...(input.id === task.attemptInputId && interruptedProjectTurn(task) && {
+            turnOutcome: { status: task.status, error: task.error, errorCode: task.errorCode },
+          }),
+          ...(input.steeredAfter && { steeredAfter: input.steeredAfter }),
           ...(state === 'queued' && task.queuedBehindWork === false && { queuedBehindWork: false }),
+          ...(state === 'queued' && input.steered && { steered: true }),
           ...(input.imageAttachments && { imageAttachments: input.imageAttachments }),
           ...(input.fileAttachments && { fileAttachments: input.fileAttachments }),
         });
@@ -2772,7 +2935,32 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     publishWorker({ conversationId, workerId: projectWorkerId });
   }
 
-  async function submitWorkerMessage({ conversationId, workerId, cwd, id, input, resolveModel, signal, liveVoice = false, enterPlan, planDecision }) {
+  function steerProjectInput(draft, records, submission) {
+    const input = submission.chatInputs[0];
+    const active = records.find(record => record.status === 'running' && running.has(record.id));
+    const runtime = active && running.get(active.id);
+    if (!runtime?.input.open || runtime.manualCompact || runtime.prompt.trim() === initializeProjectInstructions) return;
+    // The live SDK stream accepts text. File tools and explicit skills are prepared at turn start.
+    if (!input.fromProjectComposer || input.manualCompact || input.reviewedPlan || input.imageAttachments?.length
+        || input.fileAttachments?.length || slashSkillNames(input.text).length || /(^|\s)@技能:/u.test(input.text)) return;
+    if (input.planModeId !== runtime.planModeId || !sameModel(submission.model, active.model)
+        || submission.reasoningEffort !== active.reasoningEffort || submission.config.access !== runtime.access
+        || projectAccess(draft, registeredWorkspace(active.workspace)) !== runtime.access) return;
+    input.steered = true;
+    active.chatInputs.push(input);
+    active.updatedAt = new Date().toISOString();
+    return active;
+  }
+
+  function deliverAdditionalInput(taskId, input) {
+    const runtime = running.get(taskId);
+    if (!runtime?.input.open) return;
+    runtime.hasAdditionalInput = true;
+    runtime.input.push(input);
+    browserTargets.delete(input.id);
+  }
+
+  async function submitWorkerMessage({ conversationId, workerId, cwd, id, input, resolveModel, signal, liveVoice = false, enterPlan, planDecision, accessLimit, mode }) {
     const hasAttachments = Boolean(input.imageAttachments?.length || input.fileAttachments?.length);
     const earlyAdmission = liveVoice && workerOnly && workerId === projectWorkerId && !input.manualCompact && !planState(state, conversationId)
       ? Promise.withResolvers() : undefined;
@@ -2806,15 +2994,26 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           progress: '等待 Worker 接话。',
           createdAt: input.at, attemptCreatedAt: input.at, updatedAt: input.at,
         };
+        if (workerId === projectWorkerId && mode === 'steer' && !enterPlan) {
+          const active = steerProjectInput(draft, records, record);
+          if (active) {
+            appendTo = active.id;
+            return { records, worker, queuedBehindWork: false };
+          }
+        }
         draft.tasks.put(record);
         records.push(record);
         return { records, worker, queuedBehindWork };
       }
 
       const task = workerFocus(records);
+      if (input.resumeFrom && (projectResumeId(draft, task) !== input.resumeFrom || records.some(row => pendingStatuses.has(row.status)))) {
+        throw new WorkerError('会话进度已更新，请查看最新消息。', 409);
+      }
       const override = workerOverride(draft, conversationId, workerId);
       const effective = sessionWorker(worker, override);
       if (workerId === projectWorkerId) {
+        effective.access = limitWorkerAccess(projectAccess(draft, registeredWorkspace(workspace)), accessLimit);
         const plan = enterPlan ? enablePlan(draft, conversationId, workspace, records) : planState(draft, conversationId);
         if (plan && relative(plan.workspace, workspace) !== '') throw new WorkerError('计划不属于当前工作区。', 409);
         if (planDecision) {
@@ -2891,11 +3090,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       signal?.throwIfAborted();
       return createDirect(model, effective, selection);
     }, () => {
-      const runtime = running.get(appendTo);
-      if (runtime?.input.open) {
-        runtime.hasAdditionalInput = true;
-        runtime.input.push(input);
-      }
+      if (appendTo) deliverAdditionalInput(appendTo, input);
     }, earlyAdmission && ((_draft, value) => {
       if (value.queuedBehindWork !== false || input.planModeId || signal?.aborted || closed) return;
       const task = value.records.at(-1);
@@ -3112,16 +3307,15 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         return { projectIds: selected };
       });
     },
-    pruneKnowledgeProjects(removedLibraryId) {
-      if (!Object.entries(state.projectKnowledge ?? {}).some(([libraryId, ids]) => libraryId === removedLibraryId
-          || ids.some(id => !workspaceRegistry.get(id)))) return;
+    pruneProjectPermissions() {
       return transaction(draft => {
-        for (const [libraryId, ids] of Object.entries(draft.projectKnowledge ?? {})) {
-          const retained = libraryId === removedLibraryId ? [] : ids.filter(id => workspaceRegistry.get(id));
-          if (retained.length) draft.projectKnowledge[libraryId] = retained;
-          else delete draft.projectKnowledge[libraryId];
+        for (const id of Object.keys(draft.projectPermissions)) {
+          if (!workspaceRegistry.get(id)) delete draft.projectPermissions[id];
         }
-      });
+      }, stopRevokedAccess);
+    },
+    pruneKnowledgeProjects(removedLibraryId) {
+      return transaction(draft => pruneKnowledgeGrants(draft, id => id !== removedLibraryId));
     },
     recoverFollowUps: startDrain,
     marketSkills: () => marketSkills(),
@@ -3395,9 +3589,6 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       const reasoningEffort = latest.reasoningEffort;
       return { provider, model, ...(reasoningEffort && reasoningEffort !== 'default' && { reasoningEffort }) };
     },
-    projectWorkerAccess(conversationId) {
-      return sessionWorker(projectWorker, workerOverride(state, conversationId, projectWorkerId)).access;
-    },
     async readProjectMemoryHistory(conversationId, cwd, signal) {
       const { workspace, records } = await workerScope(state, conversationId, projectWorkerId, cwd);
       requireUnarchived(conversationId);
@@ -3409,9 +3600,16 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       requireUnarchived(conversationId);
       const current = workerRecords(state, conversationId, projectWorkerId, workspace);
       if (freshness !== JSON.stringify(current.map(({ id, status, updatedAt }) => [id, status, updatedAt]))) return;
+      // A resumed answer belongs to the original user input, even after multiple interruptions.
+      const resumedInputs = new Map();
+      for (const record of records) {
+        const source = record.chatInputs?.[0]?.resumeFrom;
+        if (source) resumedInputs.set(record.id, resumedInputs.get(source) ?? source);
+      }
       const metrics = records.flatMap(record => (record.turnMetrics?.length ? record.turnMetrics : record.status === 'completed'
         ? [{ inputIds: [record.attemptInputId ?? record.id], settledAt: record.updatedAt, outcome: record.status }] : [])
-        .map(metric => ({ ...metric, ...(trackedTask(record) && { taskId: record.id }) })));
+        .map(metric => ({ ...metric, inputIds: metric.inputIds.map(id => resumedInputs.get(id) ?? id),
+          ...(trackedTask(record) && { taskId: record.id }) })));
       const explicitReplies = new Set(metrics.map(metric => metric.assistantId).filter(Boolean));
       const inputsById = new Map(metrics.map(metric => [`user:${metric.inputIds.at(-1)}`, metric]));
       const rowById = new Map(rows.map(row => [row.id, row]));
@@ -3492,6 +3690,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         model: sessionWorker(worker, workerOverride(state, conversationId, workerId)).model };
       const focused = workerFocus(records);
       const task = taskView(focused);
+      if (focused.errorCode) task.errorCode = focused.errorCode;
       const session = workerSession(records, worker, conversationId, readOnly);
       const runtime = running.get(focused.id);
       const activeRequests = runtime?.sessionId && [...runtime.requestSamples.values()]
@@ -3528,7 +3727,8 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           ...(callId && { callId }) } }),
         ...(activeRequests?.length && { activeRequests }) };
     },
-    async createWorkerSession({ conversationId, workerId, cwd, id, text, imageAttachments, fileAttachments, fromProjectComposer, resolveModel, signal }) {
+    async createWorkerSession({ conversationId, workerId, cwd, id, text, imageAttachments, fileAttachments,
+      fromProjectComposer, resolveModel, signal, accessLimit, mode, resumeFrom, resumeLanguage }) {
       const planCommand = workerId === projectWorkerId && /^\/plan(?:[\t ]+([\s\S]+))?\s*$/u.exec(text?.trim() ?? '');
       if (planCommand && !imageAttachments?.length && !fileAttachments?.length && (!planCommand[1] || planCommand[1] === 'off')) {
         await setProjectPlan({ conversationId, cwd, action: planCommand[1] === 'off' ? 'exit' : 'enter', signal });
@@ -3536,9 +3736,12 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       }
       if (planCommand?.[1] === 'off') throw new WorkerError('退出计划模式时，请先移除附件。');
       if (planCommand) text = planCommand[1] ?? '';
-      const input = workerInput({ id, text, imageAttachments, fileAttachments, fromProjectComposer }, workerId === projectWorkerId);
+      const input = resumeFrom === undefined
+        ? workerInput({ id, text, imageAttachments, fileAttachments, fromProjectComposer }, workerId === projectWorkerId)
+        : { ...chatInput(inputId(id), ''), fromProjectComposer, resumeFrom: inputId(resumeFrom),
+          resumeLanguage: resumeLanguage === 'en' ? 'en' : 'zh' };
       if (workerId === projectWorkerId && !planCommand && !planState(state, conversationId)) await bindBrowser(conversationId, input, signal);
-      const { session } = await submitWorkerMessage({ conversationId, workerId, cwd, input, resolveModel, signal, enterPlan: Boolean(planCommand) });
+      const { session } = await submitWorkerMessage({ conversationId, workerId, cwd, input, resolveModel, signal, accessLimit, mode, enterPlan: Boolean(planCommand) });
       return session;
     },
     async changeProjectPlan({ conversationId, cwd, action, reviewId, feedback, signal }) {
@@ -3643,18 +3846,30 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       return true;
     },
     async updateProjectQueue({ conversationId, cwd, itemId, action }) {
-      if (typeof itemId !== 'string' || !itemId.startsWith('user:') || !['edit', 'remove'].includes(action?.kind)) {
+      if (typeof itemId !== 'string' || !itemId.startsWith('user:') || !['edit', 'remove', 'steer'].includes(action?.kind)) {
         throw new WorkerError('项目会话按顺序处理排队消息。');
       }
+      let steering;
       const task = await transaction(async draft => {
         requireOpen();
         requireUnarchived(conversationId);
         const { records } = await workerScope(draft, conversationId, projectWorkerId, cwd);
         const queued = records.find(record => `user:${record.attemptInputId}` === itemId);
-        if (queued?.status !== 'queued' || running.has(queued.id)) throw new WorkerError('这条排队消息已经开始处理。', 409);
+        if (queued?.status !== 'queued' || running.has(queued.id)) {
+          // The native dock can repeat a click before it receives the inbox update.
+          if (action.kind === 'steer') return;
+          throw new WorkerError('这条排队消息已经开始处理。', 409);
+        }
         const input = queued.chatInputs[0];
+        if (action.kind === 'steer') {
+          const active = steerProjectInput(draft, records, queued);
+          if (!active) return;
+          draft.tasks.remove(queued.id);
+          steering = input;
+          return active;
+        }
         if (action.kind === 'remove') {
-          Object.assign(queued, { status: 'cancelled', phase: 'cancelled', progress: '排队消息已删除。', updatedAt: new Date().toISOString() });
+          Object.assign(queued, { status: 'cancelled', phase: 'cancelled', queueRemoved: true, progress: '排队消息已删除。', updatedAt: new Date().toISOString() });
           finishInputs(queued);
         } else {
           if (input.manualCompact || input.reviewedPlan || input.imageAttachments?.length || input.fileAttachments?.length
@@ -3667,7 +3882,10 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           queued.title = taskTitle(text, text);
         }
         return queued;
+      }, active => {
+        if (steering) deliverAdditionalInput(active.id, steering);
       });
+      if (!task) return;
       publishWorker(task);
       finishWorkerReplies(task);
       startDrain();
@@ -3718,12 +3936,11 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         const workerActivity = workerProgress && Object.fromEntries(Object.entries(workerProgress).map(([id, task]) => [id, task.phase]));
         const projectWorkerRecords = projectScope ? workerRecords(state, conversationId, projectWorkerId, projectScope.path) : [];
         const activeProjectWorker = workerFocus(projectWorkerRecords.filter(task => pendingStatuses.has(task.status)));
-        const projectWorkerOverride = workerOverride(state, conversationId, projectWorkerId);
         const plan = projectScope && planState(state, conversationId);
         return { tasks: [...unfinished, ...terminal], workers, members, historicalWorkers: [...historicalWorkers.values()], models: await models.list(),
           ...(plan && relative(plan.workspace, projectScope.path) === '' && { projectPlan: { review: planReview(projectWorkerRecords, plan),
             busy: Boolean(activeProjectWorker) } }),
-          ...(projectScope && { projectWorker: { id: projectWorkerId, access: sessionWorker(projectWorker, projectWorkerOverride).access,
+          ...(projectScope && { projectWorker: { id: projectWorkerId, access: projectAccess(state, projectScope),
             ...(activeProjectWorker && { activeTask: routerTaskView(activeProjectWorker) }) } }),
           ...(!workerOnly && { projectExecution: projectExecutionSnapshot(state, conversationId, workspaceForRoster(cwd)),
             workerGroups: workerGroupRoster(workspaceForRoster(cwd), members) }),
@@ -3853,7 +4070,15 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           next.reasoningModel = { provider: model.provider, model: model.model, protocol: model.protocol, routeId: model.routeId };
         }
         draft.overrides = draft.overrides.filter(row => row.conversationId !== conversationId || row.workerId !== workerId);
-        if (Object.keys(next).length > 0) draft.overrides.push({ conversationId, workerId, settings: next });
+        const stored = { ...next };
+        if (workerId === projectWorkerId && settings.access !== undefined) {
+          const workspace = projectWorkerWorkspace(cwd);
+          if (!workspace) throw new WorkerError('当前项目已不可用。', 404);
+          if (settings.access === 'inherit') delete draft.projectPermissions[workspace.id];
+          else draft.projectPermissions[workspace.id] = settings.access;
+          delete stored.access;
+        }
+        if (Object.keys(stored).length > 0) draft.overrides.push({ conversationId, workerId, settings: stored });
         return next;
       }, stopRevokedAccess);
     },

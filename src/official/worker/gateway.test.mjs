@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { reasoningRejectionMessage, startWorkerGateway } from './gateway.mjs';
+import { measureRequestContext } from './context-usage.mjs';
 import { listenFetchCompatiblePort } from '../fetch-port.mjs';
 import { chatUsage, providerReportedPrice, toChatRequest } from './gateway-chat.mjs';
 
@@ -48,6 +49,19 @@ async function fixture(t, reply, options = {}) {
   t.after(gateway.close);
   return { origin, gateway, requests, usages, telemetry };
 }
+
+test('a billing response reaches the worker without forwarding the provider error body', async t => {
+  for (const protocol of ['anthropic-messages', 'openai-completions']) {
+    const activity = [];
+    const { gateway } = await fixture(t, response => {
+      response.writeHead(402, { 'Content-Type': 'application/json' }).end('{"message":"provider detail"}');
+    }, { protocol, onModelActivity: event => activity.push(event) });
+    const response = await send(gateway);
+    assert.equal(response.status, 402);
+    assert.doesNotMatch(await response.text(), /provider detail/u);
+    assert.equal(activity.at(-1).httpStatus, 402);
+  }
+});
 
 test('forwards native Messages to the fixed endpoint and refuses cross-origin redirects', async t => {
   let redirectedRequests = 0;
@@ -112,6 +126,9 @@ test('exposes only provider-returned prices and exact token usage for both gatew
   assert.deepEqual(anthropic.usages, [{ inputTokens: 100, outputTokens: 20, cacheReadTokens: 30,
     cacheWriteTokens: 10, reasoningTokens: undefined, complete: true,
     reportedPrice: { amount: 0.003, currency: 'USD' } }]);
+  for (const { telemetry } of [openAi, anthropic]) {
+    assert.deepEqual(telemetry[0].context, { usedTokens: 100, breakdown: { systemTokens: 0, toolsTokens: 0, messageTokens: 100 } });
+  }
   assert.deepEqual(providerReportedPrice({ cost: '0.25', currency: 'CNY' }), { amount: 0.25, currency: 'CNY' });
   assert.equal(providerReportedPrice({ input_tokens: 5, output_tokens: 2 }), undefined);
 });
@@ -352,7 +369,7 @@ test('Chat preserves the initial environment and the full history prefix when SD
 });
 
 test('Chat retries only explicit system placement rejections and remembers the compatible format per gateway', async t => {
-  const { gateway, requests, usages } = await fixture(t, (response, record) => {
+  const { gateway, requests, usages, telemetry } = await fixture(t, (response, record) => {
     const first = record.body.messages[0].content;
     if (first === 'Invalid' || first === 'Fixed') {
       const message = first === 'Invalid' ? 'Invalid tool message' : 'Only one system message is allowed at the beginning.';
@@ -373,6 +390,8 @@ test('Chat retries only explicit system placement rejections and remembers the c
   assert.deepEqual(requests[1].body.messages, [{ role: 'system', content: 'Fixed' }, ...messages]);
   assert.deepEqual(requests[2].body.messages, [{ role: 'system', content: 'Fixed\n\nReminder' }, ...history]);
   assert.deepEqual(requests[3].body, requests[2].body);
+  assert.deepEqual(telemetry[1].context, measureRequestContext(requests[2].body, 10));
+  assert.deepEqual(telemetry[2].context, telemetry[1].context);
   assert.equal(usages.filter(usage => usage.complete).length, 2);
 });
 
@@ -930,6 +949,7 @@ test('native Messages reports safe usage and speed before relaying the terminal 
   assert.equal(telemetry.length, 1);
   const [sample] = telemetry;
   assert.equal(sample.assistantId, 'msg_native');
+  assert.equal(sample.context.usedTokens, 17);
   assert.equal(sample.outputDurationMs, 300);
   assert.equal(sample.outputTokensPerSecond, 40);
   assert.deepEqual(sample.usage, { inputTokens: 17, outputTokens: 12, cacheReadTokens: 8, cacheWriteTokens: 2,

@@ -165,6 +165,9 @@ function displayRows(bytes, sessionId, workspace, signal, messagesOnly, state) {
     const { message, type } = row;
     if (type === 'assistant' && isClaudeNoResponseMarker(message)) continue;
     const blocks = Array.isArray(message.content) ? message.content : [];
+    // WorkPai records the stopped turn itself. The SDK also writes a synthetic user row.
+    if (type === 'user' && row.rowSource === 'harness' && blocks.length === 1 && blocks[0]?.type === 'text'
+        && (blocks[0].text === '[Request interrupted by user]' || blocks[0].text === '[Request interrupted by user for tool use]')) continue;
     const providerId = type === 'assistant' && isId(message.id) ? message.id : row.uuid;
     const possibleText = textContent(type === 'user' && Array.isArray(message.content)
       ? blocks.filter(block => block?.type !== 'text' || !/^<skill_content name="[a-z0-9-]+">\n[\s\S]*\n<\/skill_content>$/u.test(block.text))

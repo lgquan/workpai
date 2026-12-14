@@ -240,12 +240,11 @@ export async function* sdkInputs(prompt, promptId, messages, signal, submitted, 
   }
 }
 
-export function createSdkChatTranscript(submitted, emit, takeHandoff) {
+export function createSdkChatTranscript(submitted, emit, takeHandoff, assistantIds = new Set(), projectPromptId) {
   const acknowledged = new Set();
   const streamedFields = new Set();
   const completedFrames = new Set();
   const completedFields = new Map();
-  const assistantIds = new Set();
   let assistantId;
   let stream;
 
@@ -281,13 +280,18 @@ export function createSdkChatTranscript(submitted, emit, takeHandoff) {
   return async message => {
     if (message.parent_tool_use_id) return;
     if (message.type === 'assistant' && isClaudeNoResponseMarker(message.message)) return;
-    if ((message.type === 'assistant' && !message.error) || message.type === 'stream_event' || message.type === 'result') {
+    const requesting = projectPromptId && message.type === 'system' && message.subtype === 'status' && message.status === 'requesting';
+    if (requesting || (message.type === 'assistant' && !message.error) || message.type === 'stream_event' || message.type === 'result') {
       const ids = Array.isArray(message.user_message_uuids) ? message.user_message_uuids : [];
       const inputIds = [...new Set([...ids, message.user_message_uuid])].filter(id => submitted.has(id));
+      // The SDK lists the turn's inputs in order before each model request. A follow-up
+      // may join an existing turn or lead a new one if the previous reply already ended.
+      const admittedAt = requesting && new Date().toISOString();
       for (const id of inputIds) {
-        if (acknowledged.has(id)) continue;
+        if (acknowledged.has(id) || (requesting && id === projectPromptId)) continue;
         acknowledged.add(id);
-        await emit({ type: 'chat-input', id });
+        await emit({ type: 'chat-input', id, ...(requesting && { admittedAt }),
+          ...(requesting && id !== inputIds[0] && { sameTurnAs: inputIds[0] }) });
       }
       if (message.type === 'result') {
         const complete = message.subtype === 'success' && !message.is_error;
@@ -742,7 +746,7 @@ export async function runClaudeMemoryAgent({ cwd, configDir, model, apiKey, base
 }
 
 export async function runClaudeWorker({
-  onInputSubmitted,
+  onInputSubmitted, requestContexts,
   prompt, promptId, messages, systemPrompt, cwd, model, apiKey, baseUrl, sessionId, contextWindow, previousContextWindow, skills = [],
   access = 'read-only', gatewayMode = false, verbatimPrompt = false, replyGuidance, onToolStart, collectHandoff = false, projectReview = false,
   projectPlanning = false, projectWorker = false, reviewPlan = false,
@@ -804,7 +808,13 @@ export async function runClaudeWorker({
   const abortController = new AbortController();
   const inputLifetime = new AbortController();
   const inputSignal = AbortSignal.any([abortController.signal, inputLifetime.signal]);
-  const abort = () => abortController.abort(signal.reason);
+  let run;
+  const abort = () => {
+    // Send the interrupt while the SDK control channel is still open. EOF alone can
+    // leave the Windows CLI waiting for the in-flight request during shutdown.
+    if (projectWorker) void run?.interrupt().catch(() => {});
+    abortController.abort(signal.reason);
+  };
   signal?.addEventListener('abort', abort, { once: true });
   if (signal?.aborted) abort();
 
@@ -917,7 +927,6 @@ export async function runClaudeWorker({
     return {};
   };
   let plugin;
-  let run;
   function prepareSkill(id) {
     let load = skillLoads.get(id);
     if (!load) {
@@ -959,12 +968,13 @@ export async function runClaudeWorker({
   const stopModelActivity = subscribeModelActivity?.(progress.modelActivity);
   const quickNewsRequest = useAnySearch && isQuickNewsRequest(prompt);
   const isQuickSearch = () => quickNewsRequest && submitted.size <= (promptId ? 1 : 0);
+  const assistantIds = new Set();
   const chat = !manualCompact && (messages || promptId) ? createSdkChatTranscript(submitted, event => onEvent(event.type === 'chat-turn'
     ? { ...event, ...(fileChangesForResult && { fileChanges: fileChangesForResult }),
       ...(filesForResult?.length && { presentedFiles: filesForResult }) } : event), (inputIds, complete) => {
     // The SDK confirms which input this result answers before we attach the handoff.
     return complete && inputIds.includes(promptId) ? handoffForResult : undefined;
-  }) : undefined;
+  }, assistantIds, projectWorker ? promptId : undefined) : undefined;
   const sessionFailure = error => sdkSessionFailure({ result, error, sessionId, promptId, submitted, progressed, initialized });
   try {
     const python = usingOffice ? await officePython?.().catch(() => undefined) : undefined;
@@ -1291,9 +1301,13 @@ export async function runClaudeWorker({
           await onEvent({ ...activity, state: 'running' });
           await onEvent({ ...activity, state: 'completed', resultPreview: `已加载 ${skill.name}` });
         }
-      } else if (manualCompact && message.type === 'system' && message.subtype === 'compact_boundary') {
-        compactBoundary = message;
-        await onEvent({ type: 'chat-input', id: promptId });
+      } else if (message.type === 'system' && message.subtype === 'compact_boundary' && !message.parent_tool_use_id) {
+        // A pre-compaction request can still belong to this turn's usage totals.
+        requestContexts?.clear();
+        if (manualCompact) {
+          compactBoundary = message;
+          await onEvent({ type: 'chat-input', id: promptId });
+        }
       } else if (message.type === 'assistant' && !message.parent_tool_use_id && !isClaudeNoResponseMarker(message.message)) {
         failure = message.error ?? failure;
         if (!message.error && message.message?.content?.length) progressed = true;
@@ -1313,9 +1327,13 @@ export async function runClaudeWorker({
         fileChangesForResult = await finishFileChanges(complete);
         // Keep the input stream open until the control response arrives. The
         // transcript handler below may close it after the last pending reply.
+        // Only the last matched main-model input occupies this window. The SDK
+        // result can include earlier tool steps and unrelated child requests.
+        const lastRequest = [...assistantIds].findLast(id => requestContexts?.has(id));
         const contextUsage = !complete ? undefined : compactBoundary
           ? await sampleCompactedContext(run, contextWindow, abortController.signal, compactBoundary.compact_metadata, previousContextWindow)
-          : await sampleClaudeContext(run, contextWindow, abortController.signal);
+          : await sampleClaudeContext(run, contextWindow, abortController.signal, requestContexts?.get(lastRequest));
+        for (const id of assistantIds) requestContexts?.delete(id);
         await onEvent({ type: 'usage', usage: message.usage, complete, contextUsage });
         if (complete) progressed = true;
         const refusal = sessionFailure();

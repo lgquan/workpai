@@ -38,7 +38,7 @@ function turnEnd(task) {
     case 'cancelled': return { kind: 'aborted', reason: { kind: 'user' } };
     case 'interrupted': return { kind: 'interrupted' };
     case 'failed': return {
-      kind: 'error', error: { code: 'UNKNOWN', message: task.error || '任务执行失败。' },
+      kind: 'error', error: { code: task.errorCode ?? 'UNKNOWN', message: task.error || '任务执行失败。' },
     };
     default: return { kind: 'completed' };
   }
@@ -182,7 +182,8 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
   let progressAgents = new Map();
   let delegationCalls = new Map();
   let currentTodos = '[]';
-  let queue = [];
+  const turnQueue = [];
+  const stepQueue = [];
   let closed = false;
 
   function emit(frame) {
@@ -203,6 +204,7 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
     const location = { turn, step: ++current.step };
     session.append('step/start', location);
     current.location = location;
+    current.stepHasTool = false;
     return location;
   }
 
@@ -358,7 +360,7 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
     if (files?.length) session.append('deliverables/presented', {
       turn: current.turn, callId: `workpai:${current.turn}`, files,
     });
-    session.append('turn/end', { turn: current.turn, reason: turnEnd(task) });
+    session.append('turn/end', { turn: current.turn, reason: turnEnd(current.turnOutcome ?? task) });
     current = undefined;
   }
 
@@ -379,16 +381,19 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
     seen.add(commandId);
   }
 
-  function admitUser(row, sameTurn = false) {
+  function admitInput(row, sameTurn = false) {
     if (!sameTurn) closeTurn();
     openStep(row);
-    const event = session.append('user/message', userMessage(row), appendSurface);
     current.inputIds.add(row.id);
+    if (row.turnOutcome) current.turnOutcome = row.turnOutcome;
+    seen.add(row.id);
+    // Resume owns a step and its usage, but has no user message or bubble.
+    if (row.type === 'resume') return;
+    const event = session.append('user/message', userMessage(row), appendSurface);
     const anchor = { turn: current.turn, seq: event.seq, messageId: event.data.id };
     inputTurns.set(row.id, anchor);
     if (row.taskId) taskTurns.set(row.taskId, anchor);
     current.taskAnchors.push(anchor);
-    seen.add(row.id);
   }
 
   function discardUnadmitted(row) {
@@ -403,11 +408,22 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
   }
 
   function syncQueue(entries) {
-    const target = 'next-turn';
-    const pending = entries.filter(row => row.type === 'user' && row.state === 'queued' && row.queuedBehindWork !== false)
-      .map(userMessage);
+    const nextTurn = [];
+    const nextStep = [];
+    const state = new Map();
+    for (const row of entries) {
+      if (row.type !== 'user') continue;
+      state.set(row.id, row.state);
+      if (row.state !== 'queued') continue;
+      if (row.steered) nextStep.push(userMessage(row));
+      else if (row.queuedBehindWork !== false) nextTurn.push(userMessage(row));
+    }
+    syncInbox('next-turn', turnQueue, nextTurn, state);
+    syncInbox('next-step', stepQueue, nextStep, state);
+  }
+
+  function syncInbox(target, queue, pending, state) {
     const pendingIds = new Set(pending.map(row => row.id));
-    const state = new Map(entries.filter(row => row.type === 'user').map(row => [row.id, row.state]));
     for (let index = queue.length - 1; index >= 0; index--) {
       const row = queue[index];
       if (pendingIds.has(row.id)) continue;
@@ -434,6 +450,7 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
     const child = parent && { rootCallId: parent.id, parentCallId: parent.id, subCallId: row.id, name, arguments: args };
     if (child) session.append('tool/ptc-dispatch-start', child);
     else {
+      current.stepHasTool = true;
       session.append('tool/call', { ...location, callId: row.id, name, arguments: argumentsJson });
       if (attempt?.id === assistantId && attempt?.location === location) attempt.calls.set(row.id,
         { type: 'tool-call', name, id: row.id, arguments: argumentsJson });
@@ -611,8 +628,9 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
       const checklistSessions = new Set();
       delegationCalls = new Map();
       for (const row of entries) {
-        if (row.type === 'user') {
+        if (row.type === 'user' || row.type === 'resume') {
           representedInputs.add(row.id);
+          if (row.turnOutcome && current?.inputIds.has(row.id)) current.turnOutcome = row.turnOutcome;
           if (row.taskId && inputTurns.has(row.id)) taskTurns.set(row.taskId, inputTurns.get(row.id));
         }
         if (row.type === 'subagent') {
@@ -661,20 +679,22 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
           continue;
         }
         const currentRow = !activeSince || row.at >= activeSince;
-        if (row.type === 'user') {
-          if (row.state === 'not-delivered') {
+        if (row.type === 'user' || row.type === 'resume') {
+          if (row.state === 'not-delivered' && row.type === 'user') {
             discardUnadmitted(row);
             if (currentRow) discarded = row;
           } else if (row.state !== 'queued') {
             const metric = metricsByInput.get(row.id);
             const ongoing = currentMetric();
-            if (metric && metric === ongoing) {
-              admitUser(row, true);
+            const joinedStep = row.steeredAfter && current?.inputIds.has(`user:${row.steeredAfter}`);
+            if (joinedStep || (metric && metric === ongoing)) {
+              if (joinedStep && (attempt || current.stepHasTool)) closeStep();
+              admitInput(row, true);
             } else if (awaitsFinal(ongoing)) {
               deferredUsers.push(row);
             } else {
               if (running && (isPartial(attempt?.row) || (!ongoing && turnMetrics && attempt))) break;
-              admitUser(row);
+              admitInput(row);
             }
           }
         }
@@ -695,7 +715,7 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
               const sameTurn = next !== undefined && next === ongoing;
               if (!sameTurn && awaitsFinal(ongoing)) break;
               deferredUsers.shift();
-              admitUser(user, sameTurn);
+              admitInput(user, sameTurn);
             }
           }
         }

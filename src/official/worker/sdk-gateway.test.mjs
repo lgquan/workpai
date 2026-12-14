@@ -36,7 +36,9 @@ test('the Claude SDK replays Xiaomi tool reasoning before and after restart', { 
       { delta: { tool_calls: [toolCall] }, finish_reason: 'tool_calls' },
     ] : [{ delta: { content: result }, finish_reason: 'stop' }];
     const stream = frames.map(frame => `data: ${JSON.stringify({ choices: [{ index: 0, ...frame }] })}\n\n`).join('');
-    return new Response(`${stream}data: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+    const usage = { prompt_tokens: requests.length === 1 ? 21_000 : 28_016, completion_tokens: 11 };
+    const counts = 'data: ' + JSON.stringify({ choices: [], usage }) + '\n\n';
+    return new Response(`${stream}${counts}data: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
   });
 
   const options = {
@@ -78,7 +80,12 @@ test('the Claude SDK replays Xiaomi tool reasoning before and after restart', { 
 
   await service.close();
   service = await createWorkerService(options);
-  const { entries } = await service.readWorkerSession({ conversationId, workerId: task.workerId, cwd: workspace });
+  const { entries, contextUsage, usage } = await service.readWorkerSession({ conversationId, workerId: task.workerId, cwd: workspace });
+  assert.equal(usage.inputTokens, 49_016);
+  assert.equal(contextUsage.usedTokens, 28_016);
+  const { systemTokens, toolsTokens, messageTokens } = contextUsage.breakdown;
+  assert.ok(systemTokens > 0 && toolsTokens > 0 && messageTokens > 0);
+  assert.equal(systemTokens + toolsTokens + messageTokens, contextUsage.usedTokens);
   assert.ok(entries.some(entry => entry.reasoning === thought.join('')));
   assert.ok(entries.some(entry => entry.text === result));
 

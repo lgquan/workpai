@@ -38,9 +38,12 @@ const adaptations = {
       'children:[props.projectSessionId===void 0&&(0,react_jsx_runtime.jsx)(WorkspaceChip,{buttonRef:pickerAnchor,'],
     ['renderSlot(`conversation.hero.workspace`,{open:pickerOpen,anchorRef:pickerAnchor,',
       'props.projectSessionId===void 0&&renderSlot(`conversation.hero.workspace`,{open:pickerOpen,anchorRef:pickerAnchor,'],
-    ['const steeringAvailable=subagent===null||subagent.address.mode===`continuable`;',
-      `const steeringAvailable=!(typeof sessionId===\`string\`&&sessionId.startsWith(${JSON.stringify(projectClaudeSessionPrefix)}))&&(subagent===null||subagent.address.mode===\`continuable\`);`],
     ['placeholder,accessory}){const input=useInput(s=>s);', 'placeholder,accessory,singleSubmitAction}){const input=useInput(s=>s);'],
+    // Use the native Continue control, with the project turn ID in place of the DSH failure sequence.
+    ['const retryableFailure=useProjection(`conversationContinuation`)',
+      `const retryableFailure=useProjection(sessionId?.startsWith(${JSON.stringify(projectClaudeSessionPrefix)}) ? 'workPaiProjectResume' : 'conversationContinuation')`],
+    ['binding.session.projections.faceOf(`conversationContinuation`).getSnapshot()!==failureSeq',
+      `binding.session.projections.faceOf(id.startsWith(${JSON.stringify(projectClaudeSessionPrefix)}) ? 'workPaiProjectResume' : 'conversationContinuation').getSnapshot()!==failureSeq`],
     ['const primaryStops=running&&subagent===null&&!sending&&(empty||blocked!==void 0);',
       'const primaryStops=running&&(singleSubmitAction||subagent===null&&!sending&&(empty||blocked!==void 0));'],
     ['const interruptible=running&&(continuable||sending&&subagent===null);',
@@ -68,7 +71,7 @@ const adaptations = {
     ['(ContextMeter,{useProjection,t})', `(ContextMeter,{useProjection,t,worker:${isWorker('sessionId')}})`],
     ['className:ContextMeter_module_css_default.trigger,', 'className:ContextMeter_module_css_default.trigger,"data-worker-context-meter":worker ? "" : undefined,'],
     ['function QueueDock({useSession,useProjection,updateQueue,notify,loadImage,renderFactorySlot,t})',
-      'function QueueDock({useSession,useProjection,updateQueue,notify,loadImage,renderFactorySlot,t,queuedTasks,disableSteer})'],
+      'function QueueDock({useSession,useProjection,updateQueue,notify,loadImage,renderFactorySlot,t,queuedTasks})'],
     ['},[inbox,pendingSubmissions]);const pendingQueue=',
       `},[inbox,pendingSubmissions]);
        const workerRows = (0,react.useMemo)(() => queuedTasks?.map(({id, title}) => ({
@@ -80,7 +83,6 @@ const adaptations = {
       'listVisible&&[...queue,...workerRows].map(row=>{const attachments=queueAttachments(row.content);'],
     ['queueMutable&&(0,react_jsx_runtime.jsx)(`div`,{className:QueueDock_module_css_default.actions,',
       'queueMutable&&!row.readOnly&&(0,react_jsx_runtime.jsx)(`div`,{className:QueueDock_module_css_default.actions,'],
-    ['"aria-label":t(`queue.steer`),title:running', '"aria-label":t(`queue.steer`),hidden:disableSteer,title:running'],
   ],
   '@deepseek-ai/dsh-client-ui-input-trigger/client.js': [
     // The project popover owns focus while searching. Preserve the original
@@ -154,6 +156,12 @@ const adaptations = {
   '@deepseek-ai/dsh-api-session-controller/client.js': [
     ['if(this.address===void 0){const clientTimeZone=resolvedClientTimeZone();result=await this.remote.session.prompt',
       `if(this.address===void 0||(${isWorker('this.sessionId')})&&content.some(part=>part.type===\`file\`)){const clientTimeZone=resolvedClientTimeZone();result=await this.remote.session.prompt`],
+    ['sessionId:this.sessionId,mode,content,clientTimeZone},signal)',
+      `sessionId:this.sessionId,mode,content,clientTimeZone,
+        ...(content.length === 0 && this.sessionId.startsWith(${JSON.stringify(projectClaudeSessionPrefix)}) && {
+          resumeFrom: this.projections.faceOf('workPaiProjectResume').getSnapshot(),
+          resumeLanguage: document.documentElement.lang.startsWith('zh') ? 'zh' : 'en',
+        })},signal)`],
     ['observeSubmissionEvent(event){if(this.submissionSettlements.size===0)return;',
       `observeSubmissionEvent(event){if(this.submissionSettlements.size===0)return;
        // Project Router queries persist separately from the Worker transcript.

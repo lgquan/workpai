@@ -92,11 +92,11 @@ export function prepareKnowledgeOperation(knowledge, input) {
   return { operation, label, version: JSON.stringify([library?.name, note, folder]) };
 }
 
-export function managePersonalKnowledge(knowledge, input) {
+export function managePersonalKnowledge(knowledge, input, newLibraryId) {
   const operation = manageSchema.parse(input);
   switch (operation.action) {
     case 'create_library':
-      return knowledge.saveLibrary(undefined, operation);
+      return knowledge.saveLibrary(undefined, operation, newLibraryId);
     case 'rename_library':
       return knowledge.saveLibrary(operation.libraryId, operation);
     case 'create_folder':

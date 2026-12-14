@@ -11,7 +11,7 @@ import { strFromU8, unzipSync } from 'fflate';
 import { workerContextEvent, workerContextProjection } from './context-usage.mjs';
 import { handleWorkerRequest } from './api.mjs';
 import { WorkerError } from './errors.mjs';
-import { createNativeWorkerConversations } from './native-conversation.mjs';
+import { createNativeWorkerConversations, projectResumeProjection } from './native-conversation.mjs';
 import { workerComposerAdapter } from './native-composer.mjs';
 import { projectChatEvent } from '../project-chat.mjs';
 import { projectRouterReply } from '../project-router.mjs';
@@ -26,6 +26,8 @@ test('worker composer adapts both modules in the pinned DSH combined bundle', as
   const adapt = workerComposerAdapter(`/plugins/??${modules.map(name => `${name}/client.js`).join(',')}`);
   const patched = adapt(source);
   assert.equal((patched.match(/startsWith\("workpai-worker-"\)/gu) ?? []).length, 6);
+  assert.ok(patched.includes('const steeringAvailable=subagent===null||subagent.address.mode===`continuable`;'));
+  assert.ok(!patched.includes('disableSteer'));
   assert.match(patched, /onWorkspaceKeyDown,hint,showPlaceholder:!workerComposer/u);
   assert.match(patched, /"data-composer-empty":empty&&!claimActive/u);
   assert.match(patched, /worker \? 'workPaiWorkerContext' : 'contextPressure'/u);
@@ -166,8 +168,9 @@ test('a saved Claude prompt activates the registered project conversation in the
     onWorkerChanged: () => () => {},
     readWorkerSession: async () => ({ entries, model, session: null }),
     listTasks: () => [],
-    async createWorkerSession({ id, text, fromProjectComposer }) {
+    async createWorkerSession({ id, text, fromProjectComposer, mode }) {
       assert.equal(fromProjectComposer, true);
+      assert.equal(mode, entries.length ? 'steer' : 'queue');
       entries.push({ id: `user:${id}`, type: 'user', text, state: 'queued', at: '2026-12-07T01:02:03.000Z' });
     },
   }, async () => model);
@@ -192,6 +195,10 @@ test('a saved Claude prompt activates the registered project conversation in the
     assert.equal(summary.projections.values.title, 'First project message');
     assert.deepEqual(notifications[1], ['api-session/activity', scope.conversationId, updatedAt]);
     assert.equal(notifications.length, 2);
+    const followUp = await worker.handleRequest(rpc('session/prompt', { request: {
+      sessionId, requestId: randomUUID(), mode: 'steer', content: [{ type: 'text', text: 'Follow up' }],
+    } }));
+    assert.equal((await followUp.json()).result.ok, true);
     assert.ok(parent.snapshotEvents().every(event => !['user/message', 'turn/start'].includes(event.type)));
   } finally {
     await worker.close();
@@ -412,6 +419,45 @@ test('project composer admits session-scoped image receipts and keeps them avail
   } finally {
     await worker.close();
   }
+});
+
+test('the project composer projects an interrupted task and routes only identified empty Continue requests', async t => {
+  let session;
+  const taskId = randomUUID();
+  let resumeTaskId = taskId;
+  const submitted = [];
+  const workers = createNativeWorkerConversations({
+    sessions: {
+      prepare(id, { meta }) {
+        session = Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false, ...meta });
+        return session;
+      },
+      enter: () => () => {}, announce() {},
+    },
+    agents: { enter: () => () => {} }, emit() {}, logger: { warn: assert.fail },
+  }, {
+    onWorkerChanged: () => () => {}, listTasks: () => [],
+    readWorkerSession: async () => ({ entries: [], model, session: { resumeTaskId } }),
+    async createWorkerSession(input) { submitted.push(input); },
+  }, async () => model);
+  t.after(() => workers.close());
+  const direct = { ...scope, direct: true };
+  const { sessionId } = await workers.prepare(direct);
+  const current = () => session.snapshotEvents().reduce(projectResumeProjection.apply, projectResumeProjection.init());
+  assert.equal(current(), taskId);
+  const submit = async args => (await (await workers.handleRequest(rpc('session/prompt', {
+    request: { sessionId, requestId: randomUUID(), content: [], mode: 'queue', ...args },
+  }))).json()).result;
+  assert.equal((await submit({})).ok, false);
+  assert.equal((await submit({ mode: 'steer', resumeFrom: taskId })).ok, false);
+  assert.equal((await submit({ resumeFrom: taskId, resumeLanguage: 'en' })).ok, true);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].text, undefined);
+  assert.equal(submitted[0].resumeLanguage, 'en');
+  assert.equal(submitted[0].resumeFrom, taskId);
+  resumeTaskId = undefined;
+  await workers.prepare(direct);
+  assert.equal(current(), null);
 });
 
 test('the native worker shell routes only its own child IDs to Claude and validates the bound conversation', async () => {
