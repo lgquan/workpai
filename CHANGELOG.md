@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.1.2 Windows release
+
+- Refresh the WorkPai icon with a centered sea otter holding a scallop. The new artwork appears in the installer, shortcuts, welcome screen, sidebar and chats.
+- Improve small icon legibility on the Windows taskbar and in the system tray with transparent variants for light and dark system themes.
+
 ## 0.1.1 Windows release
 
 - Fix an intermittent local Worker gateway failure when Windows assigns a port blocked by Fetch.
