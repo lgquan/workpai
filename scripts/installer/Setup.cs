@@ -32,7 +32,10 @@ internal sealed class Setup {
     readonly Process installer;
     readonly string registered;
     readonly bool exact;
-    readonly bool online;
+    readonly bool perUser;
+    DirectoryInfo upgradeTemp;
+    readonly string version;
+    string timingFile;
     readonly string initial;
     readonly string defaultPath;
     readonly long required;
@@ -66,12 +69,13 @@ internal sealed class Setup {
     Setup(string[] args) {
         installer = Process.GetProcessById(int.Parse(args[1]));
         required = long.Parse(args[2]);
-        online = args[5] == "1";
+        version = args[4];
         maxPath = int.Parse(args[3]);
         string[] config = File.ReadAllLines(Local("location.txt"), Encoding.Unicode);
         initial = InitialPath(config, args[0] == "check", Path.GetPathRoot(Environment.SystemDirectory));
         if (initial != config[0]) defaultPath = initial;
         registered = config[1];
+        perUser = config[4] == "current";
         exact = args[0] == "check" || config[2] == "1";
         folder = Get<TextBox>("Folder");
         hint = Get<TextBlock>("Hint");
@@ -84,7 +88,7 @@ internal sealed class Setup {
         window.Title = Get<TextBlock>("Caption").Text = Text("WorkPai 安装程序", "WorkPai Setup");
         heading.Text = Text("安装位置", "Install location");
         metric.Text = Text("预计占用 ", "Requires ") + Size(required);
-        Get<TextBlock>("Version").Text = "Windows x64  ·  " + args[4];
+        Get<TextBlock>("Version").Text = "Windows x64  ·  " + version;
         shortcut.Content = Text("创建桌面快捷方式", "Desktop shortcut");
         shortcut.IsChecked = config[3] == "1";
         var browse = Get<Button>("Browse");
@@ -107,6 +111,7 @@ internal sealed class Setup {
         primary.Content = Text("开始安装", "Install");
         primary.Click += delegate { Start(); };
         dismiss.Click += delegate { window.Close(); };
+        window.Closed += delegate { FinishPreparation(); };
         window.Closing += (sender, e) => { e.Cancel = running && !installer.HasExited; };
         window.PreviewKeyDown += (sender, e) => { if (e.Key == System.Windows.Input.Key.Escape) window.Close(); };
         Get<Grid>("Header").MouseLeftButtonDown += (sender, e) => { if (e.ButtonState == System.Windows.Input.MouseButtonState.Pressed) window.DragMove(); };
@@ -257,16 +262,75 @@ internal sealed class Setup {
         File.WriteAllText(Local("choice.tmp"), result, new UnicodeEncoding(false, false));
         File.Move(Local("choice.tmp"), Local("choice.txt"));
     }
+    // The old NSIS uninstaller moves every file into its own temporary directory before deletion.
+    // Limit this optimization to an existing per-user installation on another fixed drive.
+    internal static DirectoryInfo UpgradeTemp(string registered, string temp, int maxPath) {
+        if (string.IsNullOrEmpty(registered) || !Regex.IsMatch(registered, @"^[a-zA-Z]:\\")) return null;
+        var install = new DirectoryInfo(registered);
+        if (!install.Exists || install.Parent == null || !File.Exists(Path.Combine(install.FullName, "WorkPai.exe")) ||
+            string.Equals(install.Root.FullName, Path.GetPathRoot(temp), StringComparison.OrdinalIgnoreCase) ||
+            new DriveInfo(install.Root.FullName).DriveType != DriveType.Fixed ||
+            (install.Attributes & FileAttributes.ReparsePoint) != 0 || (install.Parent.Attributes & FileAttributes.ReparsePoint) != 0) return null;
+        var dir = new DirectoryInfo(Path.Combine(install.Parent.FullName, Path.GetRandomFileName()));
+        // Allow room for the NSIS plugin directory and old-install subdirectory.
+        if (dir.FullName.Length + 26 > maxPath || dir.Exists) return null;
+        CreatePrivateFolder(dir, false);
+        return dir;
+    }
+    void PrepareUpgradeTemp() {
+        if (!perUser || upgradeTemp != null) return;
+        try {
+            upgradeTemp = UpgradeTemp(registered, Path.GetTempPath(), maxPath);
+            if (upgradeTemp == null) return;
+            CheckDirectory(upgradeTemp, true);
+            File.WriteAllText(Local("upgrade-temp.tmp"), upgradeTemp.FullName, new UnicodeEncoding(false, false));
+            File.Move(Local("upgrade-temp.tmp"), Local("upgrade-temp.txt"));
+        } catch (IOException) { }
+          catch (UnauthorizedAccessException) { }
+          catch (System.Security.SecurityException) { }
+          catch (ArgumentException) { }
+          catch (NotSupportedException) { }
+    }
+    void FinishPreparation() {
+        if (upgradeTemp == null) return;
+        // Never remove a nonempty directory: a failed uninstall may still need its rollback files.
+        try { Directory.Delete(upgradeTemp.FullName); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (System.Security.SecurityException) { }
+        upgradeTemp = null;
+    }
+    void ShowPhase(string title) {
+        if (heading.Text == title) return;
+        heading.Text = title;
+        try {
+            if (last == 0) {
+                timingFile = Path.Combine(Path.GetTempPath(), "WorkPai-Setup-" + Guid.NewGuid().ToString("N") + ".log");
+                File.WriteAllText(timingFile, "WorkPai " + version + Environment.NewLine);
+            }
+            if (timingFile != null) File.AppendAllText(timingFile, elapsed.ElapsedMilliseconds + " ms | " + heading.Text + Environment.NewLine);
+        } catch (IOException) { timingFile = null; }
+          catch (UnauthorizedAccessException) { timingFile = null; }
+          catch (System.Security.SecurityException) { timingFile = null; }
+    }
     void Start() {
         if (complete) { File.WriteAllText(Local("open"), ""); window.Close(); return; }
         if (running) return;
         try {
             string path = Validate(folder.Text);
+            PrepareUpgradeTemp();
             Reply((shortcut.IsChecked == true ? "1" : "0") + path);
             running = true;
             elapsed.Start();
             dismiss.Visibility = primary.Visibility = Get<Border>("Field").Visibility = shortcut.Visibility = Visibility.Collapsed;
-            Get<TextBlock>("Version").Visibility = Get<Border>("Track").Visibility = Visibility.Visible;
+            var track = Get<Border>("Track");
+            Get<TextBlock>("Version").Visibility = track.Visibility = Visibility.Visible;
+            track.UpdateLayout();
+            // Only opacity pulses while the installer cannot measure remaining work.
+            var activity = new DoubleAnimation(1, 0.45, TimeSpan.FromMilliseconds(850)) {
+                AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever
+            };
+            Get<Border>("Fill").BeginAnimation(UIElement.OpacityProperty, activity);
             hint.Text = path;
             Progress(0);
         } catch (Exception error) { hint.Text = error.Message; }
@@ -274,7 +338,10 @@ internal sealed class Setup {
     void Update() {
         if (installer.HasExited) {
             timer.Stop();
-            if (running) MessageBox.Show(window, Text("安装未完成，请检查磁盘空间、目录权限和正在运行的 WorkPai。", "Setup stopped. Check disk space, directory access and running WorkPai windows."), "WorkPai");
+            if (running) {
+                ShowPhase(Text("安装中断", "Installation stopped"));
+                MessageBox.Show(window, Text("安装未完成，请检查磁盘空间、目录权限和正在运行的 WorkPai。", "Setup stopped. Check disk space, directory access and running WorkPai windows."), "WorkPai");
+            }
             window.Close();
             return;
         }
@@ -287,22 +354,40 @@ internal sealed class Setup {
     }
     void Progress(int value) {
         if (value <= last || value > 100) return;
+        int previous = last;
         last = value;
-        metric.Text = value + "%";
-        if (value < 5 && online) heading.Text = Text("正在下载并校验组件", "Downloading and verifying components");
-        else if (value < 5) heading.Text = Text("正在准备安装", "Preparing installation");
-        else if (value < 90) heading.Text = Text("正在解压应用文件", "Extracting files");
-        else if (value < 98) heading.Text = Text("正在校验文件", "Checking files");
-        else heading.Text = Text("正在完成安装", "Finishing installation");
+        if (value >= 4 && previous < 4) FinishPreparation();
+        if (previous == 3) hint.Text = folder.Text;
         var fill = Get<Border>("Fill");
-        double width = Get<Border>("Track").ActualWidth * value / 100;
+        double width = Get<Border>("Track").ActualWidth * Math.Max(1, value) / 100;
         var animation = new DoubleAnimation(fill.Width, width, TimeSpan.FromMilliseconds(155));
         fill.BeginAnimation(FrameworkElement.WidthProperty, animation);
-        if (value == 100) {
+        if (value < 5) {
+            metric.Text = "";
+            switch (value) {
+                case 1: ShowPhase(Text("正在检查运行中的应用", "Checking for running apps")); break;
+                case 2: ShowPhase(Text("正在下载并校验组件", "Downloading and verifying components")); break;
+                case 3:
+                    ShowPhase(Text("正在清理旧版本", "Removing the previous version"));
+                    hint.Text = Text("正在处理旧版程序文件，可能需要几分钟。", "Processing existing files. This may take a few minutes.");
+                    break;
+                case 4: ShowPhase(Text("正在准备安装文件", "Preparing installation files")); break;
+                default: ShowPhase(Text("正在准备安装", "Preparing installation")); break;
+            }
+            return;
+        }
+        if (previous < 5) {
+            fill.BeginAnimation(UIElement.OpacityProperty, null);
+        }
+        metric.Text = value + "%";
+        if (value < 90) ShowPhase(Text("正在解压应用文件", "Extracting files"));
+        else if (value < 98) ShowPhase(Text("正在校验文件", "Checking files"));
+        else if (value < 100) ShowPhase(Text("正在完成安装", "Finishing installation"));
+        else {
             elapsed.Stop();
             complete = true;
             running = false;
-            heading.Text = Text("安装完成", "Installation complete");
+            ShowPhase(Text("安装完成", "Installation complete"));
             dismiss.Visibility = primary.Visibility = Visibility.Visible;
             primary.Content = Text("打开 WorkPai", "Open WorkPai");
         }

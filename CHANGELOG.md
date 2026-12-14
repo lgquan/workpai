@@ -1,9 +1,17 @@
 # 更新记录
 
-## Unreleased
+## 0.1.3 Windows release
+
+- Show progress before extraction and keep temporary rollback files on the same drive when possible during per-user upgrades.
 
 - Simplify Windows setup with automatic installation scope selection and a shorter default path for new installations.
 - Check the signed website manifest first and recover from release API rate limits and temporary download timeouts.
+
+### 简体中文
+
+- 覆盖升级时显示解压前的各个步骤和已用时间，当前用户安装时尽可能在旧版所在盘暂存回滚文件。
+- Windows 安装向导自动确定安装范围，首次安装优先使用更短的默认路径。
+- 优先检查官网签名清单，改进发行平台限流和网络超时后的重试与回退。
 
 ## 0.1.2 Windows release
 

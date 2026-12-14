@@ -4,6 +4,9 @@ Var progressValue
 Var progressFile
 Var lastProgress
 Var verifiedCount
+Var previousInstall
+Var upgradeTemp
+Var savedTmp
 
 Function reportProgress
   ${If} $wizardHandle != ""
@@ -53,6 +56,7 @@ Function workpaiInit
     StrCpy $6 "all"
   ${EndIf}
   ReadRegStr $1 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" InstallLocation
+  StrCpy $previousInstall $1
   !insertmacro GetDParameter $R0
   StrCpy $2 0
   ${If} $R0 != ""
@@ -69,14 +73,14 @@ Function workpaiInit
   FileClose $3
   ${If} ${Silent}
     ClearErrors
-    ExecWait '"$PLUGINSDIR\WorkPaiSetup.exe" check $4 ${INSTALL_BYTES} ${MAX_PATH_BASE} ${VERSION} ${ONLINE}' $5
+    ExecWait '"$PLUGINSDIR\WorkPaiSetup.exe" check $4 ${INSTALL_BYTES} ${MAX_PATH_BASE} ${VERSION}' $5
     IfErrors invalidPath
     StrCmp $5 0 done
     invalidPath:
       SetErrorLevel 1
       Quit
   ${EndIf}
-  ${StdUtils.ExecShellWaitEx} $5 $wizardHandle "$PLUGINSDIR\WorkPaiSetup.exe" "open" "show $4 ${INSTALL_BYTES} ${MAX_PATH_BASE} ${VERSION} ${ONLINE}"
+  ${StdUtils.ExecShellWaitEx} $5 $wizardHandle "$PLUGINSDIR\WorkPaiSetup.exe" "open" "show $4 ${INSTALL_BYTES} ${MAX_PATH_BASE} ${VERSION}"
   ${If} $5 != "ok"
     MessageBox MB_ICONSTOP "WorkPai Setup: $5"
     SetErrorLevel 1
@@ -101,6 +105,34 @@ Function workpaiInit
     SetSilent silent
   done:
     ClearErrors
+FunctionEnd
+
+; Only the old uninstaller needs a same-volume scratch directory for its rollback files.
+Function beginUpgradeTemp
+  StrCpy $upgradeTemp ""
+  ${If} $wizardHandle != ""
+  ${AndIf} $installMode == "CurrentUser"
+  ${AndIf} ${FileExists} "$PLUGINSDIR\upgrade-temp.txt"
+    FileOpen $progressFile "$PLUGINSDIR\upgrade-temp.txt" r
+    FileReadUTF16LE $progressFile $upgradeTemp
+    FileClose $progressFile
+    ${If} $upgradeTemp != ""
+      ReadEnvStr $savedTmp "TMP"
+      System::Call 'kernel32::SetEnvironmentVariableW(w "TMP", w "$upgradeTemp")'
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+FunctionEnd
+
+Function endUpgradeTemp
+  ${If} $upgradeTemp != ""
+    ${If} $savedTmp == ""
+      System::Call 'kernel32::SetEnvironmentVariableW(w "TMP", p 0)'
+    ${Else}
+      System::Call 'kernel32::SetEnvironmentVariableW(w "TMP", w "$savedTmp")'
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
 FunctionEnd
 
 Function workpaiFinish

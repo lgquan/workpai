@@ -245,7 +245,6 @@ export async function withInstallerProgress(directory, payload, build, { thin = 
     `!define WIZARD_EXE "${wizard}"`,
     `!define INSTALL_BYTES ${bytes + downloads.reduce((sum, item) => sum + item.unpackedBytes, 0)}`,
     `!define MAX_PATH_BASE ${258 - longest}`,
-    `!define ONLINE ${thin || downloads.length ? 1 : 0}`,
     `!define EXTRACT_WEIGHT ${downloads.length ? 64 : 85}`,
     await readFile(new URL('./installer/wizard.nsh', import.meta.url), 'utf8'),
   ].join('\n');
@@ -256,6 +255,7 @@ export async function withInstallerProgress(directory, payload, build, { thin = 
     ['  !include "installUtil.nsh"', '  !include "installUtil.nsh"\n' + header],
   ]);
   await updateTemplate(directory, 'installSection.nsh', [
+    ['!insertmacro setLinkVars', '!insertmacro setLinkVars\nStrCpy $progressValue 1\nCall reportProgress'],
     ['!insertmacro addDesktopLink $keepShortcuts', [
       '${If} $desktopChoice == 1',
       '  Push $keepShortcuts',
@@ -288,8 +288,22 @@ export async function withInstallerProgress(directory, payload, build, { thin = 
       '!macro doStartApp',
     ].join('\n')],
     ['!insertmacro registryAddInstallInfo', `StrCpy $progressValue 98\nCall reportProgress\n${details('正在创建快捷方式和卸载记录…', 'Creating shortcuts and recording installation…')}\n!insertmacro registryAddInstallInfo`],
-    ...(thin || downloads.length ? [['!insertmacro uninstallOldVersion SHELL_CONTEXT',
-      `!insertmacro ${thin ? 'prepareWorkPaiPackage' : 'prepareWorkPaiDependencies'}\n!insertmacro uninstallOldVersion SHELL_CONTEXT`]] : []),
+    ['!insertmacro uninstallOldVersion SHELL_CONTEXT', [
+      ...(thin || downloads.length ? [
+        'StrCpy $progressValue 2',
+        'Call reportProgress',
+        thin ? '!insertmacro prepareWorkPaiPackage' : '!insertmacro prepareWorkPaiDependencies',
+      ] : []),
+      '${If} ${FileExists} "$INSTDIR\\${UNINSTALL_FILENAME}"',
+      '${OrIf} $previousInstall != ""',
+      '  StrCpy $progressValue 3',
+      '  Call reportProgress',
+      '${EndIf}',
+      'Call beginUpgradeTemp',
+      '!insertmacro uninstallOldVersion SHELL_CONTEXT',
+    ].join('\n')],
+    ['!insertmacro handleUninstallResult SHELL_CONTEXT', '!insertmacro handleUninstallResult SHELL_CONTEXT\nCall endUpgradeTemp'],
+    ['SetOutPath $INSTDIR', 'StrCpy $progressValue 4\nCall reportProgress\nSetOutPath $INSTDIR'],
   ]);
   await updateTemplate(directory, join('include', 'allowOnlyOneInstallerInstance.nsh'), [
     [".StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')", ".StartsWith('$INSTDIR\\', 'CurrentCultureIgnoreCase')", 2],
