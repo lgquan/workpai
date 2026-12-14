@@ -28,10 +28,78 @@ function manifest(data = release) {
 }
 
 function response(url) {
+  if (url === siteManifest) return new Response(null, { status: 404 });
   if (url.endsWith('latest')) return Response.json({ tag_name: `v${version}`, body: 'Test' });
   if (url.endsWith(manifestName)) return Response.json(manifest());
   return new Response(bytes);
 }
+
+const siteManifest = 'https://workpai.space/workpai-win-x64.json';
+
+test('Signed website metadata works independently, with fixed download hosts and strict versions', async () => {
+  const urls = [];
+  const request = url => {
+    urls.push(url);
+    if (url !== siteManifest) throw new Error('offline');
+    return Response.json({ ...manifest(), url: 'https://example.invalid/other.exe' });
+  };
+  const result = await checkRelease({ ...check, request });
+  assert.deepEqual(urls, [siteManifest]);
+  assert.deepEqual(result.mirrors, release.mirrors);
+  assert.equal(result.hash, release.hash);
+  assert.equal(await checkRelease({ ...check, version, request: response }), null);
+  await assert.rejects(checkRelease({ ...check, request, key: undefined }));
+});
+
+test('Missing, invalid and lagging website metadata fall back to verified platform releases', async () => {
+  for (const site of [new Response(null, { status: 404 }), Response.json({ ...manifest(), hash: digest('tampered') }),
+    Response.json(manifest({ ...release, version: check.version }))]) {
+    const urls = [];
+    const result = await checkRelease({ ...check, request(url) {
+      urls.push(url);
+      return url === siteManifest ? site : response(url);
+    } });
+    assert.equal(urls[0], siteManifest);
+    assert.ok(urls.some(url => url.endsWith('/latest')));
+    assert.equal(result.version, version);
+  }
+});
+
+test('Rate limited latest API backs off while a tag from the other API enables direct manifest lookup', async () => {
+  let limited = 0;
+  const request = url => {
+    if (url === siteManifest) return new Response(null, { status: 404 });
+    if (url.includes('gitcode') && url.endsWith('/latest')) {
+      limited++;
+      return new Response(null, { status: 429, headers: { 'Retry-After': '120' } });
+    }
+    if (url.includes('github') && url.endsWith(manifestName)) throw new DOMException('Slow', 'TimeoutError');
+    return response(url);
+  };
+  for (let i = 0; i < 2; i++) {
+    const result = await checkRelease({ ...check, request });
+    assert.equal(result.source, 'gitcode');
+    assert.equal(result.hash, release.hash);
+  }
+  assert.equal(limited, 1);
+});
+
+test('Retry a transient manifest failure once, preserve cancellation and reject an unverifiable newer release', async () => {
+  let attempts = 0;
+  const request = url => {
+    if (url === siteManifest) return new Response(null, { status: 404 });
+    if (url.endsWith(manifestName) && ++attempts === 1) throw new DOMException('Slow', 'TimeoutError');
+    return response(url);
+  };
+  assert.equal((await checkRelease({ ...check, order: ['github'], request })).version, version);
+  assert.equal(attempts, 2);
+  await assert.rejects(checkRelease({ ...check, signal: AbortSignal.abort(), request }), { name: 'AbortError' });
+  await assert.rejects(checkRelease({ ...check, request: url => {
+    if (url === siteManifest || url.endsWith(manifestName)) return Response.json({ ...manifest(), size: 1 });
+    if (url.includes('gitcode')) return Response.json({ tag_name: 'v' + check.version });
+    return response(url);
+  } }));
+});
 
 test('System language preference, numeric version ordering and stable-only checks', async () => {
   for (const language of ['zh-CN', 'zh-Hans-CN', 'zh-SG', 'zh']) assert.deepEqual(sourceOrder(language), check.order);

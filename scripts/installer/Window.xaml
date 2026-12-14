@@ -67,10 +67,7 @@
         <TextBlock x:Name="Hint"/>
       </StackPanel>
       <Grid Grid.Row="3" Margin="34,10,34,29">
-        <StackPanel x:Name="Options" Orientation="Horizontal" VerticalAlignment="Center">
-          <CheckBox x:Name="Shortcut" VerticalContentAlignment="Center" Foreground="{DynamicResource Ink}" FontSize="13"/>
-          <Button x:Name="Scope" Margin="10,0,0,0" FontSize="12" Foreground="{DynamicResource Muted}" Padding="5,6"/>
-        </StackPanel>
+        <CheckBox x:Name="Shortcut" HorizontalAlignment="Left" VerticalAlignment="Center" VerticalContentAlignment="Center" Foreground="{DynamicResource Ink}" FontSize="13"/>
         <TextBlock x:Name="Version" Visibility="Collapsed"/>
         <Button x:Name="Primary" HorizontalAlignment="Right" IsDefault="True" FontWeight="SemiBold" Padding="18,9" MinWidth="117" Background="{DynamicResource Ink}" Foreground="{DynamicResource Chip}"/>
       </Grid>

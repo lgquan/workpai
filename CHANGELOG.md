@@ -1,5 +1,10 @@
 # 更新记录
 
+## Unreleased
+
+- Simplify Windows setup with automatic installation scope selection and a shorter default path for new installations.
+- Check the signed website manifest first and recover from release API rate limits and temporary download timeouts.
+
 ## 0.1.2 Windows release
 
 - Refresh the WorkPai icon with a centered sea otter holding a scallop. The new artwork appears in the installer, shortcuts, welcome screen, sidebar and chats.

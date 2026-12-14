@@ -36,7 +36,6 @@ FunctionEnd
 Function workpaiInit
   InitPluginsDir
   File /oname=$PLUGINSDIR\WorkPaiSetup.exe "${WIZARD_EXE}"
-  chooseScope:
   StrCpy $lastProgress 0
   StrCpy $6 "current"
   ${If} ${UAC_IsInnerInstance}
@@ -52,8 +51,6 @@ Function workpaiInit
       Quit
     ${EndIf}
     StrCpy $6 "all"
-  ${ElseIfNot} ${isForCurrentUser}
-    StrCpy $6 "choose"
   ${EndIf}
   ReadRegStr $1 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" InstallLocation
   !insertmacro GetDParameter $R0
@@ -98,16 +95,6 @@ Function workpaiInit
     FileOpen $3 "$PLUGINSDIR\choice.txt" r
     FileReadUTF16LE $3 $2
     FileClose $3
-    ${If} $2 == "elevate"
-      ${StdUtils.WaitForProcEx} $5 $wizardHandle
-      ${IfNot} ${UAC_IsAdmin}
-        !insertmacro UAC_RunElevated
-        Quit
-      ${EndIf}
-      !insertmacro setInstallModePerAllUsers
-      Delete "$PLUGINSDIR\choice.txt"
-      Goto chooseScope
-    ${EndIf}
     StrCpy $desktopChoice $2 1
     StrCpy $INSTDIR $2 "" 1
     StrCmp $INSTDIR "" invalidPath

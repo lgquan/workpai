@@ -42,50 +42,124 @@ function assetUrl(source, tag, file) {
   return `${sources[source].web}/releases/download/${tag}/${file}`;
 }
 
-async function json(url, request, signal) {
-  const response = await request(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]) });
-  if (!response.ok) throw new Error(`Release lookup failed (${response.status})`);
+const websiteManifest = 'https://workpai.space/' + manifestName;
+const rateLimits = new WeakMap();
+
+function retryDelay(value) {
+  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return Number.isFinite(ms) ? Math.max(1000, ms) : 60_000;
+}
+
+async function json(url, request, signal, timeout = 6000) {
+  signal.throwIfAborted();
+  const limits = rateLimits.get(request) ?? new Map();
+  rateLimits.set(request, limits);
+  if (limits.get(url) > Date.now()) throw Object.assign(new Error('Rate limited'), { status: 429 });
+  limits.delete(url);
+  const response = await request(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]), cache: 'no-store' });
+  if (!response.ok) {
+    if (response.status === 429) {
+      limits.set(url, Date.now() + retryDelay(response.headers.get('retry-after')));
+    }
+    await response.body?.cancel();
+    throw Object.assign(new Error('Release lookup failed (' + response.status + ')'), { status: response.status });
+  }
   return response.json();
 }
 
-async function latest(source, current, key, request, signal) {
+function verified(manifest, key, expected) {
+  const { version, size, hash, signature } = manifest;
+  if (typeof version !== 'string' || !stable.test(version) || (expected && version !== expected) ||
+      !Number.isSafeInteger(size) || size <= 0 || size >= 2 ** 31 || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash) ||
+      typeof signature !== 'string' || !verify(null, signedContent(manifest), key, Buffer.from(signature, 'base64'))) {
+    throw new Error('Invalid signed release');
+  }
+  return { version, size, hash };
+}
+
+async function latest(source, request, signal) {
   const endpoint = sources[source].api + '/releases';
-  const response = await request(endpoint + '/latest', { signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]) });
-  if (!response.ok) {
-    // Empty public repositories return different statuses. Confirm an empty list before treating either as current.
-    if (response.status === (source === 'gitcode' ? 400 : 404)) {
+  let release;
+  try {
+    release = await json(endpoint + '/latest', request, signal);
+  } catch (error) {
+    // Confirm empty repositories separately from outages.
+    if (error.status === (source === 'gitcode' ? 400 : 404)) {
       const releases = await json(endpoint, request, signal);
       if (Array.isArray(releases) && releases.length === 0) return null;
     }
-    throw new Error(`Release lookup failed (${response.status})`);
+    throw error;
   }
-  const release = await response.json();
   const tag = release.tag_name;
   const version = tag?.replace(/^v/, '');
   if (release.draft || release.prerelease || release.release_status === 'pre' || !stable.test(version)) {
     throw new Error('Expected stable release');
   }
-  const result = { version, source, tag, notes: String(release.body ?? '').slice(0, 3000) };
-  if (!key || compareVersions(version, current) <= 0) return result;
-  const manifest = await json(assetUrl(source, tag, manifestName), request, signal);
-  const { size, hash, signature } = manifest;
-  if (manifest.version !== version || !Number.isSafeInteger(size) || size <= 0 || size >= 2 ** 31 || !/^[a-f0-9]{64}$/.test(hash)
-      || !verify(null, signedContent(manifest), key, Buffer.from(signature, 'base64'))) throw new Error('Invalid signed release');
-  return { ...result, size, hash };
+  return { version, source, tag, notes: String(release.body ?? '').slice(0, 3000) };
+}
+
+function transient(error) {
+  return error.name === 'TimeoutError' || error instanceof TypeError || error.status >= 500 || error.status === 408;
+}
+
+async function lookup(sources, load, signal) {
+  const results = await Promise.allSettled(sources.map(load));
+  signal.throwIfAborted();
+  if (results.every(r => r.status === 'rejected')) {
+    const indexes = results.flatMap((r, i) => transient(r.reason) ? [i] : []);
+    const retries = await Promise.allSettled(indexes.map(i => load(sources[i])));
+    signal.throwIfAborted();
+    for (const [n, index] of indexes.entries()) results[index] = retries[n];
+  }
+  return results;
+}
+
+async function platformManifests(candidates, key, request, signal) {
+  const load = async release => {
+    const url = assetUrl(release.source, release.tag, manifestName);
+    const manifest = await json(url, request, signal, 15_000);
+    return { ...release, ...verified(manifest, key, release.version) };
+  };
+  const results = await lookup(candidates, load, signal);
+  const valid = results.filter(r => r.status === 'fulfilled').map(r => r.value);
+  if (!valid.length) throw new AggregateError(results.map(r => r.reason), 'Release unavailable');
+  const [best] = valid;
+  if (valid.some(r => r.hash !== best.hash || r.size !== best.size)) throw new Error('Release mismatch');
+  return valid;
 }
 
 export async function checkRelease({ order, version, key, signal, request = fetch }) {
-  const results = await Promise.allSettled(order.map(source => latest(source, version, key, request, signal)));
-  signal.throwIfAborted();
+  if (key) {
+    try {
+      const website = verified(await json(websiteManifest, request, signal, 3500), key);
+      signal.throwIfAborted();
+      if (compareVersions(website.version, version) > 0) {
+        const tag = 'v' + website.version;
+        const mirrors = order.map(source => ({ source, tag }));
+        return { ...website, ...mirrors[0], notes: '', mirrors };
+      }
+    } catch {
+      signal.throwIfAborted();
+    }
+  }
+  // A missing or lagging website must not hide a new release on either platform.
+  const results = await lookup(order, source => latest(source, request, signal), signal);
   if (results.every(r => r.status === 'fulfilled' && r.value === null)) return null;
   const releases = results.filter(r => r.status === 'fulfilled' && r.value).map(r => r.value);
-  if (!releases.length) throw new Error('Release unavailable');
+  if (!releases.length) throw new AggregateError(results.map(r => r.reason), 'Release unavailable');
   releases.sort((a, b) => compareVersions(b.version, a.version));
   const best = releases[0];
   if (compareVersions(best.version, version) <= 0) return null;
-  const mirrors = releases.filter(r => r.version === best.version);
-  if (mirrors.some(r => r.hash !== best.hash || r.size !== best.size)) throw new Error('Release mismatch');
-  return { ...best, mirrors: mirrors.map(r => ({ source: r.source, tag: r.tag })) };
+  let mirrors = releases.filter(r => r.version === best.version);
+  if (key) {
+    // The latest API and public release assets have separate rate limits. Only try the exact stable tag.
+    const candidates = order.flatMap((source, i) => {
+      if (results[i].reason?.status === 429) return [{ ...best, source }];
+      return mirrors.filter(r => r.source === source);
+    });
+    mirrors = await platformManifests(candidates, key, request, signal);
+  }
+  return { ...mirrors[0], mirrors: mirrors.map(({ source, tag }) => ({ source, tag })) };
 }
 
 async function fileSize(path) {

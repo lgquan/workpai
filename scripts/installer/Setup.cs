@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows;
@@ -32,6 +34,7 @@ internal sealed class Setup {
     readonly bool exact;
     readonly bool online;
     readonly string initial;
+    readonly string defaultPath;
     readonly long required;
     readonly int maxPath;
     readonly TextBox folder;
@@ -66,7 +69,8 @@ internal sealed class Setup {
         online = args[5] == "1";
         maxPath = int.Parse(args[3]);
         string[] config = File.ReadAllLines(Local("location.txt"), Encoding.Unicode);
-        initial = config[0];
+        initial = InitialPath(config, args[0] == "check", Path.GetPathRoot(Environment.SystemDirectory));
+        if (initial != config[0]) defaultPath = initial;
         registered = config[1];
         exact = args[0] == "check" || config[2] == "1";
         folder = Get<TextBox>("Folder");
@@ -83,20 +87,6 @@ internal sealed class Setup {
         Get<TextBlock>("Version").Text = "Windows x64  ·  " + args[4];
         shortcut.Content = Text("创建桌面快捷方式", "Desktop shortcut");
         shortcut.IsChecked = config[3] == "1";
-        var scope = Get<Button>("Scope");
-        if (config[4] == "choose") {
-            scope.Content = Text("仅自己  ▾", "Just me  ▾");
-            var menu = new ContextMenu();
-            var current = new MenuItem { Header = Text("仅自己", "Just me"), IsChecked = true };
-            var all = new MenuItem { Header = Text("为所有用户安装…", "Install for everyone…") };
-            all.Click += delegate { Reply("elevate"); window.Close(); };
-            menu.Items.Add(current);
-            menu.Items.Add(all);
-            scope.Click += delegate { menu.PlacementTarget = scope; menu.IsOpen = true; };
-        } else {
-            scope.Visibility = Visibility.Collapsed;
-            if (config[4] == "all") heading.Text = Text("安装位置 · 所有用户", "Install for everyone");
-        }
         var browse = Get<Button>("Browse");
         browse.Content = Text("更改", "Change");
         browse.Click += delegate {
@@ -141,6 +131,76 @@ internal sealed class Setup {
         }
     }
 
+    static bool Trusted(SecurityIdentifier sid, SecurityIdentifier user) {
+        return sid.Equals(user) || sid.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
+            sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+    }
+    static void CheckDirectory(DirectoryInfo dir, bool target) {
+        if ((dir.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException();
+        var acl = dir.GetAccessControl();
+        using (var identity = WindowsIdentity.GetCurrent()) {
+            var owner = (SecurityIdentifier)acl.GetOwner(typeof(SecurityIdentifier));
+            if (!Trusted(owner, identity.User) || (target && !identity.Owner.Equals(owner) && !identity.User.Equals(owner)))
+                throw new UnauthorizedAccessException();
+            var unsafeRights = FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
+                FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership | FileSystemRights.WriteAttributes;
+            if (target) unsafeRights |= FileSystemRights.Write;
+            foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier))) {
+                if (rule.AccessControlType == AccessControlType.Allow && (rule.FileSystemRights & unsafeRights) != 0 &&
+                    (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0 &&
+                    !Trusted((SecurityIdentifier)rule.IdentityReference, identity.User)) throw new UnauthorizedAccessException();
+            }
+        }
+        if (target && dir.EnumerateFileSystemInfos().Any()) throw new IOException();
+    }
+    static void ProbeFolder(DirectoryInfo parent) {
+        // A standard user may be allowed to create folders but not files at the drive root.
+        var probe = parent.CreateSubdirectory(Path.GetRandomFileName());
+        try {
+            using (File.Create(Path.Combine(probe.FullName, Path.GetRandomFileName()), 4096, FileOptions.DeleteOnClose)) { }
+        } finally { probe.Delete(); }
+    }
+    internal static string InitialPath(string[] config, bool silent, string root) {
+        if (silent || config[1] != "" || config[2] == "1" || config[4] == "all") return config[0];
+        var target = new DirectoryInfo(Path.Combine(root, "Programs", "WorkPai"));
+        var parent = target.Parent;
+        try {
+            if (File.Exists(parent.FullName) || File.Exists(target.FullName)) return config[0];
+            if (parent.Exists) CheckDirectory(parent, false);
+            if (target.Exists) CheckDirectory(target, true);
+            var writable = target.Exists ? target : parent;
+            ProbeFolder(writable.Exists ? writable : writable.Parent);
+            return target.FullName;
+        } catch (IOException) { return config[0]; }
+          catch (UnauthorizedAccessException) { return config[0]; }
+          catch (System.Security.SecurityException) { return config[0]; }
+    }
+    static void CreatePrivateFolder(DirectoryInfo dir, bool parent) {
+        // The system drive may grant inherited Modify rights to all authenticated users.
+        var acl = new DirectorySecurity();
+        acl.SetAccessRuleProtection(true, false);
+        using (var identity = WindowsIdentity.GetCurrent()) {
+            foreach (var sid in new[] { identity.User, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null) }) {
+                acl.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            }
+        }
+        if (parent) {
+            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+                FileSystemRights.ReadAndExecute, AccessControlType.Allow));
+        }
+        dir.Create(acl);
+        dir.Refresh();
+    }
+    internal static void PrepareDefault(string path) {
+        var target = new DirectoryInfo(path);
+        var parent = target.Parent;
+        if (!parent.Exists) CreatePrivateFolder(parent, true);
+        CheckDirectory(parent, false);
+        if (!target.Exists) CreatePrivateFolder(target, false);
+        CheckDirectory(target, true);
+    }
     internal static string Normalize(string input, string registered, bool exact) {
         string value = input.Trim().Replace('/', '\\');
         if (!Regex.IsMatch(value, @"^[a-zA-Z]:\\") || value.Substring(2).IndexOfAny("<>:\"|?*'".ToCharArray()) >= 0)
@@ -180,6 +240,7 @@ internal sealed class Setup {
     }
     string Validate(string input) {
         string path = Inspect(input);
+        if (path.Equals(defaultPath, StringComparison.OrdinalIgnoreCase)) PrepareDefault(path);
         var target = new DirectoryInfo(path);
         if (target.Exists && ((target.Attributes & FileAttributes.ReparsePoint) != 0 ||
             (!path.Equals(registered, StringComparison.OrdinalIgnoreCase) && target.EnumerateFileSystemInfos().Any())))
@@ -204,7 +265,7 @@ internal sealed class Setup {
             Reply((shortcut.IsChecked == true ? "1" : "0") + path);
             running = true;
             elapsed.Start();
-            dismiss.Visibility = primary.Visibility = Get<Border>("Field").Visibility = Get<StackPanel>("Options").Visibility = Visibility.Collapsed;
+            dismiss.Visibility = primary.Visibility = Get<Border>("Field").Visibility = shortcut.Visibility = Visibility.Collapsed;
             Get<TextBlock>("Version").Visibility = Get<Border>("Track").Visibility = Visibility.Visible;
             hint.Text = path;
             Progress(0);
