@@ -14,6 +14,7 @@ import { stampExecutable } from './installer/brand.mjs';
 import electron from 'electron';
 import { installerName } from '../src/official/updates.mjs';
 import { publicKeyPem } from './release-windows.mjs';
+import { stageApplicationUpdate, publishBuildFiles } from './installer/application-update.mjs';
 import { withInstallerProgress } from './windows-installer-progress.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -270,6 +271,7 @@ try {
     });
     await writeFile(join(resources, 'app', 'brand.cjs'), outputFiles[0].contents);
   }
+  const update = !thin && await stageApplicationUpdate({ resources, temporary, version, icon, nodeArchiveHash, office: Boolean(officeRuntimeSource) });
   const hosted = thin && !upstream;
   const onlineInstaller = `${productName}-Online-Setup-${version}-x64.exe`;
 
@@ -309,6 +311,7 @@ try {
   const payload = hosted && artifacts.find(path => path.endsWith('.nsis.7z'));
   if (!setup || (hosted && !payload)) throw new Error('Windows installer artifacts are incomplete.');
   if (thin && (await stat(setup)).size >= 100_000_000) throw new Error('The online setup must be smaller than 100 MB.');
+  if (update) await publishBuildFiles(output, temporary, setup, update);
   for (const artifact of hosted ? [payload, setup] : [setup]) {
     const target = join(output, basename(artifact));
     await cp(artifact, target);

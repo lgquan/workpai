@@ -3,7 +3,7 @@ import { openAsBlob } from 'node:fs';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compareVersions, installerName, manifestName, sha256, signedContent, sources } from '../src/official/updates.mjs';
+import { compareVersions, installerName, manifestName, sha256, signedContent, sources, updateContent, updateName, verifyUpdate } from '../src/official/updates.mjs';
 
 export async function publicKeyPem(path) {
   const pem = await readFile(path, 'utf8');
@@ -13,7 +13,7 @@ export async function publicKeyPem(path) {
   return key.export({ type: 'spki', format: 'pem' });
 }
 
-export async function prepareRelease({ directory, version, publicKey, privateKey }) {
+export async function prepareRelease({ directory, version, publicKey, privateKey, requireUpdate = false }) {
   compareVersions(version, '0.0.0');
   if (!publicKey || !privateKey) throw new Error('Set WORKPAI_UPDATE_PUBLIC_KEY and WORKPAI_UPDATE_PRIVATE_KEY to PEM file paths');
   const key = createPrivateKey(await readFile(privateKey));
@@ -25,10 +25,25 @@ export async function prepareRelease({ directory, version, publicKey, privateKey
   const hash = await sha256(path);
   const metadata = { version, size, hash };
   const signature = sign(null, signedContent(metadata), key).toString('base64');
+  const assets = [{ name, path, size, hash }];
+  const updatePath = join(directory, updateName(version));
+  const sidecar = await readFile(updatePath + '.json', 'utf8').catch(error => {
+    if (requireUpdate || error.code !== 'ENOENT') throw error;
+  });
+  if (sidecar) {
+    const { installerHash, update } = JSON.parse(sidecar);
+    if (installerHash !== hash || (await stat(updatePath)).size !== update.size || await sha256(updatePath) !== update.hash) {
+      throw new Error('Build the Windows installer and application update together');
+    }
+    update.signature = sign(null, updateContent(update), key).toString('base64');
+    verifyUpdate(update, createPublicKey(key), version, update.runtime);
+    metadata.update = update;
+    assets.push({ name: updateName(version), path: updatePath, size: update.size, hash: update.hash });
+  }
   const manifest = join(directory, manifestName);
   await writeFile(manifest, JSON.stringify({ ...metadata, signature }, null, 2) + '\n');
   return [
-    { name, path, size, hash },
+    ...assets,
     { name: manifestName, path: manifest, size: (await stat(manifest)).size, hash: await sha256(manifest) },
   ];
 }
@@ -103,7 +118,7 @@ if (import.meta.main) {
   if (action && (action !== '--publish' || !notesFile)) throw new Error('Usage: npm run release:win [-- --publish <notes.md>]');
   const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   const directory = fileURLToPath(new URL('../dist/installer/', import.meta.url));
-  const files = await prepareRelease({ directory, version, publicKey: process.env.WORKPAI_UPDATE_PUBLIC_KEY,
+  const files = await prepareRelease({ directory, version, requireUpdate: true, publicKey: process.env.WORKPAI_UPDATE_PUBLIC_KEY,
     privateKey: process.env.WORKPAI_UPDATE_PRIVATE_KEY });
   for (const file of files) console.log(file.name, file.hash);
   if (action === '--publish') {

@@ -47,6 +47,7 @@ if (process.isMainFrame) {
     desktop.settings = (action, arg, value) => ipcRenderer.invoke('official:desktop-settings', action, arg, value);
     ipcRenderer.on('official:update-available', (_event, available) => {
       document.documentElement?.toggleAttribute('data-workpai-update-available', available);
+      window.dispatchEvent(new Event('workpai-update-changed'));
     });
     desktop.openVoice = sessionId => ipcRenderer.invoke('official:voice-open', sessionId);
     desktop.browserHistory = () => ipcRenderer.invoke('official:browser-history');

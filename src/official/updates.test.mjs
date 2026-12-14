@@ -1,12 +1,13 @@
 import { strict as assert } from 'node:assert';
 import { generateKeyPairSync, sign, createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { gzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { desktopSettings } from './desktop-settings.mjs';
-import { checkRelease, compareVersions, downloadRelease, installerName, manifestName, signedContent, sourceOrder } from './updates.mjs';
+import { checkRelease, compareVersions, downloadRelease, installerName, manifestName, signedContent, sourceOrder, updateContent, updateName } from './updates.mjs';
 import { prepareRelease, publishRelease, publicKeyPem } from '../../scripts/release-windows.mjs';
 
 const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -190,41 +191,30 @@ function desktop(t, dataRoot, overrides = {}) {
 
 async function settle(settings, action) {
   let state = await settings.command(action);
-  for (let i = 0; i < 250 && ['checking', 'downloading', 'verifying'].includes(state.phase); i++) {
+  for (let i = 0; i < 250 && ['checking', 'downloading', 'preparing', 'verifying'].includes(state.phase); i++) {
     await wait(10);
     state = await settings.command('read');
   }
   return state.phase;
 }
 
-test('Fresh Windows installs notify about updates after 30 seconds and every 12 hours until disabled', async t => {
+test('Windows checks after 30s and every 12h, defers metered downloads and ignores obsolete switches', async t => {
   const directory = await temporary(t);
+  await writeFile(join(directory, 'desktop-settings.json'), JSON.stringify({ autoCheck: false, autoDownload: false }));
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const notifications = [];
-  const changes = [];
-  const settings = desktop(t, directory, {
-    notify: (...args) => notifications.push(args),
-    onUpdateChange: available => changes.push(available),
-  });
+  let checks = 0;
+  const settings = desktop(t, directory, { metered: async () => { checks++; return true; } });
   const initial = await settings.command('locale', 'zh-CN');
-  assert.equal(initial.autoCheck, true);
-  assert.equal(initial.autoDownload, false);
+  assert.equal('autoCheck' in initial || 'autoDownload' in initial, false);
   t.mock.timers.tick(29_999);
   assert.equal((await settings.command('read')).phase, 'idle');
   t.mock.timers.tick(1);
-  assert.equal(await settle(settings, 'read'), 'available');
-  assert.deepEqual(notifications, [['available', version, 'zh-CN']]);
+  assert.equal(await settle(settings, 'read'), 'metered');
+  assert.equal(settings.updateAvailable, true);
   t.mock.timers.tick(12 * 3_600_000);
-  assert.equal(await settle(settings, 'read'), 'available');
-  assert.equal(notifications.length, 2);
-  assert.deepEqual(changes, [true]);
-  await settings.command('set', 'autoCheck', false);
-  settings.close();
-  const restarted = desktop(t, directory);
-  t.mock.timers.tick(30_000);
-  const state = await restarted.command('read');
-  assert.equal(state.autoCheck, false);
-  assert.equal(state.phase, 'idle');
+  assert.equal(await settle(settings, 'read'), 'metered');
+  assert.equal(checks, 2);
+  assert.equal(await settle(settings, 'download'), 'ready');
 });
 
 test('Manual update checks retain the badge across retries until the current version is confirmed', async t => {
@@ -232,7 +222,7 @@ test('Manual update checks retain the badge across retries until the current ver
   const changes = [];
   let request = response;
   const settings = desktop(t, directory, {
-    request: url => request(url),
+    key: undefined, request: url => request(url),
     onUpdateChange: available => changes.push(available),
   });
   assert.equal(settings.updateAvailable, false);
@@ -307,7 +297,7 @@ test('Windows preferences and login registration, manual-only builds', async t =
     const state = await manual.command('read');
     assert.equal(Object.hasOwn(state, 'source'), false);
     assert.equal(state.quiet || state.tray || state.canDownload, false);
-    await manual.command('set', 'autoDownload', true);
+    await assert.rejects(manual.command('set', 'autoDownload', true));
     assert.equal(await settle(manual, 'check'), 'available');
     assert.equal(await settle(manual, 'download'), 'available');
     assert.equal(await settle(manual, 'install'), 'available');
@@ -343,7 +333,6 @@ test('Sign, auto-download, defer, handle busy state and recheck after confirmati
       return 'ready';
     } });
   await settings.command('locale', 'zh');
-  await settings.command('set', 'autoDownload', true);
   assert.equal(await settle(settings, 'check'), 'ready');
   assert.equal(settings.updateAvailable, true);
   assert.equal(await settle(settings, 'install'), 'ready');
@@ -358,10 +347,49 @@ test('Sign, auto-download, defer, handle busy state and recheck after confirmati
   assert.equal(launches, 1);
 });
 
+test('A signed application update is unpacked before restart, verified again and can recover through the installer', async t => {
+  const directory = await temporary(t);
+  const raw = Buffer.from('sample application archive');
+  const compressed = gzipSync(raw);
+  const runtime = digest('components');
+  const update = { version, runtime, hash: digest(compressed), size: compressed.length, rawSize: raw.length, rawHash: digest(raw) };
+  update.signature = sign(null, updateContent(update), privateKey).toString('base64');
+  const urls = [];
+  const request = url => {
+    urls.push(url);
+    if (url.endsWith(manifestName)) return Response.json({ ...manifest(), update });
+    if (url.endsWith(updateName(version))) return new Response(compressed);
+    return response(url);
+  };
+  let staged;
+  const restart = async file => { staged = file; return 'busy'; };
+  const settings = desktop(t, directory, { runtime, restart, request });
+  assert.equal(await settle(settings, 'check'), 'ready');
+  assert.equal(urls.length, 2);
+  assert.ok(urls[1].endsWith(updateName(version)));
+  assert.equal((await settings.command('read')).quick, true);
+  assert.equal(await settle(settings, 'install'), 'busy');
+  assert.deepEqual(await readFile(staged), raw);
+  await writeFile(staged, 'changed');
+  assert.equal(await settle(settings, 'install'), 'downloadError');
+  assert.equal(await settle(settings, 'full'), 'ready');
+  assert.equal((await settings.command('read')).quick, false);
+  assert.ok(urls.at(-1).endsWith(installerName(version)));
+  const different = desktop(t, directory, { runtime: digest('different'), restart, request });
+  assert.equal(await settle(different, 'check'), 'ready');
+  assert.equal((await different.command('read')).quick, false);
+  await writeFile(join(directory, 'updates', 'failed-version'), version);
+  const rolledBack = desktop(t, directory, { runtime, restart, request });
+  assert.equal(await settle(rolledBack, 'check'), 'rolledBack');
+  assert.equal(await settle(rolledBack, 'full'), 'ready');
+  update.rawHash = digest('bad archive');
+  await assert.rejects(checkRelease({ ...check, request }));
+});
+
 test('Resume staged releases after upload failure and publish only verified matching assets', async t => {
   const directory = await temporary(t);
   const files = [];
-  for (const name of [installerName(version), manifestName]) {
+  for (const name of [installerName(version), updateName(version), manifestName]) {
     const path = join(directory, name);
     await writeFile(path, name);
     files.push({ name, path, size: name.length, hash: digest(name) });
@@ -404,7 +432,7 @@ test('Resume staged releases after upload failure and publish only verified matc
   assert.equal(releases.github.draft, false);
   assert.equal(releases.gitcode.release_status, 'latest');
   assert.deepEqual(releases.github.assets, releases.gitcode.assets);
-  assert.equal(releases.github.assets.length, 2);
+  assert.equal(releases.github.assets.length, 3);
   releases.gitcode.assets[0].digest = 'changed';
   await assert.rejects(publishRelease(options), /Unverified/);
 });

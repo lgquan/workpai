@@ -7,6 +7,10 @@
 3. 宿主根据项目权限和本轮执行上限接入文件补丁和受限终端。对应工具在 [DSH 工作区工具](../src/official/worker/dsh-workspace-tools.mjs) 中实现。运行状态、轨迹、审批和交付结果通过[桌面 UI 插件](../plugins/ui/)展示。
 4. 开启项目记录时，Worker 可将进度、方案和证据写入[项目任务表](../plugins/project-tasks/)。同一工作区的会话共用任务表，项目助手在本工作区内查阅原文和任务。
 
+## Windows 应用更新
+
+离线版把 Electron、独立 Node.js 和依赖保留在安装目录，应用文件按版本放在 `resources/app/v/` 目录。[桌面更新](../src/official/desktop-settings.mjs)核对两类签名和运行环境指纹，匹配时提前下载并解压应用包。用户点击重启后，[独立更新器](../scripts/installer/update/)复验内容、写入独立版本并试启动。桌面界面就绪才原子提交版本。启动失败则重开旧版。新旧版本共用同一份用户资料，数据迁移需兼容回退。运行环境发生变化时使用完整安装器。
+
 ## 长期上下文
 
 [记忆插件](../plugins/memory/)处理会话摘要和来源。项目助手服务于单个项目。[Marina](../plugins/global-router/)拥有独立会话，可以检索已保存的共享项目记忆。工作区中的直接开发保留在原项目会话。

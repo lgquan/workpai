@@ -12,6 +12,7 @@ export const sources = {
 };
 export const manifestName = 'workpai-win-x64.json';
 export const installerName = version => `WorkPai-Setup-${version}-x64.exe`;
+export const updateName = version => 'WorkPai-Update-' + version + '-x64.tar.gz';
 const stable = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 
 export function sourceOrder(language) {
@@ -36,6 +37,20 @@ export async function sha256(file) {
 
 export function signedContent({ version, size, hash }) {
   return Buffer.from(JSON.stringify({ file: installerName(version), version, size, hash }));
+}
+
+// The installer signature stays readable by 0.1.4 and earlier clients.
+export function updateContent({ version, runtime, size, hash, rawSize, rawHash }) {
+  return Buffer.from(JSON.stringify({ file: updateName(version), version, runtime, size, hash, rawSize, rawHash }));
+}
+
+export function verifyUpdate(update, key, version, runtime) {
+  if (!update || update.version !== version || !stable.test(version) || update.runtime !== runtime ||
+      ![runtime, update.hash, update.rawHash].every(v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)) ||
+      ![update.size, update.rawSize].every(n => Number.isSafeInteger(n) && n > 0 && n <= 256 * 1024 ** 2) ||
+      typeof update.signature !== 'string' || !verify(null, updateContent(update), key, Buffer.from(update.signature, 'base64'))) {
+    throw new Error('Invalid signed application update');
+  }
 }
 
 function assetUrl(source, tag, file) {
@@ -73,6 +88,10 @@ function verified(manifest, key, expected) {
       !Number.isSafeInteger(size) || size <= 0 || size >= 2 ** 31 || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash) ||
       typeof signature !== 'string' || !verify(null, signedContent(manifest), key, Buffer.from(signature, 'base64'))) {
     throw new Error('Invalid signed release');
+  }
+  if (manifest.update) {
+    verifyUpdate(manifest.update, key, version, manifest.update.runtime);
+    return { version, size, hash, update: manifest.update };
   }
   return { version, size, hash };
 }
@@ -124,7 +143,7 @@ async function platformManifests(candidates, key, request, signal) {
   const valid = results.filter(r => r.status === 'fulfilled').map(r => r.value);
   if (!valid.length) throw new AggregateError(results.map(r => r.reason), 'Release unavailable');
   const [best] = valid;
-  if (valid.some(r => r.hash !== best.hash || r.size !== best.size)) throw new Error('Release mismatch');
+  if (valid.some(r => r.hash !== best.hash || r.size !== best.size || r.update?.hash !== best.update?.hash)) throw new Error('Release mismatch');
   return valid;
 }
 
@@ -203,7 +222,7 @@ async function transfer(url, part, release, signal, progress, request, hasFallba
 
 export async function downloadRelease({ release, directory, signal, request = fetch, progress }) {
   await mkdir(directory, { recursive: true });
-  const name = installerName(release.version);
+  const name = release.application ? updateName(release.version) : installerName(release.version);
   const file = join(directory, name);
   const part = `${file}.part`;
   if (await fileSize(file) === release.size && await sha256(file) === release.hash) return file;

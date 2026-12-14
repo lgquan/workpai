@@ -1,5 +1,17 @@
 # 更新记录
 
+## 0.1.5 Windows release
+
+- **Get updates ready while you work.** The installed app checks for updates automatically. On an unmetered connection it downloads and verifies them in the background. On a metered connection, start the download in Settings → About.
+- **Restart when you're ready.** When the runtime is compatible, WorkPai unpacks just the application update ahead of time. Click Restart now next to Settings to return to your window and conversation. If the new version fails its startup check, WorkPai reopens the previous version.
+- **Finish your work first.** Updates wait for running tasks, queued messages and voice calls. Dismiss the prompt and use the red dot next to Settings to reopen it.
+- Upgrading from 0.1.4 or earlier uses the full installer. Smaller updates start with compatible releases after 0.1.5.
+
+- **工作时在后台准备更新。** 安装版会自动检查更新，并在非计费网络下后台下载和校验。使用按流量计费的网络时，可在「设置 → 关于」手动下载。
+- **准备好之后，一键重启。** 运行组件兼容时，WorkPai 只下载应用更新包并提前解压。点击设置旁的「立即重启」，就能回到原来的窗口和会话。新版启动检查失败时，自动重新打开旧版。
+- **等手上的工作结束再更新。** 有任务运行、消息排队或正在通话时，更新会等待。关闭提示后，点击设置旁的红点可以再次打开。
+- 从 0.1.4 或更早版本升级仍需完整安装器。安装 0.1.5 后，后续运行组件兼容的版本即可使用轻量更新。
+
 ## 0.1.4 Windows release
 
 - Fixed a delay of several seconds before Continue became available after stopping a project chat on Windows.

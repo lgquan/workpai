@@ -2559,7 +2559,7 @@ window.__ModuleLoader__.load({
             console.error('WorkPai WeChat settings failed to load', error);
             return () => h('p', { role: 'alert' }, uiText('机器人设置暂时无法加载，请重启 WorkPai。', 'Could not load bot settings. Restart WorkPai.'));
           });
-        const { About, Startup } = await require.async('./client.about.js');
+        const { About, Startup, registerUpdatePrompt } = await require.async('./client.about.js');
         const DiagnosticsSettings = await loadUi('./client.diagnostics.js')
           .then(module => module.DiagnosticsSettings)
           .catch(error => {
@@ -2757,6 +2757,7 @@ window.__ModuleLoader__.load({
           } },
         };
         const disposers = [
+          registerUpdatePrompt(ctx),
           registerConnectorReferences(ctx.inputTriggers),
           registerSkillTrials(ctx.inputTriggers),
           registerKnowledgePicker(ctx.inputTriggers),

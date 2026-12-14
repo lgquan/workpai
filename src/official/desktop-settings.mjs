@@ -1,8 +1,10 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { cleanDownloads, unpackApplication } from './application-update.mjs';
 import { join } from 'node:path';
 import { checkRelease, downloadRelease, sha256, sourceOrder, sources } from './updates.mjs';
 
-const defaults = { quiet: true, tray: true, autoCheck: true, autoDownload: false };
+const defaults = { quiet: true, tray: true };
 const loginOptions = { name: 'WorkPai', path: process.execPath, args: ['--workpai-login'] };
 
 function validOption(name, value) {
@@ -10,8 +12,9 @@ function validOption(name, value) {
   return Object.hasOwn(defaults, name) && typeof value === 'boolean';
 }
 
-export function desktopSettings({ app, dataRoot, key, notify, onUpdateChange, confirmInstall, install, open, request, windows = process.platform === 'win32' }) {
-  const version = app.getVersion();
+export function desktopSettings({ app, dataRoot, key, onUpdateChange, confirmInstall, install, open, request,
+  version = app.getVersion(), runtime, metered = async () => false, restart, windows = process.platform === 'win32' }) {
+  const directory = join(dataRoot, 'updates');
   const packaged = windows && app.isPackaged;
   const file = join(dataRoot, 'desktop-settings.json');
   const preferences = { ...defaults };
@@ -26,6 +29,8 @@ export function desktopSettings({ app, dataRoot, key, notify, onUpdateChange, co
   let release;
   let updateAvailable = false;
   let downloaded;
+  let application;
+  let pausedVersion;
   let phase = 'idle';
   let received = 0;
   let mirror;
@@ -42,13 +47,14 @@ export function desktopSettings({ app, dataRoot, key, notify, onUpdateChange, co
   }
   function snapshot() {
     return { ...preferences, version, login: login(), packaged, canDownload, phase, received, mirror,
-      latest: release?.version, size: release?.size, notes: release?.notes };
+      latest: release?.version, size: application?.size ?? release?.size, notes: release?.notes,
+      quick: Boolean(application) };
   }
   function schedule(delay) {
     clearTimeout(timer);
-    if (packaged && preferences.autoCheck && !closed) {
+    if (packaged && !closed) {
       timer = setTimeout(() => {
-        if (!active && !downloaded) void run('check', true);
+        if (!active) void run('check', true);
         schedule(12 * 3600000);
       }, delay);
     }
@@ -64,7 +70,18 @@ export function desktopSettings({ app, dataRoot, key, notify, onUpdateChange, co
     writeFileSync(file + '.tmp', JSON.stringify(next));
     renameSync(file + '.tmp', file);
     Object.assign(preferences, next);
-    if (name === 'autoCheck') schedule(30000);
+  }
+  function badge(value, refresh = false) {
+    if (updateAvailable === value && !refresh) return;
+    updateAvailable = value;
+    onUpdateChange?.(value);
+  }
+  async function download(candidate, signal) {
+    phase = 'downloading';
+    mirror = undefined;
+    received = 0;
+    return downloadRelease({ release: candidate, directory, signal, request,
+      progress(bytes, source) { received = bytes; mirror = source; } });
   }
   async function run(action, automatic = false) {
     if (active || closed) return;
@@ -74,17 +91,26 @@ export function desktopSettings({ app, dataRoot, key, notify, onUpdateChange, co
     try {
       if (action === 'check') {
         phase = 'checking';
-        release = downloaded = mirror = undefined;
-        release = await checkRelease({ order: order(), version, key: canDownload ? key : undefined, request, signal });
-        phase = release ? 'available' : 'current';
-        // Only a successful check can supersede the last confirmed update status.
-        if (updateAvailable !== Boolean(release)) {
-          updateAvailable = Boolean(release);
-          onUpdateChange?.(updateAvailable);
+        const next = await checkRelease({ order: order(), version, key: canDownload ? key : undefined, request, signal });
+        if (downloaded && next?.hash === release.hash && next.update?.hash === release.update?.hash) {
+          phase = 'ready';
+          return;
         }
-        if (!release) return;
-        if (!canDownload || !preferences.autoDownload || !preferences.autoCheck) {
-          if (automatic) notify('available', release.version, language);
+        release = next;
+        downloaded = application = mirror = undefined;
+        if (!release || !canDownload) phase = release ? 'available' : 'current';
+        badge(Boolean(release && !canDownload));
+        if (!release || !canDownload) return;
+        const failed = await readFile(join(directory, 'failed-version'), 'utf8').catch(() => '');
+        if (failed === release.version) {
+          phase = 'rolledBack';
+          badge(true);
+          return;
+        }
+        if (restart && runtime && release.update?.runtime === runtime) application = release.update;
+        if (automatic && (pausedVersion === release.version || await metered())) {
+          phase = pausedVersion === release.version ? 'available' : 'metered';
+          badge(true);
           return;
         }
       }
@@ -92,6 +118,12 @@ export function desktopSettings({ app, dataRoot, key, notify, onUpdateChange, co
       if (action === 'install') {
         if (!downloaded) return;
         phase = 'verifying';
+        if (application) {
+          if (await sha256(downloaded) !== application.rawHash) throw new Error('Application verification failed');
+          signal.throwIfAborted();
+          phase = await restart(downloaded, application).catch(() => 'installError');
+          return;
+        }
         if (!await confirmInstall(language)) {
           phase = 'ready';
           return;
@@ -102,22 +134,34 @@ export function desktopSettings({ app, dataRoot, key, notify, onUpdateChange, co
         phase = await install(downloaded).catch(() => 'installError');
         return;
       }
-      phase = 'downloading';
-      mirror = undefined;
-      received = 0;
-      downloaded = await downloadRelease({ release, directory: join(dataRoot, 'updates'), signal, request,
-        progress(bytes, source) { received = bytes; mirror = source; } });
+      if (action === 'full' || phase === 'rolledBack') application = undefined;
+      pausedVersion = undefined;
+      downloaded = undefined;
+      if (application) {
+        try {
+          const compressed = await download({ ...application, application: true, mirrors: release.mirrors }, signal);
+          phase = 'preparing';
+          downloaded = await unpackApplication(compressed, application, signal);
+        } catch {
+          signal.throwIfAborted();
+          application = undefined;
+        }
+      }
+      if (!downloaded) downloaded = await download(release, signal);
       signal.throwIfAborted();
       phase = 'ready';
-      notify('ready', release.version, language);
+      badge(true, true);
     } catch {
       if (signal.aborted) phase = release ? 'available' : 'idle';
+      else if (phase === 'checking') phase = downloaded ? 'ready' : 'checkError';
       else {
         downloaded = undefined;
-        phase = release ? 'downloadError' : 'checkError';
+        phase = 'downloadError';
       }
+      if (release) badge(true);
     } finally { active = undefined; }
   }
+  if (canDownload) void cleanDownloads(directory, version).catch(() => {});
   schedule(30000);
   return {
     preferences,
@@ -128,8 +172,11 @@ export function desktopSettings({ app, dataRoot, key, notify, onUpdateChange, co
       } else if (action === 'set') save(arg, value);
       else if (action === 'open' && typeof arg === 'string') return open(arg, sources[release?.source ?? order()[0]].web);
       else if (action === 'cancel') {
-        if (phase === 'downloading') active?.abort();
-      } else if (action === 'check' || action === 'download' || action === 'install') void run(action);
+        if (phase === 'downloading' || phase === 'preparing') {
+          pausedVersion = release.version;
+          active?.abort();
+        }
+      } else if (action === 'check' || action === 'download' || action === 'full' || action === 'install') void run(action);
       else if (action !== 'read') throw new Error('Unknown desktop command');
       return snapshot();
     },

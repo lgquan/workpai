@@ -4,7 +4,7 @@
 
 WorkPai is a local-first AI workspace for software projects on Windows. Write and review code with WorkPai Worker, find past decisions with the project assistant, or talk to Marina, your personal assistant, by voice or through WeChat.
 
-**0.1.4 Windows release** · [Download installer](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js 24.9.0 or later for source builds · Requires your own API key
+**0.1.5 Windows release** · [Download installer](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js 24.9.0 or later for source builds · Requires your own API key
 
 ## Quick start
 

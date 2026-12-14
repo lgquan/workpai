@@ -1,10 +1,11 @@
 import { createShellTray, shellIcon } from './shell-icons.mjs';
 import { desktopSettings } from './desktop-settings.mjs';
 import { sources } from './updates.mjs';
-import { app, Notification, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, protocol, safeStorage, screen, session, shell } from 'electron';
+import { isMetered, restartWithUpdate } from './application-update.mjs';
+import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, protocol, safeStorage, screen, session, shell } from 'electron';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, stat, writeFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +31,13 @@ const compactCall = { width: 232, height: 40, margin: 12 };
 const dataRoot = officialDataDirectory();
 const diagnostics = createDiagnostics(dataRoot, 'desktop');
 const productName = app.getName();
+const applicationRoot = fileURLToPath(new URL('../../', import.meta.url));
+const updateDirectory = join(dataRoot, 'updates');
+const restoreFile = join(updateDirectory, 'restore.json');
+let restore;
+let currentSession;
+let currentVersion;
+let windowReady = false;
 const windowsTitlebarHeight = 32;
 const titleBarOverlay = dark => ({ height: windowsTitlebarHeight, color: '#00000000', symbolColor: dark ? '#f0f0f0' : '#24262b' });
 const branding = fileURLToPath(new URL('../../assets/branding/workpai/', import.meta.url));
@@ -85,7 +93,7 @@ async function openAboutItem(item, web) {
   if (item === 'releases') return shell.openExternal(web + '/releases');
   if (item === 'license' || item === 'notices') {
     const name = item === 'license' ? 'LICENSE' : 'THIRD_PARTY_NOTICES.md';
-    return readFile(join(app.getAppPath(), name), 'utf8');
+    return readFile(join(applicationRoot, name), 'utf8');
   }
   throw new Error('Unknown about item');
 }
@@ -100,28 +108,43 @@ async function confirmInstall(language) {
   return choice.response === 1 && !quitting;
 }
 
-async function installUpdate(file) {
+async function updateIdle() {
+  if (!host || quitting || voiceCall) return false;
   const response = await host.fetch(new Request('http://127.0.0.1/desktop/update-idle'));
-  if (!response.ok || !(await response.json()).idle || voiceCall || quitting) return 'busy';
+  return response.ok && (await response.json()).idle && !voiceCall && !quitting;
+}
+
+async function installUpdate(file) {
+  if (!await updateIdle()) return 'busy';
   const failure = await shell.openPath(file);
   if (failure) return 'installError';
   app.quit();
   return 'ready';
 }
 
-function notifyUpdate(state, version, language) {
-  if (quitting || !Notification.isSupported()) return;
-  const zh = language.startsWith('zh');
-  const body = state === 'ready' ? (zh ? '更新已下载，请在「设置 → 关于」安装。' : 'Ready to install in Settings → About.')
-    : (zh ? '发现新版本，请前往「设置 → 关于」查看。' : 'Update available in Settings → About.');
-  const notice = new Notification({ title: `${productName} ${version}`, body, icon: logoFile });
-  notice.on('click', showWindow);
-  notice.show();
+async function restartApplication(archive, update) {
+  const state = { bounds: window.getNormalBounds(), maximized: window.isMaximized(), session: currentSession };
+  await writeFile(restoreFile, JSON.stringify(state));
+  return restartWithUpdate({ root: app.getAppPath(), archive, update, idle: updateIdle, quit: () => app.quit() });
+}
+
+async function surfaceReady() {
+  if (windowReady) return;
+  const token = process.argv.find(arg => /^--workpai-health=[a-f0-9]{32}$/.test(arg));
+  if (token && process.argv.includes('--workpai-trial=' + currentVersion)) {
+    await writeFile(join(updateDirectory, 'ready-' + token.split('=')[1]), currentVersion);
+  }
+  windowReady = true;
+  if (restore) await rm(restoreFile, { force: true }).catch(() => {});
+  return restore?.session;
 }
 
 function registerIpc() {
   ipcMain.handle('official:desktop-settings', async (event, action, arg, value) => {
     if (!window || senderWindow(event) !== window) throw new Error('Invalid settings request');
+    if (action === 'surface') return surfaceReady();
+    if (action === 'idle') return updateIdle();
+    if (action === 'install') currentSession = typeof arg === 'string' && arg.length < 256 ? arg : undefined;
     return settings.command(action, arg, value);
   });
   ipcMain.handle('official:document-preview-publish', (event, html, interactive) => {
@@ -399,6 +422,13 @@ function createWindow(hidden) {
     webPreferences: { preload, sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: true,
       autoplayPolicy: 'no-user-gesture-required' },
   });
+  if (restore?.bounds && ['x', 'y', 'width', 'height'].every(key => Number.isInteger(restore.bounds[key]))) {
+    const bounds = restore.bounds;
+    if (bounds.width >= 720 && bounds.height >= 520 && screen.getAllDisplays().some(({ workArea }) =>
+      bounds.x + 100 < workArea.x + workArea.width && bounds.x + bounds.width > workArea.x + 100 &&
+      bounds.y >= workArea.y && bounds.y < workArea.y + workArea.height - 40)) window.setBounds(bounds);
+    if (restore.maximized) window.maximize();
+  }
   sidebarBrowser = bindSidebarBrowser(window.webContents, sidebarBrowserHistory);
   browserControl = createBrowserControl(window.webContents, sidebarBrowser.guest);
   window.on('page-title-updated', event => event.preventDefault());
@@ -583,8 +613,12 @@ async function start() {
     if (!app.requestSingleInstanceLock()) return app.exit(0);
     if (process.platform === 'win32' && app.isPackaged) app.setAppUserModelId('com.workpai.desktop');
     await app.whenReady();
+    currentVersion = app.isPackaged ? JSON.parse(await readFile(join(applicationRoot, 'package.json'), 'utf8')).version : app.getVersion();
+    if (process.argv.includes('--workpai-restore')) {
+      try { restore = JSON.parse(await readFile(restoreFile, 'utf8')); } catch { /* Use default layout. */ }
+    }
     await diagnostics.write('info', 'app.desktop.started', {
-      category: 'app', outcome: 'started', appVersion: app.getVersion(), runtimeVersion: process.versions.electron,
+      category: 'app', outcome: 'started', appVersion: currentVersion, runtimeVersion: process.versions.electron,
       platform: process.platform,
     });
     await prepareWorkerDataDirectory(dataRoot);
@@ -605,8 +639,10 @@ async function start() {
     });
     const keyFile = join(app.getAppPath(), 'update-public.pem');
     const key = app.isPackaged && existsSync(keyFile) ? await readFile(keyFile, 'utf8') : undefined;
+    const runtime = key && JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8')).runtime;
     settings = desktopSettings({ app, dataRoot, key, open: openAboutItem, confirmInstall, install: installUpdate,
-      notify: notifyUpdate, onUpdateChange: sendUpdateStatus });
+      version: currentVersion, runtime, restart: restartApplication, onUpdateChange: sendUpdateStatus,
+      metered: () => runtime ? isMetered(app.getAppPath()) : true });
     registerIpc();
     registerPermissions();
     protocol.handle(documentPreviewScheme, documentPreviews.serve);
@@ -632,7 +668,7 @@ async function start() {
     await diagnostics.write('error', 'app.desktop.start-failed', {
       category: 'error', errorName: error?.name, errorCode: error?.code,
     });
-    dialog.showErrorBox('启动失败', error.message);
+    if (!process.argv.some(arg => arg.startsWith('--workpai-trial='))) dialog.showErrorBox('启动失败', error.message);
     app.quit();
   }
 }
