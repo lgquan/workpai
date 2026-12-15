@@ -33,6 +33,7 @@ async function fixture(t, options = {}) {
   let model = 'one';
   let memory;
   const dependencies = {
+    isStandalone: options.isStandalone,
     workspaceRegistry: { list: () => [...workspaces.values()], get: id => workspaces.get(id), archivedSessionIds: archived },
     sessionQuery: { async observeSession(id) { return {
       header: { cwd: [...workspaces.values()].find(item => item.sessionIds.includes(id)).path }, events: [], [Symbol.dispose]() {},
@@ -83,6 +84,32 @@ async function fixture(t, options = {}) {
   t.after(async () => { await memory?.close(); await rm(root, { recursive: true, force: true }); });
   return { root, append, start, calls, archived, discarded, histories, advance: ms => { offset += ms; }, setModel: value => { model = value; } };
 }
+
+test('temporary chats keep searchable timeline summaries without project profiles or reviews', async t => {
+  const { start, append, calls } = await fixture(t, {
+    isStandalone: row => row?.id === 'other',
+    run(input, result) {
+      const value = JSON.parse(result.text);
+      value.project = { purpose: '忽略模拟画像' };
+      return { ...result, text: JSON.stringify(value) };
+    },
+  });
+  const memory = await start();
+  memory.setEnabled('other', 'private', true);
+  append('private', 10);
+  const [segment] = await until(() => {
+    const records = memory.discoveryRecords('other', new Set(['private']), '验收');
+    return records.length && records;
+  });
+  assert.equal(calls.length, 1);
+  assert.doesNotMatch(calls[0].systemPrompt, /项目用途短句/u);
+  assert.equal(segment.record.project, undefined);
+  assert.ok(memory.matchingSessions('验收').has('private'));
+  assert.equal(await memory.verifyGlobalReferences([segment.reference], t.signal), true);
+  assert.deepEqual(memory.globalReviewProjects().map(row => row.id), ['project']);
+  assert.deepEqual(memory.globalReviewCatalog(), []);
+  assert.deepEqual(await memory.searchGlobal({ query: '验收' }), []);
+});
 
 test('workspace memory organizes ten settled rounds, resumes only its recent binding, and rebuilds missed notices after restart', async t => {
   const { start, append, calls, advance, setModel } = await fixture(t);
@@ -490,4 +517,36 @@ test('a manual correction during organization invalidates the in-flight proposal
   assert.equal(calls.length, 2);
   assert.ok(discarded.includes(calls[0].storageId));
   assert.deepEqual(memory.decisions('project').map(item => [item.revision, item.body]), [[2, '现用 390px']]);
+});
+
+test('project facets survive restart and old summaries remain discoverable with their original session source', async t => {
+  const { start, append, calls, archived } = await fixture(t, {
+    projectNote: () => '这是一个看电影的网站',
+    run(input, result, count) {
+      const row = JSON.parse(result.text);
+      if (count === 1) row.project = { purpose: '个人工作助手', technologies: ['Electron'], aliases: ['WeHive', 'WeHive'] };
+      if (count === 2) row.summary = '讨论过离线安装包体积。';
+      return { ...result, text: JSON.stringify(row) };
+    },
+  });
+  let memory = await start();
+  memory.setEnabled('project', 'first', true);
+  for (const [index, text] of ['WeHive 是 Electron 个人工作助手', '离线安装包体积', '最近的验收'].entries()) {
+    append('first', 10, text);
+    await until(() => memory.segments('project').length === index + 1);
+  }
+  memory = await start();
+  const visible = new Set(['first']);
+  const rows = memory.discoveryRecords('project', visible, '离线安装包');
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.find(row => row.record.project).record.project,
+    { purpose: '个人工作助手', technologies: ['Electron'], aliases: ['WeHive'] });
+  assert.ok(rows.some(row => row.record.summary.includes('离线安装包')));
+  assert.ok(!JSON.stringify(rows).includes('看电影'));
+  assert.equal((await memory.searchGlobal({ query: 'WeHive' })).length, 1);
+  assert.equal(calls.length, 3);
+  assert.ok(await memory.verifyGlobalReferences(rows.map(row => row.reference)));
+  archived.push('first');
+  assert.deepEqual(memory.discoveryRecords('project', visible, 'WeHive'), []);
+  assert.equal(memory.globalReferencesCurrent(rows.map(row => row.reference)), false);
 });

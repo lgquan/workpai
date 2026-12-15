@@ -52,7 +52,7 @@ export function createDream(store, { projects, runner, now = Date.now, interval 
   }
 
   function recordCurrent(record) {
-    if (!record) return false;
+    if (!record || (record.scope && projects?.isStandalone?.(record.scope))) return false;
     const archived = record.scope && db.archive(record.scope);
     if (archived?.pending === 0) return !projects.workspaceName(record.scope);
     return referencesCurrent(record.sources) && (record.days ?? []).every(item =>

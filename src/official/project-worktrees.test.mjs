@@ -85,6 +85,13 @@ test('worktree reviews apply the approved delta, preserve local edits and keep b
   assert.equal(worktrees.hasBinding(chatBranch), true);
   assert.equal(await worktrees.executionDirectory(chatBranch, noGit), noGit);
   assert.deepEqual(worktrees.continuation(chatBranch), { source: 'session-parent', rows });
+  const other = { id: 'another-chat', path: join(root, 'standalone') };
+  await mkdir(other.path);
+  const branch = await worktrees.branch({ id: 'no-git', path: noGit }, async () => true,
+    { source: chatBranch, rows }, async () => other);
+  assert.equal(branch.standaloneId, other.id);
+  assert.equal(await worktrees.executionDirectory(branch.sessionId, other.path), other.path);
+  assert.deepEqual(worktrees.continuation(branch.sessionId), { source: chatBranch, rows });
   assert.equal(await worktrees.canCreate(path), true);
   assert.equal(await worktrees.canCreate(noGit), false);
   await assert.rejects(worktrees.continuationStatus('session-parent', noGit), /还没有 Git 仓库/u);

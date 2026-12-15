@@ -10,7 +10,7 @@ const workerEvent = text => ({ type: 'assistant/message', data: { message: { con
   ...content(text), { type: 'reasoning', text: 'Hidden Worker reasoning' },
 ] } } });
 
-function fixture(t, stream) {
+function fixture(t, stream, readLedger) {
   const alpha = { id: 'alpha', title: 'Alpha', path: resolve('alpha'),
     sessionIds: ['session-a', 'session-b', 'session-archived', 'session-subagent', 'session-forged'] };
   const beta = { id: 'beta', title: 'Beta', path: resolve('beta'), sessionIds: ['session-other'] };
@@ -68,7 +68,7 @@ function fixture(t, stream) {
     if (cwd !== alpha.path) return [];
     return [{ id: 'task-a', conversationId: 'session-b', title: 'Homepage', status: 'running', progress: 'Inspecting layout' },
       { id: 'task-foreign', conversationId: 'session-other', title: 'Foreign task', status: 'running' }];
-  } }, async () => ({ provider: 'test', model: 'coordinator' }), { forkProcess(...args) {
+  } }, async () => ({ provider: 'test', model: 'coordinator' }), { readLedger, forkProcess(...args) {
     const child = fork(...args);
     children.push(child);
     return child;
@@ -257,4 +257,38 @@ test('cancelling a project query aborts only its model request', { timeout: 15_0
   await aborted.promise;
   assert.equal(children.length, 1);
   assert.equal(await ask('session-b', alpha.path), '项目答复');
+});
+
+test('the workspace and chat assistants can check the current board independently of execution status', async t => {
+  const reads = [];
+  const { router, calls, ask, alpha } = fixture(t, async function* ({ messages }) {
+    if (messages.length === 1) {
+      for (const [index, name] of ['read_project_ledger', 'update_project_ledger'].entries()) {
+        yield { type: 'block-start', index, blockType: 'tool-call' };
+        yield { type: 'block-end', index, block: { type: 'tool-call', id: 'call-' + index, name,
+          arguments: JSON.stringify({ overview: true }) } };
+      }
+      yield { type: 'finish', reason: { kind: 'tool_calls' } };
+      return;
+    }
+    yield { type: 'text-delta', index: 0, text: '首页待验收' };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  }, (workspaceId, ids, input) => {
+    reads.push({ workspaceId, ids, input });
+    return { enabled: true, summary: { byStatus: { in_review: 1 } } };
+  });
+  const activity = [];
+  await router.answer({ workspaceId: alpha.id, question: '首页通过验收了吗？', onActivity: event => activity.push(event) });
+  alpha.sessionIds = ['session-a'];
+  await ask('session-a', alpha.path);
+  assert.deepEqual(calls[0].tools.map(tool => tool.name), ['read_project_history', 'read_project_ledger']);
+  assert.match(calls[0].system, /in_review 是已交付待验收/u);
+  assert.equal(reads.length, 2);
+  assert.equal(reads[0].workspaceId, alpha.id);
+  assert.deepEqual(reads[0].input, { overview: true });
+  assert.ok(!reads[0].ids.has('session-archived') && !reads[0].ids.has('session-other'));
+  assert.deepEqual([...reads[1].ids], ['session-a']);
+  assert.match(JSON.stringify(calls[1].messages), /in_review/u);
+  assert.ok(activity.some(event => event.name === 'read_project_ledger' && event.state === 'completed'));
+  assert.ok(activity.some(event => event.name === 'update_project_ledger' && event.state === 'failed'));
 });

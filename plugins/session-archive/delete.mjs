@@ -47,7 +47,7 @@ function sessionIdFrom(pathname) {
   }
 }
 
-export function createArchiveDeletion(ctx, home, workers, disposeWorkerViews, releaseIdleAgent) {
+export function createArchiveDeletion(ctx, home, workers, disposeWorkerViews, releaseIdleAgent, removeEmptyChat) {
   const registry = ctx.workspaceRegistry;
   const persistence = ctx.sessionPersistence;
   const root = join(home, 'sessions');
@@ -233,6 +233,7 @@ export function createArchiveDeletion(ctx, home, workers, disposeWorkerViews, re
   }
 
   async function removeArchived(id) {
+    const owner = removeEmptyChat && registry.list().find(row => row.sessionIds.includes(id));
     const deletion = { id, entered: false, error: undefined };
     try {
       await confirmedDeletion.run(deletion, () => registry.unarchiveSession(id));
@@ -240,6 +241,8 @@ export function createArchiveDeletion(ctx, home, workers, disposeWorkerViews, re
       throw deletion.error ?? error;
     }
     if (!deletion.entered) throw new DeletionError('只能删除已归档的会话。');
+    // Registry mutations queue behind unarchiveSession. Release its lock first.
+    if (owner) await removeEmptyChat(owner.id);
     const key = stagingKey(id);
     try {
       await clearChildArchives(id, key);

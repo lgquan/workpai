@@ -4,7 +4,7 @@ import { isAbsolute, relative, sep, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { ZodError } from 'zod';
 import { createProjectTasks } from './index.mjs';
-import { workerChange } from './schema.mjs';
+import { ledgerReadInput, workerChange } from './schema.mjs';
 import { workspacePath } from '../../src/official/worker/workspace-path.mjs';
 
 const run = promisify(execFile);
@@ -14,10 +14,10 @@ const headers = { 'cache-control': 'no-store' };
 export const name = 'workpai-project-tasks';
 export const inject = ['sessionQuery', 'workPaiMemory'];
 
-export function apply(ctx, { dataRoot, isProjectSession, worktreeDirectory }) {
+export function apply(ctx, { dataRoot, isProjectSession, worktreeDirectory, isStandalone }) {
   const { memory } = ctx.get('workPaiMemory');
   const ledger = createProjectTasks(dataRoot, {
-    workspaceFor: memory.workspaceFor,
+    workspaceFor: memory.workspaceFor, isStandalone,
     async authorizeSession(conversationId, workspace, signal) {
       using observation = await ctx.sessionQuery.observeSession(conversationId, { projectionMode: 'none', signal });
       const { header, events, inheritedEventCount = 0 } = observation;
@@ -60,17 +60,12 @@ export function apply(ctx, { dataRoot, isProjectSession, worktreeDirectory }) {
   ctx.on('workpai/session-deleted', ledger.forgetConversation);
   ctx.provide('workPaiProjectTasks', {
     command: ledger.command,
+    readForAssistant: ledger.readForAssistant,
+    sessionTasks: ledger.sessionTasks,
     async openForWorker(conversationId, signal) {
       const { enabled, revision, workspaceId } = await ledger.command(conversationId, { action: 'status' }, { signal });
       return {
-        read: ({ taskId, overview, ...filters }) => {
-          if (overview && (taskId || Object.values(filters).some(value => value !== undefined))) {
-            throw new Error('查看项目概览时，请单独传入 overview。');
-          }
-          const input = taskId ? { action: 'get', taskId } : overview ? { action: 'overview' }
-            : { action: 'list', ...filters, sort: filters.overdue ? 'due' : 'updated', limit: 30 };
-          return ledger.command(conversationId, input, { signal, workspaceId });
-        },
+        read: raw => ledger.command(conversationId, ledgerReadInput(raw), { signal, workspaceId }),
         write: enabled ? (turn, raw) => {
           const input = workerChange.parse(raw);
           const { evidence, ...change } = input;

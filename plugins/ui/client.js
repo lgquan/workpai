@@ -739,7 +739,7 @@ window.__ModuleLoader__.load({
       });
     }
 
-    function KnowledgePage() {
+    function KnowledgePage({ workspaces, sessions }) {
       useUiLocale();
       const [catalog, setCatalog] = useState(null);
       const [selectedId, setSelectedId] = useState();
@@ -1034,6 +1034,16 @@ window.__ModuleLoader__.load({
           void run(async () => {
             const accessPath = path + '/access';
             const { projects } = await request(accessPath);
+            const { byId } = sessions.list.getSnapshot();
+            const standalone = window.workPaiWorkspacePins?.getSnapshot().standaloneIds;
+            const chats = new Map(workspaces.list.getSnapshot().items.filter(row => standalone?.has(row.workspaceId))
+              .map(row => [row.workspaceId, byId[row.sessionIds[0]]]));
+            for (const project of projects) {
+              if (!chats.has(project.id)) continue;
+              const chat = chats.get(project.id);
+              const title = chat?.title || (chat?.blank ? uiText('新会话', 'New session') : project.name);
+              project.name = uiText('临时会话 · {0}', 'Temporary chat · {0}', title);
+            }
             setDialog({ kind: 'access', title: uiText('项目授权', 'Project access'), projects, path: accessPath, method: 'PUT' });
           });
         } else if (action === 'delete') {
@@ -2061,7 +2071,7 @@ window.__ModuleLoader__.load({
                 if (name === 'conversation.session.header.corner') {
                   // The native sidebar belongs to the registered project session.
                   return h(Fragment, null,
-                    h(Button, { type: 'button', size: 'sm', 'aria-expanded': project.assistantOpen,
+                    !project.standalone && h(Button, { type: 'button', size: 'sm', 'aria-expanded': project.assistantOpen,
                       'data-project-assistant-toggle': '', onClick: project.assistantOpen ? project.closeAssistant
                         : project.openAssistant }, uiText('项目助手', 'Project assistant')),
                     h(WorktreeReviewButton, { useProjection: props.useProjection }),
@@ -2440,18 +2450,22 @@ window.__ModuleLoader__.load({
           h(IconCloseOutlineRegular, { size: 16, 'aria-hidden': true })));
     }
 
+    function hasProjectBoard(project) {
+      return Boolean(project?.workspaceId && !project.standalone);
+    }
+
     function scopeTaskView(slots, name) {
       return wrapSlotEntries(slots, name, (_options, original) => function ScopedTaskView(props) {
         const project = useContext(DirectProjectContext);
         const global = isGlobalChat(useContext(MainChatSessionContext));
         const views = props.useConversationViews(value => value);
-        const visible = project?.workspaceId ? views : views.filter(view => view.id !== projectTaskView
-          && (view.id !== memoryView || global));
+        const visible = hasProjectBoard(project) ? views : views.filter(view => view.id !== projectTaskView
+          && (view.id !== memoryView || project?.workspaceId || global));
         return h(original, { ...props, useConversationViews: select => select(visible) });
       });
     }
 
-    function registerProjectChatLayout(ctx, jumpToTask, projectTrials) {
+    function registerProjectChatLayout(ctx, jumpToTask, projectTrials, openProjectSource) {
       const assistantPanel = createSnapshotStore(false);
       const closeAssistant = () => assistantPanel.set(false);
       const openAssistant = () => assistantPanel.set(true);
@@ -2480,10 +2494,28 @@ window.__ModuleLoader__.load({
           void refresh();
           return () => { controller.abort(); clearTimeout(timer); };
         }, [id]);
+        async function followProjectLink(event) {
+          const link = event.target.closest?.('a[href]')?.getAttribute('href');
+          if (!link?.startsWith('workpai://session/')) return;
+          event.preventDefault();
+          event.stopPropagation();
+          try {
+            const response = await fetch('/api/global-router/project-source', {
+              method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: id, link }),
+            });
+            if (!response.ok) throw new Error();
+            const source = await response.json();
+            if (ctx.sidebarRight.mounted.getSnapshot() !== id) return;
+            closeAssistant();
+            await openProjectSource(source);
+          } catch {
+            ctx.get('contextMenus')?.notify(uiText('暂时无法打开该项目会话，请重新查询。', 'This project chat is unavailable. Ask Marina to check again.'));
+          }
+        }
         const historic = state && state.sessionId !== id;
         const pending = state?.pending && !historic;
         return h(MainChatSessionContext.Provider, { value: id },
-          h('div', { className: 'workpai-global-conversation',
+          h('div', { className: 'workpai-global-conversation', onClickCapture: followProjectLink,
             'data-workpai-main-chat': '', 'data-workpai-global-bubbles': '',
             'data-read-only': historic || pending ? '' : undefined,
             style: { '--workpai-assistant-name': JSON.stringify(window.workPaiGlobalRouterName) } },
@@ -2515,7 +2547,9 @@ window.__ModuleLoader__.load({
           const workspace = workspaceList.items.find(item => item.sessionIds.includes(id));
           const workspaceId = workspace?.workspaceId ?? data.workspace?.id;
           const assistant = useSyncExternalStore(assistantPanel.subscribe, assistantPanel.getSnapshot);
-          const assistantOpen = Boolean(workspaceId && assistant);
+          const pins = window.workPaiWorkspacePins ?? emptySource;
+          const standalone = useSyncExternalStore(pins.subscribe, pins.getSnapshot)?.standaloneIds.has(workspaceId);
+          const assistantOpen = Boolean(workspaceId && !standalone && assistant);
           const openPane = assistantOpen;
           const collapseAssistant = useCallback(() => {
             closeAssistant();
@@ -2553,7 +2587,8 @@ window.__ModuleLoader__.load({
           const chat = data.claudeSession
             ? workerId ? h(DirectProjectConversation, { key: id, sessions: ctx.sessions, conversation: ctx.conversation,
               uiConversation: ctx.uiConversation, MainPanel: original, props, sessionId: id, workerId, projectTrials,
-              assistant: { assistantOpen, openAssistant, closeAssistant: collapseAssistant, workspaceId, workspaceTitle: data.workspace?.title ?? workspace?.title } })
+              assistant: { standalone, assistantOpen, openAssistant, closeAssistant: collapseAssistant, workspaceId,
+                workspaceTitle: standalone ? ctx.sessions.list.getSnapshot().byId[id]?.title : data.workspace?.title ?? workspace?.title } })
               : h('p', { role: 'alert', className: 'workpai-worker-notice' }, uiText('项目工作区当前不可用。', 'Project workspace unavailable.'))
             : h(original, id && !isGlobalChat(id) && !loaded ? {
               ...props,
@@ -2647,11 +2682,11 @@ window.__ModuleLoader__.load({
             h(WorkerPermissionControl, { key: project.sessionId, sessionId: project.sessionId, workspaceId: data.workspace.id,
               workerId: id, access, disabled: locked }),
             project.workspaceId && h(MemoryToggle, { key: project.sessionId, sessionId: project.sessionId, workspaceId: project.workspaceId }),
-            project.workspaceId && h(ProjectManagementToggle, { key: 'management:' + project.sessionId,
+            hasProjectBoard(project) && h(ProjectManagementToggle, { key: 'management:' + project.sessionId,
               sessionId: project.sessionId, workspaceId: project.workspaceId }));
         }
         let memoryJump;
-        async function openMemorySource({ conversationId, messageId }, { sessionId, anchor, context }) {
+        async function openMemorySource({ conversationId, messageId }, { sessionId, anchor, context } = {}) {
           memoryJump?.abort();
           historicalMemorySource.set(null);
           const controller = new AbortController();
@@ -2695,11 +2730,11 @@ window.__ModuleLoader__.load({
           const global = useContext(MainChatSessionContext);
           if (isGlobalChat(global)) return h(GlobalMemoryPage, { key: global });
           return project?.workspaceId && h(MemoryPage, { key: project.sessionId, sessionId: project.sessionId,
-            workspaceId: project.workspaceId, openSource: openMemorySource });
+            workspaceId: project.workspaceId, standalone: project.standalone, openSource: openMemorySource });
         }
         function WorkspaceTaskBoard() {
           const project = useContext(DirectProjectContext);
-          return project?.workspaceId && h(ProjectTaskBoard, {
+          return hasProjectBoard(project) && h(ProjectTaskBoard, {
             key: project.sessionId, sessionId: project.sessionId, workspaceId: project.workspaceId, title: project.workspaceTitle,
             async openSource(source) {
               const reply = await fetch('/api/workpai-memory/locate', {
@@ -2802,9 +2837,8 @@ window.__ModuleLoader__.load({
           return h(WorkerQuestionForm, { question, sessionId, NativeQuestion, t: translateQuestion });
         }
         const projectTrials = new Map();
-        const disposeChatLayout = registerProjectChatLayout(ctx, jumpToTask, projectTrials);
+        const disposeChatLayout = registerProjectChatLayout(ctx, jumpToTask, projectTrials, openMemorySource);
         function trialWorkspace(workspaces) {
-          if (!workspaces.length) throw new Error(uiText('请先在侧栏添加一个项目文件夹，再试用。', 'Add a project folder in the sidebar first.'));
           const byPath = new Map(workspaces.map(workspace => [workspace.path, workspace]));
           const { byId, ids } = ctx.sessions.list.getSnapshot();
           const current = Object.values(byId).find(row => row.retainedBy?.mainView && byPath.has(row.cwd));
@@ -2817,10 +2851,15 @@ window.__ModuleLoader__.load({
           return byPath.get(current?.cwd) ?? byPath.get(recent?.cwd) ?? workspaces[0];
         }
         function startTrial(workspaces, reference) {
-          return ctx.uiWorkspace.openWorkspace(trialWorkspace(workspaces).id, sessionId => {
+          const prepare = sessionId => {
             projectTrials.clear();
             projectTrials.set(sessionId, reference);
-          });
+          };
+          const pins = window.workPaiWorkspacePins;
+          const target = workspaces.length ? trialWorkspace(workspaces) : undefined;
+          if (pins && (!target || pins.getSnapshot().standaloneIds.has(target.id))) return pins.newChat(undefined, prepare);
+          if (!target) throw new Error(uiText('请先在侧栏添加一个项目文件夹，再试用。', 'Add a project folder in the sidebar first.'));
+          return ctx.uiWorkspace.openWorkspace(target.id, prepare);
         }
         const compactWorker = {
           name: 'compact',
@@ -2920,7 +2959,7 @@ window.__ModuleLoader__.load({
             name: 'sidebar.panellist', id: 'connectors', order: 21.5, label: () => uiText('连接器', 'Connectors'),
           }, ({ size }) => h(IconLinkOutlineRegular, { size }))),
           ctx.slots.inject('main', () => ctx.slots.register({
-            name: 'main', key: knowledgePanelId,
+            name: 'main', key: knowledgePanelId, inject: () => ({ workspaces: ctx.workspaces, sessions: ctx.sessions }),
           }, KnowledgePage)),
           ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
             name: 'sidebar.panellist', id: knowledgePanelId, order: 22, label: () => uiText('知识库', 'Knowledge base'),

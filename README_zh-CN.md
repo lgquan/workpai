@@ -4,7 +4,7 @@
 
 WorkPai 是一款本地优先的 Windows 桌面 AI 工作空间。你可以与 WorkPai Worker 一起编写和审查代码，在项目助手里找回其他会话中的决定，也可以用语音或微信与个人助理「Marina」交流。
 
-**0.1.8 Windows 正式版** · [下载安装包](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · 源码运行需 Node.js 24.9.0 及以上 · 需自备 API 密钥
+**源码 v0.2.0** · [下载最新 Windows 正式版](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · 源码运行需 Node.js 24.9.0 及以上 · 需自备 API 密钥
 
 ## 从一次真实的修改开始
 
@@ -25,7 +25,7 @@ npm run dev
 
 ### 连接模型
 
-首次启动时，模型提供商列表为空。使用 Claude Code 或 Anthropic API 前，请查阅 [Anthropic 支持地区](https://www.anthropic.com/legal/supported-regions)。以 Anthropic 官方 API 为例，进入「设置 → 模型 → 添加模型提供商」，选择「自定义模型 API」。
+首次启动时，点击「配置模型」进入空白的提供商列表。选择「稍后设置」后，可从「设置 → 模型」进入。使用 Claude Code 或 Anthropic API 前，请查阅 [Anthropic 支持地区](https://www.anthropic.com/legal/supported-regions)。以 Anthropic 官方 API 为例，进入「设置 → 模型 → 添加模型提供商」，选择「自定义模型 API」。
 
 | 字段 | 示例 |
 | --- | --- |
@@ -42,10 +42,12 @@ npm run dev
 
 | 场景 | 在哪里操作 |
 | --- | --- |
+| 开始临时会话 | 按 **Ctrl+Alt+N** 或点击「临时会话」旁的加号。每条会话都有独立的工作目录、权限和记忆。 |
 | 直接开发 | 按会话选择模型，按项目设置文件权限，让 WorkPai Worker 提出方案、实施修改并运行测试 |
 | 跨会话找回决定 | 「记忆」可查当前会话或整个项目。项目助手能查本项目会话原文和任务 |
 | 复盘交付进度 | 在「任务」中检查进展、下一步和证据。用户和 Worker 可共同维护 |
 | 使用外部能力 | 从「＋」选择技能、MCP 连接器或已授权知识库。技能市场提供随源码附带的资源 |
+| 交办工作 | 在桌面或绑定的微信里让 Marina 在项目会话或临时会话中接手任务并汇报结果。可以指定已配置的模型，权限变更对整个项目生效。 |
 | 找回旧聊天 | 可以请 Marina 按关键词和日期回查过去的聊天、核对记忆原话，也可向上滚动查看早期消息。 |
 | 语音和微信 | 设置语音服务后可通话。点击左上角海獭打开 Marina，在「设置 → 机器人」绑定微信，手机消息进入同一条 Marina 会话 |
 

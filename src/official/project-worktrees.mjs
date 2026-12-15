@@ -182,15 +182,17 @@ export async function createProjectWorktrees(ctx, dataRoot) {
       if (!cwd || relative(workspace, cwd) !== '') return false;
       return projectHead(cwd).then(() => true, () => false);
     },
-    async branch(workspace, enableProjectChat, continuation) {
+    async branch(workspace, enableProjectChat, continuation, createTarget) {
       const { source } = continuation;
       await executionDirectory(source, workspace.path);
-      const sourceBinding = bindings.get(source);
+      const target = createTarget ? await createTarget() : workspace;
+      const sourceBinding = createTarget ? undefined : bindings.get(source);
       const id = `session-${randomUUID()}`;
       try {
-        return await registerBranch(workspace.id, id, {
-          ...sourceBinding, workspace: workspace.path, continuation: continuationSchema.parse(continuation),
+        const result = await registerBranch(target.id, id, {
+          ...sourceBinding, workspace: target.path, continuation: continuationSchema.parse(continuation),
         }, enableProjectChat);
+        return createTarget ? { ...result, standaloneId: target.id } : result;
       } catch (error) {
         if (!ctx.sessions.get(id)) await bindings.delete(id);
         throw error;

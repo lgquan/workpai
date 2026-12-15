@@ -21,6 +21,8 @@ async function fixture(t) {
     async delete(key) { records.delete(key); },
   };
   const registry = {
+    archivedSessionIds: [],
+    delete: id => workspaces.delete(id),
     get: id => workspaces.get(id),
     list: () => [...workspaces.values()],
     async create(path, title) {
@@ -34,12 +36,17 @@ async function fixture(t) {
     storageDomain: { async open() { return { table: () => table }; } },
     logger: { warn(...args) { warnings.push(args); } },
   };
-  let projects = await createWorkspaceProjects(ctx);
+  const history = new Set();
+  const open = () => createWorkspaceProjects(ctx, undefined, undefined, {
+    chatsRoot: join(root, 'Chats'), hasHistory: id => history.has(id),
+  });
+  let projects = await open();
   return {
-    paths, workspaces, records, table, registry, warnings,
+    paths, workspaces, records, table, registry, warnings, history, ctx,
+    get projects() { return projects; },
     async restart() {
       await projects.close();
-      projects = await createWorkspaceProjects(ctx);
+      projects = await open();
     },
     async note(workspaceId, note) {
       const endpoint = new URL('http://localhost/api/workspace/project-notes');
@@ -65,6 +72,35 @@ async function fixture(t) {
     },
   };
 }
+
+test('delegated temporary chats are isolated, serialized and recoverable after restart', async t => {
+  const f = await fixture(t);
+  const draft = await f.projects.createStandalone();
+  const sessionId = 'session-' + randomUUID();
+  const create = () => f.projects.createDelegatedChat(sessionId, () => {});
+  let failedPath;
+  f.ctx.sessionController = { async create({ workspaceId }) {
+    const workspace = f.registry.get(workspaceId);
+    if (!failedPath) {
+      failedPath = workspace.path;
+      throw new Error('interrupted');
+    }
+    workspace.sessionIds.push(sessionId);
+    return { sessionId };
+  } };
+  await assert.rejects(create(), /interrupted/u);
+  assert.deepEqual(f.projects.standaloneIds(), [draft.id]);
+  await assert.rejects(readFile(failedPath), { code: 'ENOENT' });
+  const [first, retry] = await Promise.all([create(), create()]);
+  assert.equal(first.id, retry.id);
+  assert.notEqual(first.id, draft.id);
+  assert.deepEqual(first.sessionIds, [sessionId]);
+  await f.restart();
+  assert.equal((await create()).path, first.path);
+  f.registry.archivedSessionIds.push(sessionId);
+  await assert.rejects(create(), /已变化/u);
+  assert.equal(f.projects.standaloneIds().length, 2);
+});
 
 test('requires a note, saves it for the project identity and removes it with the project', async t => {
   const f = await fixture(t);
@@ -133,4 +169,46 @@ test('recovers pending note links and drops records left after an interrupted re
   f.table.put = originalPut;
   await f.restart();
   assert.deepEqual([...f.records.values()], [{ path: saved.path, note: 'Pending', workspaceId: saved.workspaceId }]);
+});
+
+test('standalone chats have independent folders, reuse only empty drafts and retain files after deletion', async t => {
+  const f = await fixture(t);
+  const createChat = async (...reusableIds) => (await f.rpc('create', { kind: 'standalone', reusableIds })).value.workspace;
+  const project = await f.registry.create(f.paths[0], 'Existing project');
+  const first = await createChat(project.id);
+  const id = first.workspaceId;
+  assert.notEqual(id, project.id);
+  assert.match(first.path, /[\\/]Chats[\\/]\d{4}-\d{2}-\d{2}_\d{6}_[0-9a-f]{8}$/u);
+  const record = f.registry.get(id);
+  const attach = sessionId => f.projects.createChatSession(record, { rpcId: sessionId, payload: { args: { request: {} } } }, async () => {
+    await Promise.resolve();
+    record.sessionIds.push(sessionId);
+    return Response.json({ result: { ok: true } });
+  });
+  const responses = await Promise.all([attach('session-first'), attach('session-second')]);
+  assert.deepEqual(await Promise.all(responses.map(async response => (await response.json()).result.ok)), [true, false]);
+  assert.deepEqual(record.sessionIds, ['session-first']);
+  assert.equal((await createChat(id)).workspaceId, id);
+  assert.equal((await f.note(id, 'Not a project'))[0], 404);
+  assert.equal((await f.rpc('delete', { workspaceId: id })).ok, false);
+  await f.restart();
+  assert.deepEqual(f.projects.standaloneIds(), [id]);
+  assert.deepEqual(await f.note(), [200, { notes: [], standaloneIds: [id] }]);
+  f.history.add('session-first');
+  const second = await createChat(id);
+  assert.notEqual(first.path, second.path);
+  assert.notEqual(id, second.workspaceId);
+  f.history.clear();
+  f.registry.archivedSessionIds.push('session-first');
+  assert.notEqual((await createChat(id)).workspaceId, id);
+  await f.projects.removeEmptyChat(id);
+  assert.ok(f.registry.get(id));
+  const file = join(record.path, 'report.md');
+  await writeFile(file, 'saved work');
+  record.sessionIds.length = 0;
+  await f.projects.removeEmptyChat(id);
+  assert.equal(f.registry.get(id), undefined);
+  assert.equal(await readFile(file, 'utf8'), 'saved work');
+  const restored = await f.projects.register({ path: record.path, note: 'Reopen as a project' });
+  assert.equal(f.projects.isStandalone(restored), false);
 });

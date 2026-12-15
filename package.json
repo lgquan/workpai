@@ -1,6 +1,6 @@
 {
   "name": "workpai",
-  "version": "0.1.8",
+  "version": "0.2.0",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -59,6 +59,7 @@
     "fflate": "0.8.3",
     "immer": "10.2.0",
     "katex": "0.18.7",
+    "koffi": "3.1.1",
     "mammoth": "1.13.0",
     "mpg123-decoder": "1.0.3",
     "opus-decoder": "0.7.12",

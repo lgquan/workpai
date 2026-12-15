@@ -23,6 +23,10 @@ test('the installed DSH workspace factory still accepts all of the desktop group
   assert.match(patched, /if \(savedGroupBy !== groupBy\) actions.setGroupBy\(groupBy\)/u);
   assert.match(patched, /of groupByWorkspace\([^)]*\)\)\{if\(g.workspaceId===void 0\)continue/u);
   assert.doesNotMatch(patched, /\/\/# sourceMappingURL=/);
+  assert.match(patched, /deriveFlat\(list, orderedFlatSessionIds\.filter\(id => ids\.has\(id\)\)/u);
+  assert.match(patched, /sessionRowDrag\(node, group\.key\)/u);
+  assert.match(patched, /drag: sessionRowDrag\(node, FLAT_SESSION_ORDER_KEY\)/u);
+  assert.match(patched, /sessionDragOrder\(orderedFlatSessionIds, standalone, activeDrag, over\)/u);
   assert.doesNotThrow(() => new Script(patched));
   assert.equal(withPinnedWorkspaceTree(otherFactory), otherFactory);
   assert.throws(() => withPinnedWorkspaceTree(original.replace('const groupRows=', 'const changedRows=')), /DSH workspace tree anchor changed/);

@@ -202,6 +202,8 @@ export async function openWorkerState(directory, readLegacy) {
       persist(settings, entries);
     }
 
+    const newest = db.prepare('SELECT payload FROM worker_tasks WHERE conversation_id = ? AND worker_id = ? AND workspace = ? ORDER BY position DESC LIMIT 1');
+
     function records(draft) {
       function select(scope = {}) {
         const filter = taskFilter(scope);
@@ -235,7 +237,12 @@ export async function openWorkerState(directory, readLegacy) {
         }
         return result.map(entry => entry.task);
       }
-      return { select, get: id => id === undefined ? undefined : select({ id })[0] };
+      function latest(scope) {
+        if (draft || pending.size) return select(scope).at(-1);
+        const row = newest.get(scope.conversationId, scope.workerId, workspaceKey(scope.workspace));
+        return row && decodeTask(row.payload);
+      }
+      return { select, latest, get: id => id === undefined ? undefined : select({ id })[0] };
     }
 
     function editTasks() {

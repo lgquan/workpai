@@ -14,6 +14,7 @@ const typingInterval = 5000;
 const identifier = z.string().trim().min(1).max(256);
 const storedBinding = z.object({
   accountId: identifier, userId: identifier, origin: z.string().transform(trustedWechatOrigin),
+  followupContext: z.string().optional(),
   secret: z.string().min(1), enabled: z.boolean(), cursor: z.string(),
   seen: z.array(z.string()).max(seenLimit), lastReceived: z.number().optional(),
 });
@@ -268,7 +269,9 @@ export async function createWechatBridge(ctx, { dataRoot, crypto, router, api = 
       }
       await serial(async () => {
         if (!current(run)) return;
-        const next = { ...binding, seen: [...binding.seen, message.id].slice(-seenLimit), lastReceived: Date.now() };
+        const followupContext = message.contextToken ? await crypto.encrypt(message.contextToken) : undefined;
+        if (!current(run)) return;
+        const next = { ...binding, followupContext, seen: [...binding.seen, message.id].slice(-seenLimit), lastReceived: Date.now() };
         await save(next);
         if (current(run)) binding = next;
       });
@@ -428,7 +431,30 @@ export async function createWechatBridge(ctx, { dataRoot, crypto, router, api = 
   ];
   startRunner();
 
+  // The encrypted binding changes on re-pairing, even for the same user.
+  function destination() {
+    return binding && createHash('sha256').update(binding.secret).digest('hex');
+  }
+
   return {
+    followupDestination(requestId) {
+      const entry = pending.get(requestId);
+      if (entry && canReply(entry)) return destination();
+    },
+    async sendFollowup(target, text, clientId, valid) {
+      if (target !== destination()) return 'expired';
+      const run = runner;
+      if (!run || !current(run)) return 'retry';
+      const contextToken = binding.followupContext && await crypto.decrypt(binding.followupContext);
+      if (!current(run) || target !== destination() || !valid()) return 'retry';
+      try {
+        await api.send(binding, { clientId, text, contextToken, signal: run.signal });
+        return 'sent';
+      } catch {
+        if (current(run)) error = reason.reply;
+        return 'retry';
+      }
+    },
     async handle(request, pathname) {
       if (!pathname.startsWith(route)) return;
       if (request.method !== 'POST' || request.headers.get('x-workpai-wechat') !== '1'

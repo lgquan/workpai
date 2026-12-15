@@ -183,6 +183,8 @@ test('only replies to accepted WeChat turns and restores the binding without sto
     await until(async () => (await action('status')).lastReceived);
     complete(first, 9, '桌面回复');
     assert.equal(sent.length, 0);
+    const target = bridge.followupDestination(submitted[0].requestId);
+    assert.ok(target);
     complete(first, 1, '微信回复');
     await until(() => sent.length);
     assert.deepEqual(sent, [{ user: 'owner', text: '微信回复', contextToken: 'ctx-2' }]);
@@ -191,6 +193,7 @@ test('only replies to accepted WeChat turns and restores the binding without sto
     const raw = await readFile(join(dataRoot, 'wechat', 'binding.json'), 'utf8');
     assert.ok(!raw.includes(secret));
     assert.equal(JSON.parse(raw).token, undefined);
+    assert.ok(!raw.includes('ctx-2'));
     await action('enabled', { enabled: false });
     assert.equal((await action('status')).state, 'disabled');
     await bridge.close();
@@ -198,6 +201,9 @@ test('only replies to accepted WeChat turns and restores the binding without sto
     assert.equal((await action('status')).state, 'disabled');
     await action('enabled', { enabled: true });
     await until(async () => (await action('status')).state === 'connected');
+    assert.equal(await bridge.sendFollowup(target, '后台结果', 'test', () => true), 'sent');
+    assert.deepEqual(sent.pop(), { user: 'owner', text: '后台结果', contextToken: 'ctx-2' });
+    assert.equal(await bridge.sendFollowup('old', '后台结果', 'test', () => true), 'expired');
     active = second;
     batches.push({ msgs: [message('2'), message('3')] });
     await until(() => submitted.length === 2);
@@ -319,7 +325,7 @@ test('keeps the native WeChat typing indicator during a claimed turn and clears 
     return new Response(null);
   });
   bridge = await createWechatBridge(ctx, {
-    dataRoot, api, crypto: { decrypt: async () => JSON.stringify(['bot', 'owner', 'typing-fixture-token']) },
+    dataRoot, api, crypto: { encrypt: async value => Buffer.from(value).toString('base64'), decrypt: async () => JSON.stringify(['bot', 'owner', 'typing-fixture-token']) },
     router: { acceptsInput: id => id === session.id, async submitWechat(id) { submitted.push(id); } },
     sleep(ms, value, options) {
       if (ms !== 5000) return wait(5, value, options);

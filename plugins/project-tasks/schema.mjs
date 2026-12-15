@@ -51,13 +51,25 @@ const overdueFilter = z.boolean().describe('true 只查计划完成日早于今�
 export const workerReadShape = {
   overview: z.boolean().optional().describe('true 读取全工作区进度概览，单独使用。'),
   taskId: id.optional().describe('指定事项 ID 查看详情，单独使用。'),
-  query: heading.optional().describe('按标题、进展、分组名称或产物等内容搜索。'),
+  query: heading.optional().describe('按标题、目标、验收条件、进展、受阻原因、分组名称或产物等内容搜索。'),
   status: taskStatus.optional(),
   groupId: taskGroup.optional(),
   archived: z.boolean().optional().describe('false 只查未归档事项，true 只查归档事项，省略则不限。'),
   overdue: overdueFilter.optional(),
   offset: z.int().nonnegative().optional().describe('从返回的 nextOffset 继续翻页，首次查询可省略。'),
 };
+export const ledgerReadSchema = z.strictObject(workerReadShape);
+
+export function ledgerReadInput(raw, limit = 30) {
+  const { taskId, overview, ...filters } = ledgerReadSchema.parse(raw);
+  if (overview && (taskId || Object.values(filters).some(value => value !== undefined))) {
+    throw new Error('查看项目概览时，请单独传入 overview。');
+  }
+  if (taskId) return { action: 'get', taskId };
+  if (overview) return { action: 'overview' };
+  return { action: 'list', ...filters, sort: filters.overdue ? 'due' : 'updated', limit, offset: filters.offset ?? 0 };
+}
+
 const workerEdit = {
   note: detail.describe('本次变更的说明或依据，显示在变更记录。任务表的备注列使用 fields.notes。').optional(),
   evidence: z.array(z.discriminatedUnion('kind', workerEvidence)).max(23).default([])

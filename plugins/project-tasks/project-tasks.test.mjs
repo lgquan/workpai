@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 import * as plugin from './cordis.mjs';
 
-async function fixture(t, { beforeReadOriginal } = {}) {
+async function fixture(t, { beforeReadOriginal, isStandalone } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'workpai-project-tasks-'));
   const workspaces = [
     { id: 'first', path: join(root, 'first'), conversationIds: ['a', 'b', 'subagent'] },
@@ -36,7 +36,7 @@ async function fixture(t, { beforeReadOriginal } = {}) {
         : undefined;
     },
   } });
-  const options = { dataRoot: root, isProjectSession: ({ events }) => events.some(event => event.type === 'project') };
+  const options = { dataRoot: root, isStandalone, isProjectSession: ({ events }) => events.some(event => event.type === 'project') };
   let fiber = await ctx.plugin(plugin, options);
   t.after(async () => {
     await ctx.fiber.dispose();
@@ -61,6 +61,24 @@ async function fixture(t, { beforeReadOriginal } = {}) {
 }
 
 const message = (conversationId, messageId = 'original') => ({ kind: 'message', source: { conversationId, messageId } });
+
+test('temporary chats exclude project tracking even with an existing board', async t => {
+  let standalone = false;
+  const { ctx, command, fetch, openForWorker, restart } = await fixture(t, { isStandalone: id => standalone && id === 'second' });
+  await command('c', { action: 'configure', enabled: true });
+  await command('c', { action: 'createTask', requestId: 'legacy', fields: { title: 'Earlier task' } });
+  standalone = true;
+  await restart();
+  assert.equal((await fetch('c', { action: 'configure', enabled: true })).status, 404);
+  await assert.rejects(openForWorker('c'), { status: 404 });
+  const ledger = ctx.get('workPaiProjectTasks');
+  const visible = new Set(['c']);
+  assert.deepEqual(ledger.sessionTasks('second', visible), []);
+  const board = ledger.readForAssistant('second', visible, {});
+  assert.equal(board.enabled, false);
+  assert.deepEqual(board.tasks, []);
+  assert.equal(typeof (await openForWorker('a')).read, 'function');
+});
 
 test('the host and local endpoint share grouped tasks, permissions and persistent workspace settings', async t => {
   const { command, fetch, restart } = await fixture(t);
@@ -387,4 +405,111 @@ test('fixed task fields and different deliverable types survive reload alongside
   for (const query of ['第一版', '评审会话', 'draft.txt', 'example.org', legacy.id]) {
     assert.equal((await command('b', { action: 'list', query })).tasks[0].id, legacy.id);
   }
+});
+
+test('workers find the same task across chats and distinguish explicitly different goals', async t => {
+  const { command, openForWorker } = await fixture(t);
+  await command('a', { action: 'configure', enabled: true });
+  const a = await openForWorker('a');
+  const b = await openForWorker('b');
+  const { task } = await a.write('start', { action: 'createTask', fields: { title: '验收　 Ａpp',
+    status: 'blocked', blocker: '等待测试机', acceptance: ['横屏不截断'] } });
+  for (const query of ['验收 app', '等待测试机', '横屏']) {
+    assert.deepEqual((await b.read({ query })).tasks.map(row => row.id), [task.id]);
+  }
+  const fields = { title: '验收 App', goal: '核对平板' };
+  await assert.rejects(b.write('duplicate', { action: 'createTask', fields }), { status: 409 });
+  await b.write('clarify', { action: 'updateTask', taskId: task.id, planId: task.planId,
+    expectedRevision: task.revision, fields: { goal: fields.goal } });
+  await assert.rejects(a.write('same', { action: 'createTask', fields }), { status: 409 });
+  await a.write('another', { action: 'createTask', fields: { ...fields, goal: '核对手机' } });
+  assert.equal((await b.read({ query: '验收 app' })).total, 2);
+});
+
+test('a change to accepted requirements isolates the previous result and clears obsolete state', async t => {
+  const { command, restart, sharing, openForWorker, ctx } = await fixture(t);
+  await command('a', { action: 'configure', enabled: true });
+  const { task } = await command('a', { action: 'createTask', requestId: 'start', fields: {
+    title: '首页', goal: '兼容移动端', status: 'blocked', blocker: '等测试机', nextStep: '借设备',
+    acceptance: ['横屏'], completedOn: '2026-12-10' } });
+  assert.equal(task.completedOn, null);
+  const update = (row, fields) => ({ action: 'updateTask', taskId: row.id, planId: row.planId,
+    expectedRevision: row.revision, fields });
+  const worker = await openForWorker('b');
+  const { task: done } = await worker.write('accept', update(task, { status: 'completed', completedOn: '2026-12-11' }));
+  assert.equal(done.blocker, null);
+  assert.equal(done.nextStep, null);
+  const { task: edited } = await worker.write('edit', update(done, { acceptance: ['横屏'], assignee: '甲' }));
+  assert.equal(edited.planId, task.planId);
+  assert.equal(edited.completedOn, '2026-12-11');
+  const change = { ...update(edited, { acceptance: ['竖屏'] }), requestId: 'new-standard' };
+  const { task: revised } = await command('a', change);
+  assert.equal(revised.id, task.id);
+  assert.notEqual(revised.planId, done.planId);
+  assert.equal(revised.goal, task.goal);
+  assert.equal(revised.assignee, '甲');
+  assert.equal(revised.completedOn, null);
+  assert.equal(revised.status, 'in_review');
+  assert.equal(revised.plans[0].completedOn, '2026-12-11');
+  assert.deepEqual(revised.plans[0].acceptance, ['横屏']);
+  assert.equal(revised.plans[0].evidence.length, 2);
+  assert.deepEqual(revised.plans[1].evidence, []);
+  await restart();
+  assert.deepEqual((await command('a', change)).task, revised);
+  const { task: late } = await command('b', { action: 'addEvidence', requestId: 'late', taskId: task.id,
+    expectedRevision: revised.revision, planId: task.planId, evidence: [message('b')] });
+  assert.equal(late.status, 'in_review');
+  assert.deepEqual(late.plans[1].evidence, []);
+  const current = ctx.get('workPaiProjectTasks').readForAssistant('first', new Set(['a', 'b']), { overview: true });
+  assert.equal(current.highlights.inReview[0].conversationId, 'a');
+  assert.equal(current.updatedAt, revised.updatedAt);
+  const b = await openForWorker('b');
+  const { task: accepted } = await b.write('accepted', update(late, { status: 'completed' }));
+  const read = ctx.get('workPaiProjectTasks').readForAssistant;
+  const ids = new Set(['a', 'b']);
+  const board = () => read('first', ids, { taskId: task.id }).task;
+  assert.deepEqual(board().sources, [{ conversationId: 'b', messageId: 'user:accepted' }]);
+  assert.equal(board().status, 'completed');
+  const { task: reopened } = await b.write('rework', update(accepted, { goal: '兼容桌面', status: 'in_progress' }));
+  assert.deepEqual(reopened.acceptance, ['竖屏']);
+  assert.equal(reopened.status, 'in_progress');
+  assert.equal(board().status, 'in_progress');
+  assert.equal(board().planId, reopened.planId);
+  assert.equal(read('first', ids, { overview: true }).summary.completed, 0);
+  assert.equal(reopened.completedOn, null);
+  sharing.set('a', false);
+  assert.equal((await b.read({})).total, 0);
+});
+
+test('assistant reads only scoped live board data with bounded pages and no write commands', async t => {
+  const { command, ctx, sharing } = await fixture(t);
+  const read = ctx.get('workPaiProjectTasks').readForAssistant;
+  const ids = new Set(['a', 'b', 'c']);
+  assert.equal(read('first', ids, { overview: true }).summary.total, 0);
+  const { task } = await command('a', { action: 'createTask', requestId: 'review', fields: { title: '首页',
+    status: 'in_review', acceptance: ['检查横屏'], completedOn: '2026-12-10', progress: '长'.repeat(2000) } });
+  for (let i = 0; i < 9; i++) {
+    await command('b', { action: 'createTask', requestId: 'other-' + i, fields: { title: '报告' + i } });
+  }
+  const overview = read('first', ids, { overview: true });
+  assert.equal(overview.enabled, false);
+  assert.equal(overview.summary.total, 10);
+  assert.equal(overview.summary.byStatus.in_review, 1);
+  assert.equal(overview.summary.completed, 0);
+  const page = read('first', ids, { query: '报告' });
+  assert.equal(page.nextOffset, 8);
+  assert.equal(read('first', ids, { query: '报告', offset: page.nextOffset }).tasks.length, 1);
+  const detail = read('first', ids, { taskId: task.id }).task;
+  assert.deepEqual(detail.acceptance, ['检查横屏']);
+  assert.equal(detail.completedOn, null);
+  assert.equal(detail.truncated, true);
+  assert.equal(detail.history, undefined);
+  assert.equal(detail.plans, undefined);
+  assert.throws(() => read('first', ids, { action: 'configure', enabled: true }));
+  assert.throws(() => read('first', ids, { workspaceId: 'second' }));
+  assert.throws(() => read('second', ids, { taskId: task.id }), { status: 404 });
+  assert.throws(() => read('first', new Set(['b']), { taskId: task.id }), { status: 404 });
+  sharing.set('a', false);
+  assert.equal(read('first', ids, { overview: true }).summary.total, 9);
+  assert.throws(() => read('first', ids, { taskId: task.id }), { status: 404 });
 });

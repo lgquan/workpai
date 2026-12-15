@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { actionSchema, sessionIdSchema } from './schema.mjs';
+import { actionSchema, ledgerReadInput, sessionIdSchema } from './schema.mjs';
 import { openProjectTaskStore } from './store.mjs';
 
 const defaults = {
@@ -33,7 +33,7 @@ function evidenceKey(item, origin) {
   return [item.kind, item.source.conversationId, item.source.messageId, item.ref ?? item.handoffId];
 }
 
-function buildView(events, allowed) {
+function buildView(events, allowed, used) {
   const groups = new Map();
   const tasks = new Map();
   for (const event of events) {
@@ -44,22 +44,37 @@ function buildView(events, allowed) {
       continue;
     }
     if (event.kind === 'group') {
+      used?.add(origin);
       groups.set(entity, { id: entity, revision: id, name: fields.name, updatedAt: at });
       continue;
     }
     let task = tasks.get(entity);
     if (event.newPlan) {
+      // Partial revisions inherit only from a visible parent, even after a chat is removed.
+      if (event.revisedFrom && event.revisedFrom !== task?.planId) continue;
       if (!task) {
         task = { id: entity, plans: new Map(), history: [], conversationIds: new Set() };
         tasks.set(entity, task);
       }
       const previous = task.plans.get(task.planId)?.fields ?? defaults;
-      task.plans.set(planId, { id: planId, fields: { ...previous, ...planDefaults }, evidence: new Map(), createdAt: at });
+      const initial = { ...previous, ...planDefaults };
+      if (event.revisedFrom) {
+        initial.goal = previous.goal;
+        initial.acceptance = previous.acceptance;
+        initial.archived = previous.archived;
+      }
+      task.plans.set(planId, { id: planId, fields: initial, evidence: new Map(), createdAt: at });
       task.planId = planId;
     }
     const plan = task?.plans.get(planId);
     if (!plan) continue;
+    const priorStatus = plan.fields.status;
     Object.assign(plan.fields, fields);
+    if (plan.fields.status !== 'completed') plan.fields.completedOn = null;
+    if (!['blocked', 'paused'].includes(plan.fields.status)) plan.fields.blocker = null;
+    if (fields.status === 'completed' && priorStatus !== 'completed' && fields.nextStep === undefined) {
+      plan.fields.nextStep = null;
+    }
     for (const item of evidence) {
       const evidenceId = JSON.stringify(evidenceKey(item, origin));
       plan.evidence.delete(evidenceId);
@@ -95,14 +110,14 @@ function taskResult(task, view, detail = false) {
   }) };
 }
 
-const searchable = value => String(value ?? '').normalize('NFKC').toLowerCase();
+const searchable = value => String(value ?? '').normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase();
 const countedOnBoard = row => !row.archived && row.status !== 'cancelled' && row.status !== 'superseded';
 const isOverdue = (row, today) => row.status !== 'completed' && row.dueOn !== null && row.dueOn < today;
 const compareDue = (a, b) => (a.dueOn ?? '9999-99-99').localeCompare(b.dueOn ?? '9999-99-99');
 const compareUpdated = (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id);
 const sortedGroups = view => [...view.groups.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
 
-function listTasks(view, input, conversationId, today) {
+function listTasks(view, input, conversationId, today, assistant = false) {
   const counts = {};
   const query = searchable(input.query);
   const matches = [];
@@ -115,9 +130,11 @@ function listTasks(view, input, conversationId, today) {
         || (input.archived !== undefined && row.archived !== input.archived)
         || (input.overdue && (!countedOnBoard(row) || !isOverdue(row, today)))
         || (input.related && !task.conversationIds.has(conversationId))) continue;
-    if (query && ![row.id, row.title, row.goal, row.progress, row.nextStep, row.notes, row.assignee, row.milestone, ...row.tags, view.groups.get(row.groupId)?.name,
+    if (query && ![row.id, row.title, row.goal, ...row.acceptance, row.progress, row.nextStep, row.blocker,
+      row.notes, row.assignee, row.milestone, ...row.tags, view.groups.get(row.groupId)?.name,
       ...[...task.plans.values()].flatMap(plan => [...plan.evidence.values()].flatMap(item => [item.label, item.hash, item.path, item.url, item.ref]))]
       .some(value => searchable(value).includes(query))) continue;
+    if (assistant) Object.assign(row, currentRecord(task));
     matches.push(row);
   }
   matches.sort((a, b) => (input.sort === 'due' && compareDue(a, b))
@@ -128,7 +145,8 @@ function listTasks(view, input, conversationId, today) {
     nextOffset: end < matches.length ? end : null };
 }
 
-function overviewTasks(view, today) {
+function overviewTasks(view, today, assistant = false) {
+  let updatedAt;
   const emptyStats = () => ({ total: 0, completed: 0, unfinished: 0, overdue: 0, byStatus: {} });
   const summary = emptyStats();
   const groups = new Map(sortedGroups(view).map(({ id, name }) => [id, { id, name, ...emptyStats() }]));
@@ -150,6 +168,10 @@ function overviewTasks(view, today) {
     count(summary, status, overdue);
     count(group, status, overdue);
     const item = { id: task.id, title, status, groupId: group.id, dueOn, updatedAt: task.updatedAt };
+    if (assistant) {
+      Object.assign(item, currentRecord(task));
+      if (!updatedAt || item.updatedAt > updatedAt) updatedAt = item.updatedAt;
+    }
     if (status === 'blocked') highlights.blocked.push(item);
     if (status === 'in_review') highlights.inReview.push(item);
     if (overdue) highlights.overdue.push(item);
@@ -158,10 +180,36 @@ function overviewTasks(view, today) {
     highlights[key] = items.sort((a, b) => compareDue(a, b) || compareUpdated(a, b)).slice(0, 8);
   }
   if (ungrouped.total) groups.set(null, ungrouped);
-  return { asOf: today, summary, groups: [...groups.values()], highlights };
+  return { asOf: today, ...(updatedAt && { updatedAt }), summary, groups: [...groups.values()], highlights };
 }
 
-export function createProjectTasks(dataRoot, { workspaceFor, authorizeSession, accessibleConversationIds, validateEvidence, now = Date.now }) {
+function currentRecord(task) {
+  const change = task.history.findLast(entry => entry.planId === task.planId);
+  return { conversationId: change.conversationId, actor: change.actor, updatedAt: change.at };
+}
+
+function assistantTask(row, plan) {
+  const { id, title, status, updatedAt, groupId, archived, dueOn, completedOn, assignee } = row;
+  const result = { id, title, status, updatedAt, groupId, archived, dueOn, completedOn, assignee };
+  const excerpt = (value, length) => {
+    if (!value || value.length <= length) return value;
+    result.truncated = true;
+    return value.slice(0, length) + '…';
+  };
+  for (const key of ['goal', 'progress', 'blocker', 'nextStep']) result[key] = excerpt(row[key], plan ? 1200 : 180);
+  if (plan) {
+    const references = [...plan.evidence.values()].filter(item => item.kind === 'message');
+    result.sources = references.slice(-3).reverse().map(item => item.source);
+    result.planId = row.planId;
+    result.notes = excerpt(row.notes, 800);
+    result.acceptance = row.acceptance.map(item => excerpt(item, 240));
+    result.artifacts = row.artifacts.slice(0, 3);
+    if (row.artifacts.length > 3 || references.length > 3) result.truncated = true;
+  }
+  return result;
+}
+
+export function createProjectTasks(dataRoot, { workspaceFor, authorizeSession, accessibleConversationIds, validateEvidence, isStandalone, now = Date.now }) {
   let database;
   let closed = false;
   function store(write = false) {
@@ -186,11 +234,44 @@ export function createProjectTasks(dataRoot, { workspaceFor, authorizeSession, a
     return { task: taskResult(task, view, true) };
   }
 
+  function readForAssistant(workspaceId, conversationIds, raw, used) {
+    const input = ledgerReadInput(raw, 8);
+    const allowed = new Set(accessibleConversationIds(workspaceId).filter(id => conversationIds.has(id)));
+    const db = isStandalone?.(workspaceId) ? undefined : store();
+    const enabled = db?.status(workspaceId).enabled ?? false;
+    const view = buildView(db?.events(workspaceId) ?? [], allowed, used);
+    // The answer depends on earlier changes too, even if only the latest chat is linked.
+    if (used) {
+      for (const task of view.tasks.values()) {
+        if (input.taskId && input.taskId !== task.id) continue;
+        if (input.action === 'overview' && !countedOnBoard(task.plans.get(task.planId).fields)) continue;
+        for (const id of task.conversationIds) used.add(id);
+      }
+    }
+    const today = localDate.format(new Date(now()));
+    if (input.action === 'overview') {
+      const overview = overviewTasks(view, today, true);
+      return { enabled, ...overview, groups: overview.groups.slice(0, 20), groupCount: overview.groups.length,
+        truncated: overview.groups.length > 20 };
+    }
+    if (input.action === 'get') {
+      const task = view.tasks.get(input.taskId);
+      if (!task) throw missingTask();
+      const row = taskResult(task, view);
+      return { enabled, task: { ...assistantTask(row, task.plans.get(task.planId)), ...currentRecord(task) },
+        groupName: view.groups.get(row.groupId)?.name };
+    }
+    const { tasks, total, nextOffset } = listTasks(view, input, undefined, today, true);
+    return { enabled, total, nextOffset,
+      tasks: tasks.map(row => ({ ...assistantTask(row), actor: row.actor, conversationId: row.conversationId,
+        groupName: view.groups.get(row.groupId)?.name })) };
+  }
+
   async function command(sessionId, raw, { signal, actor = 'user', workspaceId, turn, enabledRevision } = {}) {
     const conversationId = sessionIdSchema.parse(sessionId);
     const input = actionSchema.parse(raw);
     const workspace = workspaceFor(conversationId);
-    if (!workspace || !await authorizeSession(conversationId, workspace, signal)) {
+    if (!workspace || isStandalone?.(workspace.id) || !await authorizeSession(conversationId, workspace, signal)) {
       throw failure(404, '请从已登记的项目会话访问任务台账。');
     }
     if (workspaceId !== undefined && workspace.id !== workspaceId) throw failure(409, '会话的项目已变化，请在下一轮重新操作。');
@@ -270,9 +351,9 @@ export function createProjectTasks(dataRoot, { workspaceFor, authorizeSession, a
       if (!isGroup) {
         if (actor === 'worker' && input.action === 'createTask' && [...view.tasks.values()].some(task => {
           const current = task.plans.get(task.planId).fields;
-          return !current.archived && !['cancelled', 'superseded'].includes(current.status)
-            && searchable(current.title) === searchable(fields.title) && (!fields.goal || searchable(current.goal) === searchable(fields.goal));
-        })) throw failure(409, '已有相同的任务，请读取台账后更新。');
+          return countedOnBoard(current) && searchable(current.title) === searchable(fields.title)
+            && (!current.goal || !fields.goal || searchable(current.goal) === searchable(fields.goal));
+        })) throw failure(409, '已有同名事项，请按标题查询并沿用 taskId。独立事项请明确区分标题或目标。');
         if (fields.groupId && !view.groups.has(fields.groupId)) throw missingGroup();
         if (fields.replacementTaskId && (fields.replacementTaskId === entity || !view.tasks.has(fields.replacementTaskId))) {
           throw failure(400, '请选择另一条可见任务作为接替事项。');
@@ -281,12 +362,20 @@ export function createProjectTasks(dataRoot, { workspaceFor, authorizeSession, a
         if (input.planId && input.action !== 'addEvidence' && input.planId !== existing.planId) {
           throw failure(409, '现行方案已变化。请核对新方案，旧方案的进展可单独补充证据。');
         }
-        const newPlan = input.action === 'createTask' || input.action === 'revisePlan';
+        const current = existing?.plans.get(existing.planId).fields;
+        const reviseCompleted = input.action === 'updateTask' && current.status === 'completed'
+          && ((fields.goal !== undefined && fields.goal !== current.goal)
+            || (fields.acceptance !== undefined && JSON.stringify(fields.acceptance) !== JSON.stringify(current.acceptance)));
+        if (reviseCompleted) {
+          payload.revisedFrom = existing.planId;
+          if (!fields.status || fields.status === 'completed') fields.status = 'in_review';
+        }
+        const newPlan = reviseCompleted || input.action === 'createTask' || input.action === 'revisePlan';
         const planId = newPlan ? randomUUID() : (input.planId ?? existing.planId);
         const previousStatus = newPlan ? planDefaults.status : existing.plans.get(planId).fields.status;
         if (fields.status === 'completed' && previousStatus !== 'completed') {
           fields.completedOn ??= localDate.format(timestamp);
-        } else if (fields.status && fields.status !== 'completed' && previousStatus === 'completed') {
+        } else if ((fields.status ?? previousStatus) !== 'completed' && (fields.completedOn || previousStatus === 'completed')) {
           fields.completedOn = null;
         }
         Object.assign(payload, { planId, newPlan, evidence });
@@ -299,7 +388,21 @@ export function createProjectTasks(dataRoot, { workspaceFor, authorizeSession, a
     });
   }
 
-  return { command,
+  function sessionTasks(workspaceId, visible) {
+    if (isStandalone?.(workspaceId)) return [];
+    const allowed = new Set(accessibleConversationIds(workspaceId).filter(id => visible.has(id)));
+    const view = buildView(store()?.events(workspaceId) ?? [], allowed);
+    const rows = [];
+    for (const task of view.tasks.values()) {
+      const { archived, title, goal, progress, nextStep, status, tags } = task.plans.get(task.planId).fields;
+      if (archived) continue;
+      rows.push({ id: task.id, ...currentRecord(task), title, goal, progress, nextStep, status, tags,
+        dependencies: [...task.conversationIds] });
+    }
+    return rows.sort(compareUpdated);
+  }
+
+  return { command, readForAssistant, sessionTasks,
     forgetConversation: id => store()?.forgetConversation(id), close() {
     closed = true;
     database?.close();

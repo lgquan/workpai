@@ -53,6 +53,7 @@ import { enableProjectChat, isDirectProjectChat, projectWorktreeProjection, publ
 import { retireLegacyProjectChats } from './legacy-project-cleanup.mjs';
 import { createProjectRouter } from './project-router.mjs';
 import { openVoiceStream } from './voice-host.mjs';
+import { createProjectDelegation } from './project-delegation.mjs';
 import { createWorkspaceProjects } from './workspace-projects.mjs';
 import { searchTokens } from './search-text.mjs';
 import { createProjectWorktrees, worktreeFileSidebarAdapter } from './project-worktrees.mjs';
@@ -84,7 +85,7 @@ async function initializeChatPreferences(ctx, dataRoot) {
   await writeFile(path, '');
 }
 
-export async function createHost({ dataRoot, credentialCrypto, checkBrowser, controlBrowser, captureTestWindow }) {
+export async function createHost({ dataRoot, notifyProject, credentialCrypto, checkBrowser, controlBrowser, captureTestWindow }) {
   if (typeof dataRoot !== 'string' || !isAbsolute(dataRoot)) {
     throw new Error('Harness data directory must be absolute.');
   }
@@ -278,6 +279,13 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
     await ctx.sessionProjections.register(workerTodoProjection);
     await ctx.sessionProjections.register(workspaceWriteWaitProjection);
     await ctx.sessionProjections.register(projectWorktreeProjection);
+    // Direct Worker chats have no DSH turn/end to checkpoint the new list title.
+    ctx.on('session/event', (session, event) => {
+      if (event.type !== 'session/title' || !isDirectProjectChat(session)) return;
+      void ctx.get('sessionProjectionCache')?.write(session).catch(error => {
+        ctx.logger.warn('Could not checkpoint the conversation title: %s', error.message);
+      });
+    });
     projectWorktrees = await createProjectWorktrees(ctx, dataRoot);
     connectors = await ctx.plugin(connectorsPlugin, { dataRoot, diagnostics });
     workers = await createWorkerService({
@@ -323,12 +331,14 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
       validateOrganizerModel: selection => workerModels.select(selection),
       listOrganizerModels: () => workerModels.list(),
       projectNote: workspace => workspaceProjects?.note(workspace),
+      isStandalone: workspace => workspaceProjects?.isStandalone(workspace) ?? false,
       locateSource: (workspace, { conversationId, messageId }, signal) => nativeWorkers.prepare({
         conversationId, messageId, workerId: projectWorkerId, cwd: workspace.path, signal, direct: true,
       }),
     });
     taskLedgerPlugin = await ctx.plugin(projectTasksPlugin, {
       dataRoot, isProjectSession: isDirectProjectChat, worktreeDirectory: projectWorktrees.location,
+      isStandalone: id => workspaceProjects.isStandalone(ctx.workspaceRegistry.get(id)),
     });
     // The sidebar lists the registered session, while Claude runs in a separate view.
     ctx.on('api-session/added', summary => { reconcileSessionSummary(summary); }, { prepend: true });
@@ -341,7 +351,11 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
       else runningProjects.delete(sessionId);
       ctx.emit('api-session/status', sessionId, running);
     }));
-    projectRouter = createProjectRouter(ctx, workers, resolveModel, { profilePrompt: personalProfile.prompt, reconcileSessionSummary });
+    const { readForAssistant: readLedger, sessionTasks } = ctx.get('workPaiProjectTasks');
+    projectRouter = createProjectRouter(ctx, workers, resolveModel, {
+      profilePrompt: personalProfile.prompt, reconcileSessionSummary,
+      readLedger,
+    });
     taskChats = createNativeTaskQuestions(ctx, workers, resolveModel, generateTaskReply, dataRoot, projectRouter);
     taskChats.reconcileProjects();
     await taskChats.removeStaleProjections();
@@ -354,16 +368,28 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
         await workers.pruneKnowledgeProjects();
       }
       finally { await projectRouter.closeRemovedProjects(); }
-    }, memories.global);
+    }, memories.global, { hasHistory: id => hasSessionHistory(id) || workers.projectWorkerRunning(id) });
     archiveDeletion = createArchiveDeletion(ctx, home, workers, async id => {
       await nativeWorkers?.disposeConversation(id);
       taskChats.deleteConversation(id);
       await ctx.parallel('workpai/session-deleted', id);
       await projectWorktrees.forget(id);
-    }, trackArchiveAgentLifecycle(ctx));
+    }, trackArchiveAgentLifecycle(ctx), workspaceProjects.removeEmptyChat);
     await archiveDeletion.recover();
     await archiveDeletion.repairExecutorArchives();
-    globalRouter = await createGlobalRouter(ctx, dataRoot, archiveDeletion.deleteConfirmed, memories.global, memories.memory, controlBrowser, ctx.screenVoice.readAloud);
+    globalRouter = await createGlobalRouter(ctx, dataRoot, archiveDeletion.deleteConfirmed, memories.global, memories.memory,
+      controlBrowser, ctx.screenVoice.readAloud, { readLedger, sessionTasks, isStandalone: workspaceProjects.isStandalone, projectActivity: workers.projectActivity, projectRun: workers.projectRun,
+        pendingProjectRuns: workers.pendingProjectRuns, projectActivityAt: workers.projectActivityAt,
+        delegation: createProjectDelegation(ctx, { dataRoot, workspaceProjects, workers, models: workerModels, initializeProjectChat, resolveModel }),
+        followups: {
+          destination: id => wechat?.followupDestination(id),
+          send: (target, text, key, valid) => {
+            if (target !== 'desktop') return wechat?.sendFollowup(target, text, key, valid) ?? 'retry';
+            if (!notifyProject || !valid()) return 'retry';
+            notifyProject(text);
+            return 'sent';
+          },
+        } });
     await globalRouter.recover().catch(error => ctx.logger.warn('Could not finish the global conversation reset: %s', error));
     await retireLegacyProjectChats(ctx, workers, archiveDeletion, taskChats, dataRoot);
     nativeWorkers = createNativeWorkerConversations(ctx, workers, resolveModel, projectWorktrees);
@@ -397,6 +423,7 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
     boot() {
       const injections = [];
       ctx.emit('webserver/index-inject', injections, peer);
+      injections.unshift({ kind: 'global', name: 'workPaiStandaloneIds', value: workspaceProjects.standaloneIds() });
       injections.unshift(modelProviderOrder.injection());
       injections.unshift(previewPreferences.injection());
       injections.unshift({ kind: 'global', name: 'workPaiGlobalRouterId', value: globalRouterId });
@@ -496,9 +523,12 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
           const continuation = {
             source, rows, head: input.head, acknowledged: input.acknowledged === true,
           };
+          const standalone = workspaceProjects.isStandalone(workspace);
+          if (standalone && separateDirectory) throw new WorkerError('临时会话仅支持普通聊天分支。');
           const result = separateDirectory
             ? await createWorktreeConversation(workspace.id, projectWorktrees.has(source) ? undefined : source, continuation)
-            : await projectWorktrees.branch(workspace, initializeProjectChat, continuation);
+            : await projectWorktrees.branch(workspace, initializeProjectChat, continuation,
+              standalone ? workspaceProjects.createStandalone : undefined);
           const child = await ctx.sessionController.resolveAgent(result.sessionId);
           if (!('agent' in child)) throw new WorkerError('无法打开续接会话。', 503);
           if (selection?.provider && selection.model) child.agent.model.select(selection);
@@ -519,12 +549,13 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
         if (request.method === 'GET') {
           const registered = ctx.workspaceRegistry.get(searchParams.get('workspaceId'));
           const workspace = registered && workers.projectWorkerWorkspace(registered.path);
-          const available = Boolean(workspace && await projectWorktrees.canCreate(workspace.path));
+          const available = Boolean(workspace && !workspaceProjects.isStandalone(registered) && await projectWorktrees.canCreate(workspace.path));
           return Response.json({ available }, { headers: { 'cache-control': 'no-store' } });
         }
         const input = await request.json().catch(() => undefined);
         if (typeof input?.workspaceId !== 'string') return Response.json({ error: '请选择项目。' }, { status: 400 });
         try {
+          if (workspaceProjects.isStandalone(ctx.workspaceRegistry.get(input.workspaceId))) throw new WorkerError('请选择项目。');
           const result = await createWorktreeConversation(input.workspaceId);
           const resolved = await ctx.sessionController.resolveAgent(result.sessionId);
           if ('agent' in resolved) publishProjectChat(ctx, resolved.agent, Date.now());
@@ -641,12 +672,15 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
         const envelope = await request.clone().json().catch(() => undefined);
         const create = envelope?.payload?.args?.request;
         if (envelope?.type === 'client-request' && envelope.method === 'session/create') {
-          if (typeof create?.sessionId === 'string' && hasSessionHistory(create.sessionId)) {
+          const workspace = create?.workspaceId && ctx.workspaceRegistry.get(create.workspaceId);
+          const standalone = workspaceProjects.isStandalone(workspace);
+          if (!standalone && typeof create?.sessionId === 'string' && hasSessionHistory(create.sessionId)) {
             // DSH sees only main-chat turns. Protect existing worker and project state from draft reuse.
             delete create.sessionId;
             request = new Request(request, { body: JSON.stringify(envelope) });
           }
-          const response = await connection.fetch(request, peer);
+          const forward = () => connection.fetch(request, peer);
+          const response = standalone ? await workspaceProjects.createChatSession(workspace, envelope, forward) : await forward();
           if (!response.ok) return response;
           const result = (await response.clone().json().catch(() => undefined))?.result;
           const id = result?.ok && result.value?.sessionId;

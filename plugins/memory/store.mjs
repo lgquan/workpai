@@ -5,6 +5,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { createMemoryOrganizeStore } from './organize-store.mjs';
 import { createGlobalAccessStore } from './workspace/global-access.mjs';
 
+export function messageDigest({ role, occurredAt, text }) {
+  return createHash('sha256').update(JSON.stringify([role, occurredAt, text])).digest('hex');
+}
+
 function transaction(db, write) {
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -187,7 +191,7 @@ export function openMemoryStore(dataRoot, tokenize, workspaceSessions = []) {
         const previous = new Map(sourceRows.all(workspaceId, conversationId).map(row => [row.message_id, row.digest]));
         let changed = 0;
         for (const { id, text, role, occurredAt } of entries) {
-          const digest = createHash('sha256').update(JSON.stringify([role, occurredAt, text])).digest('hex');
+          const digest = messageDigest({ role, occurredAt, text });
           const old = previous.get(id);
           previous.delete(id);
           if (old === digest) continue;
@@ -210,6 +214,10 @@ export function openMemoryStore(dataRoot, tokenize, workspaceSessions = []) {
         }
         return changed;
       });
+    },
+    sourceDigest(workspaceId, conversationId, messageId) {
+      return db.prepare('SELECT digest FROM memory_sources WHERE workspace_id = ? AND conversation_id = ? AND message_id = ?')
+        .get(workspaceId, conversationId, messageId)?.digest;
     },
     search(workspaceId, eligibleIds, query, limit) {
       const tokens = [...new Set(terms(query).split(' ').filter(Boolean))].slice(0, 60);

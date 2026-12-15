@@ -47,6 +47,26 @@ body[data-ds-dark-theme] .workpai-brand-mark {
   white-space: nowrap;
 }
 
+.workpai-welcome {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 14px;
+  line-height: 1.6;
+
+  & p, & dd { margin: 0; }
+  & dl { display: grid; grid-template-columns: max-content 1fr; gap: 12px 22px; margin: 20px 0; }
+  & dl > div { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; }
+  & dt { font-weight: 550; color: var(--dsw-alias-label-primary); }
+  & [role='alert'] { color: var(--dsw-alias-state-error-primary); margin-top: 12px; }
+  & .workpai-welcome-note { font-size: 13px; }
+  & .workpai-welcome-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+
+  @media (width <= 560px) {
+    & dl { grid-template-columns: 1fr; }
+    & dl > div { gap: 2px; }
+    & .workpai-welcome-actions { flex-wrap: wrap; }
+  }
+}
+
 .workpai-home {
   display: grid;
   flex: 1;
@@ -92,6 +112,11 @@ body[data-ds-dark-theme] .workpai-home-heading h1 {
   display: none;
 }
 
+/* Session creation lives with the project and temporary chat headings. */
+[data-slot='sidebar'] .hHd-Xa_root > .hHd-Xa_newSessionRow {
+  display: none;
+}
+
 /* DSH renders the workspace header and search shortcut separately in its narrow rail. */
 [data-slot='sidebar'] .hHd-Xa_collapsed .hHd-Xa_regionArea {
   display: none;
@@ -107,7 +132,7 @@ html:not([data-platform='darwin'], [data-windows-titlebar]) [data-slot='sidebar'
   --workpai-sidebar-header-height: 60px;
   display: grid;
   grid-template-columns: 56px minmax(0, 1fr);
-  grid-template-rows: var(--workpai-sidebar-header-height) auto auto minmax(0, 1fr) auto;
+  grid-template-rows: var(--workpai-sidebar-header-height) auto minmax(0, 1fr) auto;
   padding: 6px 0;
   reading-flow: grid-rows;
 
@@ -133,7 +158,6 @@ html:not([data-platform='darwin'], [data-windows-titlebar]) [data-slot='sidebar'
     width: 56px;
   }
 
-  & > .hHd-Xa_newSessionRow,
   & > .hHd-Xa_scrollRegion,
   & .hHd-Xa_scrollArea {
     display: contents;
@@ -142,23 +166,13 @@ html:not([data-platform='darwin'], [data-windows-titlebar]) [data-slot='sidebar'
   & .hHd-Xa_scrollArea::before,
   & .hHd-Xa_scrollArea::after,
   & .hHd-Xa_scrollFade,
-  & .hHd-Xa_newSessionLabel,
-  & .hHd-Xa_newSessionShortcut,
   & .hHd-Xa_panelTitle,
   & .hHd-Xa_panelUnpin {
     display: none;
   }
 
-  & .hHd-Xa_newSession {
-    grid-area: 2 / 1;
-  }
-
-  & .hHd-Xa_newSessionContent {
-    width: auto;
-  }
-
   & .hHd-Xa_panelList {
-    grid-area: 3 / 1;
+    grid-area: 2 / 1;
     gap: 12px;
     margin: 0;
   }
@@ -169,7 +183,6 @@ html:not([data-platform='darwin'], [data-windows-titlebar]) [data-slot='sidebar'
     margin-inline: auto;
   }
 
-  & .hHd-Xa_newSession,
   & .hHd-Xa_panelRow,
   & .VOzbGW_trigger {
     box-sizing: border-box;
@@ -187,17 +200,11 @@ html:not([data-platform='darwin'], [data-windows-titlebar]) [data-slot='sidebar'
     cursor: pointer;
   }
 
-  & .hHd-Xa_newSession {
-    margin-block-end: 12px;
-  }
-
-  & .hHd-Xa_newSession:hover,
   & .hHd-Xa_panelRow:hover,
   & .VOzbGW_trigger:hover {
     background: var(--dsw-alias-interactive-bg-hover);
   }
 
-  & .hHd-Xa_newSession svg,
   & .hHd-Xa_panelGlyph svg,
   & .VOzbGW_trigger svg {
     flex: none;
@@ -212,7 +219,7 @@ html:not([data-platform='darwin'], [data-windows-titlebar]) [data-slot='sidebar'
   }
 
   & > .hHd-Xa_footArea {
-    grid-area: 5 / 1;
+    grid-area: 4 / 1;
     align-items: center;
   }
 
@@ -354,8 +361,18 @@ html[data-workpai-titlebar] {
   transform: translateY(-2px) rotate(45deg);
 }
 
-.workpai-workspace-section-toggle[aria-controls='workpai-projects'] {
+.workpai-workspace-section-toggle[aria-controls='workpai-projects'],
+.workpai-chat-section-heading {
   margin-block-start: 10px;
+}
+
+.workpai-chat-section-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline-end: calc(8px + var(--dsh-sidebar-paint-inset));
+
+  & > .workpai-workspace-section-toggle { flex: 1; min-width: 0; }
 }
 
 html:not([data-workpai-titlebar]) [data-slot='sidebar'] .hHd-Xa_collapsed [data-sidebar-toggle]:focus-visible .hHd-Xa_panelIcon {

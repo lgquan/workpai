@@ -5,6 +5,8 @@ export function createMemoryOrganizeStore(db, transaction, tokenize, globalAcces
       finished_at TEXT NOT NULL, recorded_at TEXT NOT NULL, turn_ids TEXT NOT NULL, dependencies TEXT NOT NULL, document TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS memory_segments_timeline ON memory_segments(workspace_id, conversation_id, finished_at);
+    CREATE INDEX IF NOT EXISTS memory_segments_project_details ON memory_segments(workspace_id, finished_at DESC, id)
+      WHERE json_type(document, '$.project') = 'object';
     CREATE TABLE IF NOT EXISTS memory_organizer_batches (
       workspace_id TEXT NOT NULL, conversation_id TEXT NOT NULL, batch_id TEXT NOT NULL, turn_ids TEXT NOT NULL,
       attempt_count INTEGER NOT NULL, status TEXT NOT NULL, next_attempt_at INTEGER,
@@ -35,6 +37,16 @@ export function createMemoryOrganizeStore(db, transaction, tokenize, globalAcces
     JOIN memory_segments s ON s.id = memory_segment_search.segment_id
     WHERE memory_segment_search MATCH ? AND s.workspace_id = ? AND (? IS NULL OR s.conversation_id = ?) AND ${accessible}
     ORDER BY bm25(memory_segment_search), s.finished_at DESC, s.id LIMIT 8`);
+  function searchExpression(query) {
+    const terms = [...new Set(tokenize(query).split(' ').filter(Boolean))].slice(0, 60);
+    return terms.map(term => '"' + term.replaceAll('"', '""') + '"').join(' OR ');
+  }
+  // Standalone workspaces have one visible conversation. Check the timeline index without loading documents.
+  const summarizedSessions = db.prepare(`SELECT c.value AS id FROM json_each(?) c WHERE EXISTS (
+    SELECT 1 FROM memory_segments s WHERE s.workspace_id = c.key AND s.conversation_id = c.value
+      AND NOT EXISTS (SELECT 1 FROM json_each(s.dependencies) d WHERE d.value <> c.value))`);
+  const matchingSessions = db.prepare(`SELECT DISTINCT s.conversation_id AS id FROM memory_segment_search
+    JOIN memory_segments s ON s.id = memory_segment_search.segment_id WHERE memory_segment_search MATCH ?`);
   const globalSearch = db.prepare(`SELECT s.document FROM memory_segment_search
     JOIN memory_segments s ON s.id = memory_segment_search.segment_id
     WHERE memory_segment_search MATCH ? AND s.workspace_id = ? AND ${accessible}
@@ -142,6 +154,18 @@ export function createMemoryOrganizeStore(db, transaction, tokenize, globalAcces
     recent(workspace, limit, conversationId = null) {
       return documents(latest.all(workspace.id, conversationId, conversationId, JSON.stringify(workspace.conversationIds), limit));
     },
+    sessionSummaries(workspace) {
+      // One indexed lookup per session, even when the project spans years of conversations.
+      return documents(db.prepare(`SELECT s.document FROM json_each(?) c JOIN memory_segments s ON s.id IN (
+        SELECT m.id FROM memory_segments m WHERE m.workspace_id = ? AND m.conversation_id = c.value
+        ORDER BY m.finished_at DESC LIMIT 2) WHERE ${accessible}`)
+        .all(JSON.stringify(workspace.conversationIds), workspace.id, JSON.stringify(workspace.conversationIds)));
+    },
+    projectDetails(workspace) {
+      return documents(db.prepare(`SELECT s.document FROM memory_segments s WHERE s.workspace_id = ?
+        AND json_type(s.document, '$.project') = 'object' AND ${accessible}
+        ORDER BY s.finished_at DESC, s.id LIMIT 8`).all(workspace.id, JSON.stringify(workspace.conversationIds)));
+    },
     lastOrganizedAt(workspace, conversationId = null) {
       return lastOrganized.get(workspace.id, conversationId, conversationId, JSON.stringify(workspace.conversationIds))?.date ?? undefined;
     },
@@ -151,11 +175,18 @@ export function createMemoryOrganizeStore(db, transaction, tokenize, globalAcces
       return documents(search.all(terms.map(term => `"${term}"`).join(' OR '), workspace.id,
         conversationId, conversationId, JSON.stringify(workspace.conversationIds)));
     },
+    summarizedSessions(workspaces) {
+      const rows = summarizedSessions.all(JSON.stringify(Object.fromEntries(workspaces)));
+      return new Set(rows.map(row => row.id));
+    },
+    matchingSessions(query) {
+      const expression = searchExpression(query);
+      return new Set(expression ? matchingSessions.all(expression).map(row => row.id) : []);
+    },
     globalSearch(workspace, { query, from, to }, limit) {
-      const terms = [...new Set(tokenize(query).split(' ').filter(Boolean))].slice(0, 60);
-      if (!terms.length) return [];
-      return documents(globalSearch.all(terms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR '),
-        workspace.id, JSON.stringify(workspace.conversationIds), from, to, limit));
+      const expression = searchExpression(query);
+      if (!expression) return [];
+      return documents(globalSearch.all(expression, workspace.id, JSON.stringify(workspace.conversationIds), from, to, limit));
     },
     get(workspaceId, id) {
       const row = findSegment.get(workspaceId, id);
@@ -181,7 +212,9 @@ export function createMemoryOrganizeStore(db, transaction, tokenize, globalAcces
         const result = insertSegment.run(id, workspaceId, conversationId, finishedAt, recordedAt, JSON.stringify(turnIds),
           JSON.stringify(dependencies), JSON.stringify(segment));
         if (!result.changes) return false;
-        const text = [segment.title, segment.summary, ...segment.tags, ...segment.items.flatMap(item => [item.title, item.text])].join('\n');
+        const text = [segment.title, segment.summary, ...segment.tags, segment.project?.purpose,
+          ...(segment.project?.aliases ?? []), ...(segment.project?.technologies ?? []),
+          ...segment.items.flatMap(item => [item.title, item.text])].join('\n');
         insertSearch.run(id, tokenize(text));
         globalAccess?.save(workspaceId, 'segment', id, 1, trace);
         saveSession.run(workspaceId, JSON.stringify(context));

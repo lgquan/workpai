@@ -59,7 +59,7 @@ async function fixture(t, handle, options = {}) {
   }
   t.after(async () => { await dream?.close(); store.close(); await rm(root, { recursive: true, force: true }); });
   return {
-    store, calls, observations, projects, start,
+    store, calls, observations, projects, start, access,
     setIdle(value) { idle = value; },
     setTime(value) { now = value; },
     personal(day, title) {
@@ -72,6 +72,21 @@ async function fixture(t, handle, options = {}) {
     },
   };
 }
+
+test('historical temporary reviews disappear immediately and are retired on the next review pass', async t => {
+  const f = await fixture(t);
+  f.project('temp', '2026-12-07', '临时采购');
+  const dream = await f.start();
+  const list = () => dream.list({ period: 'day', project: true }).reviews;
+  await until(() => list().length === 1);
+  f.access.isStandalone = id => id === 'temp';
+  f.access.globalReviewCatalog = () => [];
+  assert.deepEqual(list(), []);
+  assert.deepEqual(dream.search('采购', { project: true, from: '2026-01-01', to: '2026-12-31' }), []);
+  dream.changed();
+  await until(() => !f.store.reviews.inventory().length);
+  assert.equal(f.calls.length, 1);
+});
 
 test('reviews use local 03:00, catch up dates and keep projects separate from the assistant and each other', async t => {
   const f = await fixture(t);

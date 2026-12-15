@@ -6,11 +6,11 @@ import { createGlobalMemory } from './global/index.mjs';
 export const name = 'memory';
 export const inject = ['workspaceRegistry', 'sessionQuery', 'sessions'];
 
-export function apply(ctx, { dataRoot, tokenize, isProjectSession, readHistory, listTasks, projectNote, runner,
+export function apply(ctx, { dataRoot, tokenize, isProjectSession, readHistory, listTasks, projectNote, isStandalone, runner,
   globalRunner, reviewModelSession, isIdle, validateOrganizerModel, listOrganizerModels, locateSource, diagnostics }) {
   const { workspaceRegistry, sessionQuery, logger } = ctx;
   const memory = createWorkspaceMemory(dataRoot, {
-    workspaceRegistry, sessionQuery, isProjectSession, readHistory, tokenize, shareWorkspace: true,
+    workspaceRegistry, sessionQuery, isProjectSession, readHistory, tokenize, isStandalone, shareWorkspace: true,
     validateOrganizerModel,
     listOrganizerModels,
     organization: {

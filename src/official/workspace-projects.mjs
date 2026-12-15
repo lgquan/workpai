@@ -1,6 +1,7 @@
-import { createHash } from 'node:crypto';
-import { stat } from 'node:fs/promises';
-import { basename, parse } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, rmdir, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, join, parse } from 'node:path';
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain';
 import { realpathNormalize } from '@deepseek-ai/dsh-workspace';
 import { z } from 'zod';
@@ -10,12 +11,14 @@ const inputSchema = z.object({
   title: z.string().trim().max(200).default(''),
   note: z.string().trim().min(1).max(4000),
 });
+const workspaceIdentity = z.object({ path: z.string(), workspaceId: z.string().optional() });
 const projectDomain = defineDomain({
   name: 'workpai_projects',
   version: 1,
-  tables: { notes: domainTable(z.object({
-    path: z.string(), note: inputSchema.shape.note, workspaceId: z.string().optional(),
-  })) },
+  tables: { notes: domainTable(z.union([
+    workspaceIdentity.extend({ note: inputSchema.shape.note }),
+    workspaceIdentity.extend({ kind: z.literal('standalone') }),
+  ])) },
 });
 const keyOf = path => createHash('sha256').update(path).digest('hex');
 const failure = (code, message) => ({ ok: false, error: { code, message, details: {} } });
@@ -27,7 +30,8 @@ function createdWorkspace({ id, path, title, sessionIds, createdAt, updatedAt },
   return success({ workspace: { workspaceId: id, path, title, sessionIds: [...sessionIds], createdAt, updatedAt }, created });
 }
 
-export async function createWorkspaceProjects(ctx, reconcileProjectAssistants = () => {}, reviews) {
+export async function createWorkspaceProjects(ctx, reconcileProjectAssistants = () => {}, reviews,
+  { chatsRoot = join(homedir(), 'WorkPai', 'Chats'), hasHistory = () => true } = {}) {
   const registry = ctx.workspaceRegistry;
   const notes = (await ctx.storageDomain.open(projectDomain)).table('notes');
   let tail = Promise.resolve();
@@ -49,9 +53,19 @@ export async function createWorkspaceProjects(ctx, reconcileProjectAssistants = 
     return result;
   }
 
+  function isStandalone(workspace) {
+    if (!workspace) return false;
+    const record = notes.get(keyOf(workspace.path));
+    return record?.kind === 'standalone' && (!record.workspaceId || record.workspaceId === workspace.id);
+  }
+
+  function standaloneIds() {
+    return registry.list().filter(isStandalone).map(workspace => workspace.id);
+  }
+
   function findNote({ id, path }) {
     const saved = notes.get(keyOf(path));
-    return saved && (!saved.workspaceId || saved.workspaceId === id) ? saved.note : '';
+    return saved?.note && (!saved.workspaceId || saved.workspaceId === id) ? saved.note : '';
   }
 
   async function handleNotes(request) {
@@ -65,7 +79,8 @@ export async function createWorkspaceProjects(ctx, reconcileProjectAssistants = 
         const note = findNote(workspace);
         return note ? [{ workspaceId: workspace.id, note }] : [];
       });
-      return noteResponse({ notes: projects });
+      const ids = standaloneIds();
+      return noteResponse({ notes: projects, ...(ids.length && { standaloneIds: ids }) });
     }
     if (request.method !== 'PUT') return new Response(null, { status: 405, headers: { allow: 'GET, PUT' } });
     if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
@@ -77,7 +92,7 @@ export async function createWorkspaceProjects(ctx, reconcileProjectAssistants = 
     return enqueue(async () => {
       request.signal.throwIfAborted();
       const workspace = registry.get(id);
-      if (!workspace) return noteResponse({ error: '找不到该项目。' }, 404);
+      if (!workspace || isStandalone(workspace)) return noteResponse({ error: '找不到该项目。' }, 404);
       const { path } = workspace;
       try {
         await notes.put(keyOf(path), { path, workspaceId: id, note: parsed.data });
@@ -89,7 +104,39 @@ export async function createWorkspaceProjects(ctx, reconcileProjectAssistants = 
     });
   }
 
+  async function createStandalone(reusableIds = []) {
+    // DSH needs an existing cwd even for an empty composer. Only reuse a client
+    // blank after checking the Worker history and the live registry as well.
+    for (const id of reusableIds) {
+      const workspace = registry.get(id);
+      if (!isStandalone(workspace) || workspace.sessionIds.length > 1) continue;
+      const [session] = workspace.sessionIds;
+      if (session && (registry.archivedSessionIds.includes(session) || hasHistory(session))) continue;
+      const path = await realpathNormalize(workspace.path).catch(() => undefined);
+      if (path === workspace.path && (await stat(path).catch(() => undefined))?.isDirectory()) {
+        return createdWorkspace(workspace, false);
+      }
+    }
+    const now = new Date();
+    const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString();
+    const name = [local.slice(0, 10), local.slice(11, 19).replaceAll(':', ''), randomUUID().slice(0, 8)].join('_');
+    await mkdir(chatsRoot, { recursive: true });
+    const directory = join(chatsRoot, name);
+    await mkdir(directory);
+    try {
+      return await registerWorkspace(await realpathNormalize(directory), name, { kind: 'standalone' });
+    } catch (error) {
+      // Remove only the empty directory created by this failed attempt.
+      await rmdir(directory).catch(() => {});
+      throw error;
+    }
+  }
+
   async function create(input) {
+    if (input?.kind === 'standalone') {
+      const ids = z.array(z.string()).safeParse(input.reusableIds ?? []);
+      return createStandalone(ids.success ? ids.data : []);
+    }
     const parsed = inputSchema.safeParse(input);
     if (!parsed.success) {
       return failure('gateway/bad-request', '请选择项目文件夹并填写备注。备注最多 4000 字，项目名称最多 200 字。');
@@ -118,9 +165,14 @@ export async function createWorkspaceProjects(ctx, reconcileProjectAssistants = 
       return failure('workspace/name-conflict', '这个项目名称已被使用。');
     }
 
-    // Write the note first so a stopped process cannot leave a project without one.
-    // Reconciliation either binds the pending note to the created project or removes it.
-    await notes.put(key, { path: canonical, note });
+    return registerWorkspace(canonical, name, { note });
+  }
+
+  async function registerWorkspace(canonical, name, metadata) {
+    // Persist the type before DSH publishes the new workspace to subscribers.
+    const key = keyOf(canonical);
+    const record = { path: canonical, ...metadata };
+    await notes.put(key, record);
     let workspace;
     try {
       workspace = await registry.create(canonical, name);
@@ -129,7 +181,7 @@ export async function createWorkspaceProjects(ctx, reconcileProjectAssistants = 
       throw error;
     }
     try {
-      await notes.put(key, { path: canonical, note, workspaceId: workspace.id });
+      await notes.put(key, { ...record, workspaceId: workspace.id });
     } catch (error) {
       ctx.logger.warn('Project created with a pending note link: %s', error);
     }
@@ -137,7 +189,71 @@ export async function createWorkspaceProjects(ctx, reconcileProjectAssistants = 
   }
 
   return {
-    note: findNote,
+    note: findNote, isStandalone, standaloneIds,
+    createStandalone() {
+      return enqueue(async () => {
+        const result = await createStandalone();
+        return registry.get(result.value.workspace.workspaceId);
+      });
+    },
+    createDelegatedChat(sessionId, check) {
+      return enqueue(async () => {
+        check();
+        // Retries use the same inbox-derived session ID, including after a restart.
+        const existing = registry.list().find(row => row.sessionIds.includes(sessionId));
+        if (existing) {
+          if (!isStandalone(existing) || existing.sessionIds.length !== 1 || registry.archivedSessionIds.includes(sessionId)) {
+            throw new Error('本次交办的会话已变化，请重新确认。');
+          }
+          return existing;
+        }
+        const result = await createStandalone();
+        const { workspaceId, path } = result.value.workspace;
+        try {
+          check();
+          const created = await ctx.sessionController.create({ workspaceId, sessionId });
+          if (created.sessionId !== sessionId) throw new Error('创建临时会话失败。');
+          return registry.get(workspaceId);
+        } catch (error) {
+          if (registry.get(workspaceId)?.sessionIds.length === 0) {
+            await registry.delete(workspaceId);
+            await notes.delete(keyOf(path));
+            await rmdir(path).catch(() => {});
+          }
+          throw error;
+        }
+      });
+    },
+    createChatSession(workspace, envelope, forward) {
+      // Serialize the check and attachment so overlapping requests cannot turn a
+      // single-chat workspace into a shared one.
+      return enqueue(async () => {
+        const { sessionId } = envelope.payload.args.request;
+        if (workspace.sessionIds.length && (!workspace.sessionIds.includes(sessionId)
+            || registry.archivedSessionIds.includes(sessionId) || hasHistory(sessionId))) {
+          return Response.json({ type: 'server-response', rpcId: envelope.rpcId,
+            result: failure('gateway/bad-request', '请新建临时会话。') });
+        }
+        return forward();
+      });
+    },
+    removeEmptyChat(id) {
+      return enqueue(async () => {
+        const workspace = registry.get(id);
+        if (!isStandalone(workspace) || workspace.sessionIds.length) return;
+        await registry.delete(id);
+        await notes.delete(keyOf(workspace.path));
+        await reconcileProjectAssistants();
+      });
+    },
+    register(input) {
+      return enqueue(async () => {
+        await reconcileNotes();
+        const result = await create(input);
+        if (!result.ok) throw new Error(result.error.message);
+        return registry.get(result.value.workspace.workspaceId);
+      });
+    },
     handle(request, pathname, forward) {
       if (pathname === notesPath) return handleNotes(request);
       if (request.method !== 'POST' || !['/api/workspace/create', '/api/workspace/delete', '/api/workspace/initializeDefault'].includes(pathname)) return;
@@ -151,6 +267,7 @@ export async function createWorkspaceProjects(ctx, reconcileProjectAssistants = 
           request.signal.throwIfAborted();
           if (pathname === '/api/workspace/delete') {
             const id = envelope.payload?.args?.request?.workspaceId;
+            if (isStandalone(registry.get(id))) return reply(failure('gateway/bad-request', '请从会话菜单归档会话。'));
             if (typeof id === 'string' && registry.get(id)) {
               try { await reviews?.stageReviewArchive(id, request.signal); }
               catch (error) {

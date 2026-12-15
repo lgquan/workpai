@@ -9,15 +9,15 @@
   left: 12px;
   bottom: 60px;
   bottom: anchor(top, 48px);
-  margin-bottom: 14px;
-  width: min(282px, calc(100vw - 24px));
+  margin-bottom: 10px;
+  width: min(222px, calc(100vw - 24px));
   box-sizing: border-box;
   display: grid;
   grid-template-columns: 1fr auto;
   align-items: center;
-  gap: 4px 8px;
-  padding: 13px 15px 15px;
-  border-radius: 16px;
+  gap: 6px 8px;
+  padding: 8px 12px 11px;
+  border-radius: 13px;
   border: 1px solid light-dark(#19192217, #ffffff20);
   background: light-dark(#f7f7f9df, #202023df);
   color: light-dark(#202124, #f3f3f5);
@@ -26,13 +26,24 @@
   font-size: 13px;
   -webkit-app-region: no-drag;
 
-  & strong { grid-column: 1 / -1; grid-row: 1; padding-right: 24px; font-size: 14px; font-weight: 550; }
-  & span { grid-column: 1 / -1; opacity: .72; margin-bottom: 10px; font-variant-numeric: tabular-nums; }
+  &:lang(zh) { max-width: 184px; }
+  & > div {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    padding-right: 24px;
+    overflow-wrap: anywhere;
+  }
+  & strong { font-size: 14px; font-weight: 550; }
+  & span { font-size: 12px; opacity: .7; font-variant-numeric: tabular-nums; }
   & button { background: transparent; border: 0; border-radius: 8px; color: inherit; font: inherit; cursor: pointer; }
   & button:hover { background: light-dark(#0000000a, #ffffff10); }
-  & button:first-of-type { grid-area: 1 / 2; justify-self: end; width: 24px; height: 24px; font-size: 17px; opacity: .7; }
+  & button:first-of-type { grid-area: 1 / 2; justify-self: end; margin-right: -5px; width: 24px; height: 24px; font-size: 17px; opacity: .7; }
   & .wp-update-notes { justify-self: start; padding: 6px; margin-left: -6px; }
-  & .wp-update-primary { padding: 7px 13px; background: light-dark(#252529, #f4f4f5); color: light-dark(white, #171719); }
+  & .wp-update-primary { padding: 6px 11px; background: light-dark(#252529, #f4f4f5); color: light-dark(white, #171719); }
   & .wp-update-primary:hover { background: light-dark(#39393c, #dedee1); }
   & .wp-update-primary:disabled { opacity: .6; cursor: wait; }
   @media (prefers-reduced-motion: no-preference) { animation: wh-surface-fade 160ms ease-out; }

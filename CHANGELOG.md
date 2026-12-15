@@ -1,5 +1,21 @@
 # 更新记录
 
+## 0.2.0 for Windows x64
+
+- **Pick up work across projects.** Ask Marina “Which tasks are waiting for me?” or describe a change you remember. She can find the conversation, show its progress and link you back to it.
+- **Hand off a task from your desktop or WeChat.** Ask Marina to create a project, start a conversation or continue in an existing one. She can report the result or tell you when work needs your attention. Keep WorkPai running and online for WeChat. Approve permission requests on the desktop.
+- **Start a temporary chat** with **Ctrl+Alt+N** or the **+** next to **Temporary chats**. Each chat has its own folder, permissions and memory. You can return later, pin it or ask Marina to follow up. Deleting the chat keeps its working files.
+- **Find your way around faster.** Start conversations directly from a project or the temporary chat section. The sidebar now gives titles more room, first launch takes you straight to model setup, and the update prompt takes up less space.
+- Fixed duplicate tasks across conversations in the same project. The project assistant can now check the shared board without changing it.
+
+### 简体中文
+
+- **跨项目找进度。** 问 Marina「哪些任务在等我回复？」或「上次改首页的是哪条会话？」她可以帮你找到相关会话、查看进度，点击回复里的链接就能回到原处。
+- **在桌面或微信上交办工作。** 让 Marina 创建项目、开新会话，或回到原会话继续做。她会跟进交办的任务，在完成或需要你处理时发来消息。使用微信时请保持电脑上的 WorkPai 运行并联网，权限审批仍在桌面完成。
+- **临时会话，随时开工。** 按 **Ctrl+Alt+N** 或点击「临时会话」右侧的加号，即可开始。每条会话都有独立的文件夹、权限和记忆，可以置顶、回来续聊，也可以交给 Marina 跟进。删除会话后，工作文件仍会保留。
+- **常用操作更顺手。** 在项目或临时会话分组旁直接新建会话，侧栏为标题留出更多空间。首次启动可直达模型设置，更新提示卡片也更紧凑。
+- 修复了同一项目中不同会话重复记录任务的问题。项目助手现在可以只读查询共享任务看板。
+
 ## 0.1.8 Windows release
 
 - Marina opens long conversations at the most recent messages. Scroll up to load older turns, or ask Marina to find a past message by date or keyword and check the original wording.

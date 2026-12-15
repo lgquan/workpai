@@ -36,10 +36,14 @@ window.__ModuleLoader__.load({
           panel.append(element);
           return element;
         }
-        const status = item('strong', text('新版本已准备就绪', 'Update ready'));
+        const heading = item('div', '');
+        const status = document.createElement('strong');
+        status.textContent = text('更新已就绪', 'Update ready');
+        const version = document.createElement('span');
+        version.textContent = 'v' + state.latest;
+        heading.append(status, version);
         item('button', '×', dismiss).setAttribute('aria-label', text('稍后', 'Later'));
-        item('span', 'WorkPai ' + state.latest);
-        const notes = item('button', text('查看更新内容', 'Release notes'), () => void channel('open', 'releases'));
+        const notes = item('button', text('更新内容', 'Release notes'), () => void channel('open', 'releases'));
         const restart = item('button', state.quick ? text('立即重启', 'Restart now') : text('立即安装', 'Install now'), async () => {
           restart.disabled = true;
           try {

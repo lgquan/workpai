@@ -1,11 +1,50 @@
-const previewNoticeBody = {
-  zh: '欢迎使用 WorkPai 预览版。你可以和 WorkPai Worker 一起开发项目，向项目助手查阅过往决定，也可以和 Marina 聊天。她的中文名是玛瑞娜，你也可以叫她娜娜。\n\n'
-    + '你正在与 AI 交互。回复可能有误、不完整或过时，请独立核实重要事实后再采信。\n\n'
-    + '首次使用请在「设置 → 模型」添加模型提供商。如有建议，欢迎通过「设置 → 反馈」联系我们。',
-  en: 'Welcome to the WorkPai preview. Build with WorkPai Worker, ask the project assistant about past decisions, or chat with Marina.\n\n'
-    + 'You are interacting with AI. Replies can be inaccurate, incomplete, or out of date. Independently verify important facts before relying on them.\n\n'
-    + 'To get started, add a provider in Settings → Models. You can reach us through Settings → Feedback.',
+const welcomeCopy = {
+  zh: {
+    title: '欢迎使用 WorkPai',
+    intro: '使用 AI 前，请在「设置 → 模型」中添加模型提供商，填入自己的 API 密钥。',
+    entries: [
+      ['临时会话', '点击「临时会话」右侧的新建按钮，直接发文件、提问题。'],
+      ['项目', '添加本地文件夹，在项目里和 AI 一起写文档、改代码、跟进任务。'],
+      ['Marina', '点击左上角的海獭，请她跨项目查进度、跟进任务并汇报结果。'],
+    ],
+    note: '内容由 AI 生成，请仔细甄别。',
+    later: '稍后设置',
+    configure: '配置模型',
+  },
+  en: {
+    title: 'Welcome to WorkPai',
+    intro: 'Add a model provider with your API key. You can change it later in Settings → Models.',
+    entries: [
+      ['Temporary chats', 'Start a new chat from the sidebar to ask a question or share a file.'],
+      ['Projects', 'Add a local folder to work with AI on documents, code and tasks.'],
+      ['Marina', 'Click the otter at the top left to check progress across projects and ask Marina to follow up on a task.'],
+    ],
+    note: 'Please review AI-generated content carefully.',
+    later: 'Set up later',
+    configure: 'Set up a model',
+  },
 };
+
+// Runs inside the models client. The host still owns focus, acknowledgement and dismissal.
+function renderWelcome({ createElement: h, Modal, Button, props, state, finish }) {
+  const { copy, controller, openSection, t } = props;
+  const disabled = state.status === 'saving';
+  async function acknowledge(configure) {
+    if (!await controller.acknowledge()) return;
+    finish();
+    if (configure) openSection('models');
+  }
+  return h(Modal, { title: copy.title, focusTitle: true },
+    h('div', { className: 'workpai-welcome' },
+      h('p', null, copy.intro),
+      h('dl', null, copy.entries.map(([label, description]) =>
+        h('div', { key: label }, h('dt', null, label), h('dd', null, description)))),
+      h('p', { className: 'workpai-welcome-note' }, copy.note),
+      state.error !== null && h('p', { role: 'alert' }, t('welcomeError')),
+      h('div', { className: 'workpai-welcome-actions' },
+        h(Button, { variant: 'ghost', disabled, onClick: () => acknowledge(false) }, copy.later),
+        h(Button, { variant: 'primary', disabled, onClick: () => acknowledge(true) }, copy.configure))));
+}
 
 export function previewNoticeAdapter(bundle) {
   if (!bundle.includes('@deepseek-ai/dsh-client-ui-settings-models/client.js')) return;
@@ -15,12 +54,15 @@ export function previewNoticeAdapter(bundle) {
     const desktopGuard = 'if(!(`dshDesktop`in globalThis))';
     const registration = desktopGuard + 'ctx.slots.inject(`settings.onboarding`,()=>ctx.slots.register({name:`settings.onboarding`,id:`welcome-notice`';
     if (source.split(registration).length !== 2) throw new Error('DSH preview notice registration anchor changed.');
-    const injection = 'const welcomeInjected=()=>({controller:welcomeController,hooks:{welcome:welcomeController.store}';
-    const anchor = `${injection},t});`;
-    if (source.split(anchor).length !== 2) throw new Error('DSH preview notice translation anchor changed.');
-    const translation = 't:(key,...args)=>key===`welcomeBody`?ctx.locale.resolveText('
-      + JSON.stringify(previewNoticeBody) + '):t(key,...args)';
-    return source.replace(anchor, () => `${injection},${translation}});`)
+    const injection = 'const welcomeInjected=()=>({controller:welcomeController,hooks:{welcome:welcomeController.store},t';
+    const start = source.indexOf('const acknowledge=async()=>{if(await controller.acknowledge())finish()}');
+    const end = source.indexOf('}const WELCOME_NOTICE_SETTINGS_NAMESPACE=', start);
+    if (source.split(injection).length !== 2 || start < 0 || end < 0) throw new Error('DSH preview notice render contract changed.');
+    const render = `return (${renderWelcome.toString()})({createElement:react.createElement,Modal:OnboardingModal,`
+      + 'Button:_deepseek_ai_dsh_client_ui_primitives.Button,props,state,finish})';
+    const copy = `${JSON.stringify(welcomeCopy)}[ctx.locale.resolveText({zh:"zh",en:"en"})]`;
+    return (source.slice(0, start) + render + source.slice(end))
+      .replace(injection, () => `${injection},copy:${copy}`)
       .replace(registration, () => registration.replace(desktopGuard, 'if(!globalThis.screenVoiceNative)'));
   };
 }

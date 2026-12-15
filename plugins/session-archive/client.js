@@ -150,7 +150,14 @@ window.__ModuleLoader__.load({
       const [workspaceBySession, projectItems] = useMemo(() => {
         const owners = new Map();
         const items = [{ id: 'all', label: uiText('所有项目', 'All projects') }];
+        const chats = { workspaceId: 'standalone', title: uiText('临时会话', 'Temporary chats') };
+        const ids = window.workPaiWorkspacePins?.getSnapshot().standaloneIds;
+        if (ids?.size) items.push({ id: projectId(chats), label: chats.title });
         for (const item of workspace.items) {
+          if (ids?.has(item.workspaceId)) {
+            for (const id of item.sessionIds) owners.set(id, chats);
+            continue;
+          }
           for (const id of item.sessionIds) owners.set(id, item);
           items.push({ id: projectId(item), label: item.title });
         }

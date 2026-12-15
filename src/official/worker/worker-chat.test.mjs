@@ -246,7 +246,8 @@ test('project continuation targets the last stopped turn once and hands off evid
   await fixture.service.createWorkerSession({ ...scope, id: first, text: 'Implement the landing page',
     fromProjectComposer: true, resolveModel: () => selectedModel });
   await ready.promise;
-  await fixture.service.stopWorker(scope);
+  await assert.rejects(fixture.service.stopProjectRun({ ...scope, runId: randomUUID(), signal: t.signal }));
+  await fixture.service.stopProjectRun({ ...scope, runId: first, signal: t.signal });
   await workerStatus(fixture.request, detail, 'cancelled');
   await fixture.restart();
   assert.equal((await fixture.service.readWorkerSession(scope)).session.resumeTaskId, first);
@@ -416,6 +417,7 @@ test('project activity lookup reads the latest uncancelled direct chat input fro
   await fixture.service.saveSessionWorker('session-main', projectWorkerId, fixture.workspace, { access: 'read-only' }, true);
   assert.equal(fixture.service.hasConversationHistory('session-main'), false);
 
+  assert.equal(fixture.service.projectActivityAt('session-main', fixture.workspace), undefined);
   await fixture.service.runProjectWorker({ conversationId: 'session-main', cwd: fixture.workspace,
     id: randomUUID(), text: '最近活动时间', resolveModel: () => selectedModel });
 
@@ -707,7 +709,10 @@ test('project initialization reviews a scoped patch and rejects changes since it
         if (!question) await delay(10);
       }
       assert.ok(question);
+      assert.equal(fixture.service.projectActivity(fixture.workspace, new Set([conversationId]))[0].phase, 'question');
       assert.equal(question.projectInstructionsPatch, outcomes.length < 2 ? add : update);
+      await assert.rejects(fixture.service.answerUserQuestions({ conversationId, cwd: fixture.workspace, id: question.id,
+        expectedRunId: question.taskId, answers: [{ selected: [decision] }] }), /原会话确认/u);
       await beforeDecision?.();
       await responseJson(await fixture.request('/questions/' + question.id, 'POST', {
         conversationId, answers: [{ selected: [decision] }],
@@ -942,7 +947,10 @@ test('project steering moves only the selected queue row and delivers direct inp
     await fixture.service.updateProjectQueue({ ...scope, itemId: 'user:' + selected,
       action: { kind: 'edit', content: [{ type: 'text', text: 'Edited' }] } });
     await Promise.all([steer(selected), steer(selected)]);
-    await Promise.all([send(direct, 'Third', 'steer'), send(direct, 'Third', 'steer')]);
+    const steerRemote = runId => fixture.service.steerProjectRun({ ...scope, workspaceId: 'work', runId, id: direct,
+      text: 'Third', resolveModel: () => selectedModel });
+    await assert.rejects(steerRemote(waiting), /该轮已变化/u);
+    await Promise.all([steerRemote(first), steerRemote(first)]);
     await sync();
     assert.deepEqual(received, [{ id: selected, text: 'Edited' }, { id: direct, text: 'Third' }]);
     assert.deepEqual(inbox('next-turn'), ['user:' + waiting]);
@@ -1116,6 +1124,10 @@ test('Claude project voice receipts precede execution and stop only the identifi
   await service.createWorkerSession({ ...scope, id: firstId, text: '当前项目任务' });
   const firstSignal = await first.promise;
   assert.deepEqual(await service.readProjectVoiceActivity(scope), { id: firstId, phase: 'running', question: '当前项目任务' });
+  const activity = service.projectActivity(cwd, new Set([scope.conversationId]));
+  assert.equal(activity[0].phase, 'running');
+  assert.equal(activity[0].prompt, undefined);
+  assert.deepEqual(service.projectActivity(cwd, new Set(['session-unused'])), []);
   const reply = service.sendWorkerVoice({ ...scope, id: nextId, text: '补测移动端', onAccepted: admitted.resolve });
   assert.equal(await admitted.promise, true);
   assert.deepEqual(executed.map(run => run.text), ['当前项目任务']);
@@ -1349,6 +1361,8 @@ test('project Worker approvals stay in their conversation and cancellation targe
     if (!approval) await delay(10);
   }
   assert.ok(approval);
+  const phases = () => fixture.service.projectActivity(fixture.workspace, new Set([scope.conversationId])).map(row => row.phase);
+  assert.deepEqual(phases(), ['approval']);
   assert.equal(fixture.service.pendingInteractionCounts(scope.conversationId, fixture.workspace).approvals, 1);
 
   const controller = new AbortController();
@@ -1358,6 +1372,12 @@ test('project Worker approvals stay in their conversation and cancellation targe
     if (view.entries.some(entry => entry.text === '随后核对手机布局' && entry.state === 'queued')) break;
     await delay(10);
   }
+  assert.deepEqual(phases(), ['approval', 'queued']);
+  const [first, second] = fixture.service.projectActivity(fixture.workspace, new Set([scope.conversationId]));
+  const run = id => fixture.service.projectRun(fixture.workspace, scope.conversationId, id);
+  assert.equal(run().runId, second.runId);
+  assert.deepEqual(run(first.runId).approvalIds, [approval.id]);
+  assert.equal(fixture.service.projectRun(fixture.workspace, 'session-other', first.runId), undefined);
   controller.abort();
   assert.equal((await queued).status, 'failed');
   assert.equal(invoked, 1);
@@ -1365,6 +1385,9 @@ test('project Worker approvals stay in their conversation and cancellation targe
     conversationId: 'session-unused', decision: 'allow' }), /当前会话/u);
   await fixture.service.decideFileApproval({ id: approval.id, cwd: fixture.workspace, conversationId: scope.conversationId, decision: 'deny' });
   assert.equal((await active).text, '已拒绝');
+  assert.equal(run(first.runId).reply, '已拒绝');
+  assert.equal(run(second.runId).status, 'cancelled');
+  assert.deepEqual(phases(), []);
   assert.equal(invoked, 1);
 });
 
@@ -3061,4 +3084,48 @@ test('Worker usage ties only matching upstream requests to each Claude result an
   const restored = await responseJson(await request(detail));
   assert.deepEqual(restored.turnMetrics, snapshot.turnMetrics);
   assert.deepEqual(restored.performance, snapshot.performance);
+});
+
+test('Marina delegates once and commits project access only with an admitted message', async t => {
+  const prompts = [];
+  const fixture = await workerFixture(t, async input => {
+    prompts.push(input.prompt);
+    return { text: '已处理', sessionId: randomUUID() };
+  }, { workerOnly: true });
+  const { service, workspace: cwd } = fixture;
+  const access = async () => (await service.snapshot('session-unused', cwd)).projectWorker.access;
+  const input = { id: randomUUID(), workspaceId: 'work', conversationId: 'session-main', cwd, access: 'full-access', text: '  核对首页  ' };
+  await assert.rejects(service.delegateProjectMessage(input), /模型/u);
+  assert.equal(await access(), 'workspace-write');
+  const submit = () => service.delegateProjectMessage({ ...input, model: selectedModel });
+  const replies = await Promise.all([submit(), submit()]);
+  assert.deepEqual(replies.map(item => item.duplicate), [false, true]);
+  assert.equal(await access(), 'full-access');
+  for (let i = 0; i < 100 && !prompts.length; i++) await delay(10);
+  assert.deepEqual(prompts, [input.text]);
+  await assert.rejects(service.delegateProjectMessage({ ...input, id: randomUUID(), model: selectedModel, workspaceId: 'other' }), /项目范围/u);
+});
+
+test('remote answers match the pending question and turn and expire after the first answer', async t => {
+  const fixture = await workerFixture(t, async input => {
+    const reply = await input.requestUserQuestions({ toolUseId: 'layout', questions: [{ header: '布局', question: '选择布局',
+      options: [{ label: '单栏', description: 'A' }, { label: '双栏', description: 'B' }] }] });
+    return { text: reply?.[0]?.selected[0], sessionId: randomUUID() };
+  }, { workerOnly: true });
+  const { service, workspace: cwd } = fixture;
+  const conversationId = 'session-main';
+  const id = randomUUID();
+  const result = service.runProjectWorker({ cwd, conversationId, id, text: '设计布局', resolveModel: () => selectedModel });
+  let question;
+  for (let index = 0; index < 100 && !question; index++) {
+    question = service.projectRun(cwd, conversationId, id)?.questions[0];
+    if (!question) await delay(10);
+  }
+  assert.ok(question);
+  const answer = expectedRunId => service.answerUserQuestions({ cwd, conversationId, id: question.id, expectedRunId,
+    answers: [{ selected: ['双栏'] }] });
+  await assert.rejects(answer(randomUUID()));
+  await answer(id);
+  await assert.rejects(answer(id));
+  assert.equal((await result).text, '双栏');
 });

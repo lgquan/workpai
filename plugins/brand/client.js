@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
     const feedbackRepository = 'lgquan/workpai';
     const feedbackGitHub = `https://github.com/${feedbackRepository}`;
     const expandedSidebar = '.hHd-Xa_root:has([data-sidebar-scrollport])';
-    const railButtons = 'button.hHd-Xa_newSession, .hHd-Xa_panelList button.hHd-Xa_panelRow';
+    const railButtons = '.hHd-Xa_panelList button.hHd-Xa_panelRow';
 
     const projectNotesUrl = '/api/workspace/project-notes';
     const projectNoteUrl = id => `${projectNotesUrl}?workspaceId=${encodeURIComponent(id)}`;
@@ -323,6 +323,7 @@ window.__ModuleLoader__.load({
         const result = await request(sessionId, { method: 'POST',
           headers: { 'content-type': 'application/json', 'x-workpai-chat-branch': '1' }, body: JSON.stringify(input),
         });
+        if (result.standaloneId) window.workPaiWorkspacePins?.registerChat(result.standaloneId);
         if (!lifetime.signal.aborted) ctx.uiWorkspace.openSession(result.sessionId);
         return result.sessionId;
       }
@@ -404,7 +405,9 @@ window.__ModuleLoader__.load({
         void fetch(projectNotesUrl, { signal }).then(async response => {
           if (!response.ok) return;
           const data = await response.json();
-          if (!signal.aborted) notes.set(new Map(data.notes.map(row => [row.workspaceId, row.note])));
+          if (signal.aborted) return;
+          window.workPaiWorkspacePins?.syncChats(data.standaloneIds ?? []);
+          notes.set(new Map(data.notes.map(row => [row.workspaceId, row.note])));
         }).catch(() => {});
       }
 
@@ -485,11 +488,14 @@ window.__ModuleLoader__.load({
       function sectionLabels() {
         return {
           label: ctx.locale.resolveText({ zh: '置顶', en: 'Pinned' }),
+          chatLabel: ctx.locale.resolveText({ zh: '临时会话', en: 'Temporary chat' }),
+          recentLabel: ctx.locale.resolveText({ zh: '临时会话', en: 'Temporary chats' }),
           projectsLabel: ctx.locale.resolveText({ zh: '项目', en: 'Projects' }),
           addProjectLabel: ctx.locale.resolveText({ zh: '添加项目', en: 'Add project' }),
         };
       }
       let snapshot = {
+        standaloneIds: new Set(window.workPaiStandaloneIds), recentExpanded: saved?.recentExpanded !== false,
         ids: new Set(ids), expanded: saved?.expanded !== false, projectsExpanded: saved?.projectsExpanded !== false,
         ...sectionLabels(),
       };
@@ -498,7 +504,7 @@ window.__ModuleLoader__.load({
         snapshot = next;
         try {
           window.localStorage.setItem(storageKey, JSON.stringify({
-            ids: [...next.ids], expanded: next.expanded, projectsExpanded: next.projectsExpanded,
+            ids: [...next.ids], recentExpanded: next.recentExpanded, expanded: next.expanded, projectsExpanded: next.projectsExpanded,
           }));
         } catch {
           // Keep the preference available for this window if storage is unavailable.
@@ -506,14 +512,45 @@ window.__ModuleLoader__.load({
         for (const listener of listeners) listener();
       }
 
+      let creating;
+      async function startChat(options, beforeOpen) {
+        const navigation = ctx.layout.beginNavigation();
+        const { items, archivedSessionIds } = ctx.workspaces.list.getSnapshot();
+        const { byId } = ctx.sessions.list.getSnapshot();
+        const reusableIds = items.filter(row => snapshot.standaloneIds.has(row.workspaceId)
+          && row.sessionIds.every(id => byId[id]?.blank && !archivedSessionIds.includes(id)))
+          .map(row => row.workspaceId);
+        const row = await ctx.workspaces.create({ kind: 'standalone', reusableIds });
+        pins.registerChat(row.workspaceId);
+        if (navigation.aborted) return;
+        pins.setSectionExpanded('recent', true);
+        if (!options || beforeOpen) return ctx.uiWorkspace.openWorkspace(row.workspaceId, beforeOpen);
+        ctx.uiWorkspace.startSession(row.workspaceId, options);
+      }
       const pins = {
+        newChat(options, beforeOpen) {
+          if (creating) return creating;
+          creating = startChat(options, beforeOpen).catch(() => {
+            ctx.contextMenus.notify(uiText('无法新建会话，请检查工作目录。', 'Could not create a chat. Check the workspace folder.'), false);
+          }).finally(() => { creating = undefined; });
+          return creating;
+        },
+        registerChat(id) {
+          if (!snapshot.standaloneIds.has(id)) update({ ...snapshot, standaloneIds: new Set([...snapshot.standaloneIds, id]) });
+        },
+        syncChats(ids) {
+          const standaloneIds = new Set(ids);
+          if (standaloneIds.size !== snapshot.standaloneIds.size || ids.some(id => !snapshot.standaloneIds.has(id))) {
+            update({ ...snapshot, standaloneIds });
+          }
+        },
         getSnapshot: () => snapshot,
         subscribe(listener) {
           listeners.add(listener);
           return () => listeners.delete(listener);
         },
-        setSectionExpanded(pinned, expanded) {
-          const field = pinned ? 'expanded' : 'projectsExpanded';
+        setSectionExpanded(section, expanded) {
+          const field = section === 'pinned' ? 'expanded' : section + 'Expanded';
           if (snapshot[field] !== expanded) update({ ...snapshot, [field]: expanded });
         },
         toggle(workspaceId) {
@@ -894,7 +931,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'layout', 'contextMenus', 'locale', 'workspaces', 'uiWorkspace', 'remote', 'remote.workspaceFiles'],
+      inject: ['slots', 'layout', 'contextMenus', 'locale', 'sessions', 'workspaces', 'uiWorkspace', 'remote', 'remote.workspaceFiles'],
       apply(ctx) {
         uiLocale = ctx.locale;
         if (new URLSearchParams(location.hash.slice(1)).has('screenVoiceNative')) return;
@@ -971,6 +1008,20 @@ window.__ModuleLoader__.load({
             }];
           },
         });
+        const stopChatFolder = ctx.contextMenus.register({
+          id: 'workpai.session.open-folder', target: 'session', order: 250,
+          observe: () => [ctx.locale, ctx.workspaces.list],
+          resolve({ sessionId }) {
+            const row = ctx.workspaces.list.getSnapshot().items.find(item => item.sessionIds.includes(sessionId));
+            if (!desktop?.openWorkspaceFolder || !window.workPaiWorkspacePins.getSnapshot().standaloneIds.has(row?.workspaceId)) return [];
+            return [{
+              id: 'open-folder', label: uiText('在文件夹中打开', 'Open in folder'),
+              icon: { key: 'workpai.workspace.open-folder' },
+              failureLabel: uiText('无法打开会话文件夹。', 'Could not open the chat folder.'),
+              run: () => desktop.openWorkspaceFolder(row.workspaceId),
+            }];
+          },
+        });
         const stopWorktreeConversation = desktop && ctx.contextMenus.register({
           id: 'workpai.workspace.new-worktree-conversation',
           target: 'workspace',
@@ -1039,6 +1090,7 @@ window.__ModuleLoader__.load({
           stopFeedbackIcon();
           stopFeedback();
           stopTitlebar?.();
+          stopChatFolder();
           stopWorkspaceFolder();
           stopWorktreeConversation?.();
           stopChatBranches?.();

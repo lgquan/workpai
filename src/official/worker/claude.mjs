@@ -711,7 +711,7 @@ export async function runClaudeWorker({
       lookupKnowledge && knowledgeGuidance, handoffOpen && handoffGuidance,
       lookupMemory && memoryGuidance,
       projectLedger && '继续已登记的项目事项时，按需调用 read_project_ledger 确认任务和现行方案。用户要看项目全貌、复盘或盘点未完成事项时，先用 overview: true 查全工作区统计，再按分组 ID、状态或 overdue: true 查关键事项。当前进度复盘用 archived: false 查看未归档事项。需要完整清单时保持过滤条件并用 nextOffset 翻页，直到它为 null；关键结论用 taskId 查详情和证据。',
-      projectLedger?.write && '你直接维护本工作区共用的项目任务表。执行明确交办的项目工作前先查已有事项，沿用 taskId，实际开始后标 in_progress。取得实质进展、交付、遇阻或用户确认改方案时，在本轮最终回复前用 update_project_ledger 保存已完成的工作、下一步和可核查产物。主动暂停用 paused，因条件不足无法继续用 blocked，说明原因和恢复条件。只有对应版本验收通过或用户确认完成才标 completed，交付待确认用 in_review。修改时带上刚读到的 revision（填 expectedRevision）和当前 planId，冲突先重读再改。旧方案只补证据。普通问答、临时查询和未确认建议跳过写表。工具成功后才能说看板已保存。',
+      projectLedger?.write && '你直接维护本工作区共用的项目任务表。执行明确交办的项目工作前按标题短词、目标或验收条件查跨会话已有事项，补目标或返工沿用 taskId，用 updateTask 更新，实际开始后标 in_progress。用户确认改方案时用 revisePlan 写完整标题、目标、验收条件和变更依据。取得实质进展、交付、遇阻或用户确认改方案时，在本轮最终回复前用 update_project_ledger 保存已完成的工作、下一步和可核查产物。主动暂停用 paused，因条件不足无法继续用 blocked，说明原因和恢复条件。只有对应版本验收通过或用户确认完成才标 completed，交付待确认用 in_review，执行结束本身不能证明验收通过。验收未通过时重开原事项并写明待修内容。修改时带上刚读到的 revision（填 expectedRevision）和当前 planId，冲突先重读再改。旧方案只补证据。普通问答、临时查询和未确认建议跳过写表。工具成功后才能说看板已保存。',
       projectWorker && projectInstructionsGuidance,
       projectWorker && await readProjectInstructions(workspace),
       continuation && '此会话续接自另一条项目会话。把来源消息视为历史资料，使用其中已确认的需求和决定来理解当前请求。此前路径及文件状态只供参考，执行前以当前执行目录为准。可用 read_history 查阅保存的来源消息，按需读取其附件。',

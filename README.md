@@ -4,11 +4,11 @@
 
 WorkPai is a local-first AI workspace for software projects on Windows. Write and review code with WorkPai Worker, find past decisions with the project assistant, or talk to Marina, your personal assistant, by voice or through WeChat.
 
-**0.1.8 Windows release** · [Download installer](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js 24.9.0 or later for source builds · Requires your own API key
+**Source v0.2.0** · [Download latest Windows release](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js 24.9.0 or later for source builds · Requires your own API key
 
 ## Quick start
 
-This preview runs from source. Open PowerShell in the repository root and run these commands to install the pinned dependencies and start the desktop app.
+Launch WorkPai from the Windows installer, or open PowerShell in the repository root and run these commands to start from source.
 
 ```powershell
 npm ci
@@ -19,7 +19,7 @@ Open **Settings → About** to see the WorkPai version and check for releases. W
 
 ### Connect a model
 
-On a fresh install, the provider list is empty. Check the [supported regions](https://www.anthropic.com/legal/supported-regions) before using Claude Code or the Anthropic API. To configure the API, open **Settings → Models → Add model provider** and choose **Custom model API**.
+On first launch, select **Set up a model** to open the empty provider list. If you choose **Set up later**, you can return through **Settings → Models**. Check the [supported regions](https://www.anthropic.com/legal/supported-regions) before using Claude Code or the Anthropic API. To configure the API, open **Settings → Models → Add model provider** and choose **Custom model API**.
 
 | Field | Example |
 | --- | --- |
@@ -34,7 +34,7 @@ Create the provider and select the model in a project conversation. Your provide
 
 ## Try a change across two conversations
 
-1. Open a project folder that contains a website and start a conversation. Turn on **Project recording** (项目记录) so the Worker can update the shared task board. Enter `/plan` and ask, “Check how the homepage looks in a narrow window. Propose a fix and tell me how to verify it.”
+1. Open a project folder that contains a website and start a conversation. Turn on **Project tracking** (项目记录) so the Worker can update the shared task board. Enter `/plan` and ask, “Check how the homepage looks in a narrow window. Propose a fix and tell me how to verify it.”
 2. Review the plan in the side panel. Request changes (要求修改) or approve the plan (同意执行) to start work. Open the delivered files to check the result. To inspect tool calls, enable **Show trace** (显示轨迹) in Settings and open the **Trace** (轨迹) tab.
 3. Start another conversation in the same project. Open the **Project assistant** (项目助手) and ask, “What did we agree to check on the homepage? Quote the original conversation.”
 
@@ -42,10 +42,12 @@ Create the provider and select the model in a project conversation. Your provide
 
 | What you want to do | Where to start |
 | --- | --- |
+| Start a temporary chat | Press **Ctrl+Alt+N** or use **+** next to **Temporary chats**. Each chat has its own working folder, permissions and memory. |
 | Write and review code | Choose a model for each conversation and set file permissions once per project. Ask WorkPai Worker to propose a change, implement it, and run tests. |
 | Find a past decision | Search **Memory** (记忆) within a conversation or across the project. The project assistant can also look up original messages and tasks. |
 | Track progress | Open **Tasks** (任务) to review progress, next steps, and supporting evidence. You and the Worker can both update the board. |
 | Use tools and reference material | Select **+** in the message box to choose a skill, an MCP connector, or a knowledge base authorized for the project. The skill marketplace installs skills bundled with the source. |
+| Delegate a task | Ask Marina to start or continue a task in a project or temporary chat and report back on the desktop or in WeChat. Specify a configured model if needed. Permission changes apply to the whole project. |
 | Find past conversations | Ask Marina to look up earlier messages by keyword and date or check the original wording of a memory. Scroll up to load older conversations. |
 | Talk to Marina | Click the sea otter in the upper left. Configure a voice service for calls, or link WeChat under **Settings → Bots** (设置 → 机器人). Messages from WeChat appear in the same Marina conversation on your desktop. |
 

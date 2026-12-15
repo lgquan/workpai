@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-export function startHostProcess(dataRoot, credentialCrypto, execPath = process.env.WORKPAI_NODE_PATH || 'node', checkBrowser) {
+export function startHostProcess(dataRoot, credentialCrypto, execPath = process.env.WORKPAI_NODE_PATH || 'node', checkBrowser, notifyProject) {
   const child = fork(fileURLToPath(new URL('./host-process.mjs', import.meta.url)), [dataRoot], {
     execPath,
     execArgv: [],
@@ -32,6 +32,10 @@ export function startHostProcess(dataRoot, credentialCrypto, execPath = process.
   child.on('error', error => fail(new Error(`无法启动 Harness 的 Node.js 进程。${error.message}`)));
   child.on('disconnect', () => fail(new Error('Harness 本地进程已断开。')));
   child.on('message', message => {
+    if (message.type === 'project-followup') {
+      notifyProject?.(message.text);
+      return;
+    }
     if (message.type === 'crypto-request') {
       void handleCredentialRequest(message);
       return;

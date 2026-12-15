@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { openMemoryStore } from './store.mjs';
+import { messageDigest, openMemoryStore } from './store.mjs';
 import { createWorkspaceMemoryScope } from './workspace/index.mjs';
 import { createMemoryOrganizer } from './organize.mjs';
 import { combineEvidence, matchingTurn } from './workspace/global-access.mjs';
@@ -18,6 +18,8 @@ const decision = z.strictObject({
 
 export function createWorkspaceMemory(dataRoot, { tokenize, organization, validateOrganizerModel, listOrganizerModels, shareWorkspace = false, ...dependencies }) {
   const scope = createWorkspaceMemoryScope(dependencies);
+  const isStandalone = id => Boolean(dependencies.isStandalone?.(dependencies.workspaceRegistry.get(id)));
+  const projectIds = () => scope.workspaceIds().filter(id => !isStandalone(id));
   const refreshes = new Map();
   const indexed = new Map();
   const generations = new Map();
@@ -156,6 +158,12 @@ export function createWorkspaceMemory(dataRoot, { tokenize, organization, valida
   function currentGlobalRecord(database, workspaceId, kind, id, revision) {
     const workspace = database && scope.get(workspaceId);
     if (!workspace) return;
+    if (kind === 'message') {
+      const [conversationId, messageId, digest] = JSON.parse(id);
+      if (!digest || !sourceIsAccessible(workspaceId, undefined, conversationId)
+          || database.sourceDigest(workspaceId, conversationId, messageId) !== digest) return;
+      return { references: [{ conversationId, messageId, digest }], grantId: 0 };
+    }
     const record = kind === 'decision' ? database.decisionHistory(workspaceId, id)[0] : database.organize.get(workspaceId, id);
     if (!record || (kind === 'decision' ? record.revision !== revision || record.state !== 'active' : revision !== 1)) return;
     const references = [...record.sourceRefs ?? [], ...(record.items ?? []).flatMap(item => item.sourceRefs ?? [])];
@@ -187,9 +195,14 @@ export function createWorkspaceMemory(dataRoot, { tokenize, organization, valida
           let snapshot;
           try { snapshot = await scope.read(workspaceId, conversationId, signal); }
           catch { signal?.throwIfAborted(); }
-          snapshots.messages.set(conversationId, new Set(snapshot?.entries.map(entry => entry.id)));
+          const required = snapshots.digests?.get(conversationId);
+          snapshots.messages.set(conversationId, new Map(snapshot?.entries.map(entry =>
+            [entry.id, required?.has(entry.id) ? messageDigest(entry) : true])));
         }
-        if (refs.some(ref => !snapshots.messages.get(conversationId).has(ref.messageId))) return;
+        const messages = snapshots.messages.get(conversationId);
+        for (const ref of refs) {
+          if (!messages.has(ref.messageId) || (ref.digest && messages.get(ref.messageId) !== ref.digest)) return;
+        }
       }
     }
     signal?.throwIfAborted();
@@ -259,10 +272,11 @@ export function createWorkspaceMemory(dataRoot, { tokenize, organization, valida
       return references.every(({ workspaceId, kind, id, revision, grantId }) =>
         currentGlobalRecord(database, workspaceId, kind, id, revision)?.grantId === grantId);
     },
+    isStandalone,
     globalReviewCatalog() {
       const database = existingStore();
       if (!database) return [];
-      return scope.workspaceIds().flatMap(workspaceId => {
+      return projectIds().flatMap(workspaceId => {
         const workspace = scope.get(workspaceId);
         if (!workspace) return [];
         const fields = { workspaceId, project: workspace.title };
@@ -276,7 +290,7 @@ export function createWorkspaceMemory(dataRoot, { tokenize, organization, valida
       });
     },
     globalReviewProjects() {
-      return scope.workspaceIds().flatMap(id => {
+      return projectIds().flatMap(id => {
         const workspace = scope.get(id);
         return workspace ? [{ id, title: workspace.title }] : [];
       });
@@ -296,6 +310,15 @@ export function createWorkspaceMemory(dataRoot, { tokenize, organization, valida
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const generation = evidenceGeneration;
         const snapshots = new Map();
+        for (const { workspaceId, kind, id } of references) {
+          if (kind !== 'message') continue;
+          const [conversationId, messageId] = JSON.parse(id);
+          const project = snapshots.get(workspaceId) ?? { turns: new Map(), messages: new Map(), digests: new Map() };
+          const required = project.digests.get(conversationId) ?? new Set();
+          required.add(messageId);
+          project.digests.set(conversationId, required);
+          snapshots.set(workspaceId, project);
+        }
         let verified = true;
         for (const { workspaceId, kind, id, revision, grantId } of references) {
           const project = snapshots.get(workspaceId) ?? { turns: new Map(), messages: new Map() };
@@ -329,6 +352,49 @@ export function createWorkspaceMemory(dataRoot, { tokenize, organization, valida
         && trace.sources.every(source => workspace.conversationIds.includes(source.conversationId))
         && (trace.records ?? []).every(({ kind, id, revision }) => currentEvidence(database, workspaceId, kind, id, revision));
     },
+    // Local candidates only. The router verifies the selected references before exposing any text.
+    summarizedSessions(workspaces) {
+      return existingStore()?.organize.summarizedSessions(workspaces) ?? new Set();
+    },
+    matchingSessions(query) {
+      return existingStore()?.organize.matchingSessions(query) ?? new Set();
+    },
+    discoveryRecords(workspaceId, visible, query) {
+      const database = existingStore();
+      if (!database || !visible.size) return [];
+      const conversationIds = accessibleConversationIds(workspaceId).filter(id => visible.has(id));
+      const workspace = { id: workspaceId, conversationIds };
+      const records = [];
+      function include(kind, record, revision) {
+        const current = currentGlobalRecord(database, workspaceId, kind, record.id, revision);
+        if (!current || !current.sourceSessions.every(id => visible.has(id))) return;
+        records.push({ record, reference: { workspaceId, kind, id: record.id, revision, grantId: current.grantId } });
+      }
+      const segments = database.organize.sessionSummaries(workspace);
+      if (!isStandalone(workspaceId)) segments.push(...database.organize.projectDetails(workspace));
+      if (query) segments.push(...database.organize.globalSearch(workspace, { query, from: '', to: '9999' }, 40));
+      for (const segment of new Map(segments.map(row => [row.id, row])).values()) include('segment', segment, 1);
+      for (const decision of memory.decisions(workspaceId)) include('decision', decision, decision.revision);
+      return records;
+    },
+    async discoveryMessages(workspaceId, ids, query, signal) {
+      const allowed = accessibleConversationIds(workspaceId).filter(id => ids.has(id));
+      const { incomplete } = await memory.refresh(workspaceId, { conversationIds: allowed, signal, onlyChanged: true });
+      signal.throwIfAborted();
+      const database = existingStore();
+      const current = new Set(accessibleConversationIds(workspaceId));
+      const records = [];
+      // Keep one busy chat from crowding out other matches.
+      for (const conversationId of allowed) {
+        if (!database || !current.has(conversationId)) continue;
+        for (const row of database.search(workspaceId, [conversationId], query, 3)) {
+          const digest = database.sourceDigest(workspaceId, conversationId, row.messageId);
+          records.push({ record: row, reference: { workspaceId, kind: 'message', revision: 1, grantId: 0,
+            id: JSON.stringify([conversationId, row.messageId, digest]) } });
+        }
+      }
+      return { records, incomplete: incomplete.length > 0 };
+    },
     async searchGlobal({ query, workspaceId, from = '0000-01-01T00:00:00.000Z', to = '9999-12-31T23:59:59.999Z' },
       signal) {
       const database = existingStore();
@@ -341,7 +407,8 @@ export function createWorkspaceMemory(dataRoot, { tokenize, organization, valida
         const words = new Set(tokenize(text).split(' '));
         return terms.reduce((score, term) => score + Number(words.has(term)), 0);
       };
-      for (const id of workspaceId ? [workspaceId] : scope.workspaceIds()) {
+      if (workspaceId && isStandalone(workspaceId)) return [];
+      for (const id of workspaceId ? [workspaceId] : projectIds()) {
         const workspace = scope.get(id);
         if (!workspace) continue;
         const read = { turns: new Map(), messages: new Map() };
@@ -355,6 +422,7 @@ export function createWorkspaceMemory(dataRoot, { tokenize, organization, valida
           ...decisions.map(record => ({ kind: 'decision', record, revision: record.revision,
             text: record.body, sourceAt: record.recordedAt, startedAt: record.recordedAt })),
         ].map(option => ({ ...option, score: relevance([option.record.title, option.text, ...(option.record.tags ?? []),
+          option.record.project?.purpose, ...(option.record.project?.aliases ?? []), ...(option.record.project?.technologies ?? []),
           ...(option.record.items ?? []).flatMap(item => [item.title, item.text])].join(' ')) }))
           .filter(option => option.score).sort((left, right) => right.score - left.score || right.sourceAt.localeCompare(left.sourceAt));
         let count = 0;

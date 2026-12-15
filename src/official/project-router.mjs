@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { isAbsolute, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BlockAssembler, createToolResultMessage } from '@deepseek-ai/dsh-llm';
+import { z } from 'zod';
+import { ledgerReadSchema } from '../../plugins/project-tasks/schema.mjs';
 import { WorkerError } from './worker/errors.mjs';
 import { messageText, projectHistoryTool, publicEvent, readProjectHistory } from './project-history.mjs';
 import { projectWorkerId } from './worker/service.mjs';
@@ -12,6 +14,11 @@ const mention = /^\s*@项目助手(?=$|[\s\p{P}])/u;
 const childPath = fileURLToPath(new URL('./project-router-process.mjs', import.meta.url));
 const maxRecentSessions = 6;
 const maxMessagesPerSession = 9;
+const projectLedgerTool = {
+  name: 'read_project_ledger',
+  description: '只读查询本项目任务表。overview: true 查在册统计和部分重点项，taskId 查现行方案，或按条件分页查找，每页 8 条。',
+  parameters: z.toJSONSchema(ledgerReadSchema, { io: 'input' }),
+};
 
 export function isProjectRouterMention(content) {
   return mention.test(messageText(content));
@@ -43,7 +50,7 @@ function describeTask(task) {
 }
 
 export function createProjectRouter(ctx, workers, resolveModel, {
-  forkProcess = fork, profilePrompt = () => '', reconcileSessionSummary = () => {},
+  forkProcess = fork, readLedger, profilePrompt = () => '', reconcileSessionSummary = () => {},
 } = {}) {
   const projects = new Map();
   const lifetime = new AbortController();
@@ -185,7 +192,8 @@ export function createProjectRouter(ctx, workers, resolveModel, {
       return getProject(scope).answer({ ...evidence, ...(history?.length && { priorQuestions: history }), ...(voice && { voice: true }) },
         model, requestSignal, (args, signal) => readProjectHistory(sessionQuery, currentScope, conversationId, args, signal,
           { readEvents, listSessions }),
-        { onUsage, onActivity, nicknameContext: profilePrompt() });
+        { onUsage, onActivity, nicknameContext: profilePrompt(),
+          readLedger: readLedger && (args => readLedger(scope.id, currentScope().ids, args)) });
     },
     async close() {
       lifetime.abort();
@@ -231,6 +239,7 @@ function startRouterProcess(forkProcess, llm, release) {
     const { provider, model, reasoningEffort } = operation.model;
     const { signal } = operation.controller;
     const messages = [{ role: 'user', content: [{ type: 'text', text: prompt }] }];
+    const tools = operation.readLedger ? [projectHistoryTool, projectLedgerTool] : [projectHistoryTool];
     const maxReadRounds = 4;
     try {
       for (let round = 0; round <= maxReadRounds; round++) {
@@ -239,7 +248,7 @@ function startRouterProcess(forkProcess, llm, release) {
         const canRead = round < maxReadRounds;
         for await (const chunk of llm.stream({ provider, model, reasoningEffort, system, signal,
           purpose: 'workpai-project-router', maxTokens: 1800, messages: [...messages],
-          ...(canRead && { tools: [projectHistoryTool] }),
+          ...(canRead && { tools }),
         })) {
           signal.throwIfAborted();
           assembler.push(chunk);
@@ -270,12 +279,13 @@ function startRouterProcess(forkProcess, llm, release) {
           let value;
           let isError = false;
           try {
-            if (call.name !== projectHistoryTool.name) throw new WorkerError('项目助手当前只提供公开历史查阅。');
             if (position >= 3) throw new WorkerError('本轮最多查阅三次，请在下一轮继续。');
-            value = await operation.readHistory(args, signal);
+            if (call.name === projectHistoryTool.name) value = await operation.readHistory(args, signal);
+            else if (call.name === projectLedgerTool.name && operation.readLedger) value = await operation.readLedger(args);
+            else throw new WorkerError('项目助手仅支持查阅当前项目的公开资料。');
           } catch (error) {
             signal.throwIfAborted();
-            value = { error: error instanceof WorkerError ? error.message : '无法查阅这段历史，请检查参数后重试。' };
+            value = { error: error instanceof WorkerError ? error.message : '无法查阅项目记录，请检查参数后重试。' };
             isError = true;
           }
           signal.throwIfAborted();
@@ -308,7 +318,7 @@ function startRouterProcess(forkProcess, llm, release) {
   });
 
   return {
-    async answer(evidence, model, signal, readHistory, { onUsage, onActivity, nicknameContext }) {
+    async answer(evidence, model, signal, readHistory, { onUsage, onActivity, nicknameContext, readLedger }) {
       signal.throwIfAborted();
       if (stopping || !child.connected) throw new WorkerError('项目助手进程暂时不可用，请重试。', 503);
       const id = randomUUID();
@@ -318,7 +328,7 @@ function startRouterProcess(forkProcess, llm, release) {
         finish(id, signal.reason);
         send({ type: 'cancel', id });
       };
-      operations.set(id, { ...result, controller, signal, cancel, model, readHistory, onUsage, onActivity, nicknameContext });
+      operations.set(id, { ...result, controller, signal, cancel, model, readHistory, readLedger, onUsage, onActivity, nicknameContext });
       signal.addEventListener('abort', cancel, { once: true });
       send({ type: 'answer', id, evidence });
       return result.promise;

@@ -553,6 +553,18 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     }
   }
 
+  // The sidebar and Marina share input times. Never retain the underlying chat records here.
+  const activityTimes = new Map();
+  function invalidateActivity(changes) {
+    for (const entry of changes.values()) {
+      if (!entry) {
+        activityTimes.clear();
+        return;
+      }
+      activityTimes.delete(entry.task.conversationId);
+    }
+  }
+
   function transaction(change, committed, prepareBackgroundSave) {
     const operation = writeTail.then(async () => {
       const draft = { ...structuredClone(settings), tasks: store.editTasks() };
@@ -564,6 +576,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         // Running work may already have reached Claude when a disk write fails.
         // Keep its identity in memory and let subsequent writes persist that state.
         store.stage(changes);
+        invalidateActivity(changes);
         settings = nextSettings;
         state = { ...settings, tasks: store.tasks };
         start();
@@ -573,6 +586,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       }
       if (beforeSave) await beforeSave(draft);
       store.commit(nextSettings, changes);
+      invalidateActivity(changes);
       settings = nextSettings;
       state = { ...settings, tasks: store.tasks };
       committed?.(value);
@@ -2321,6 +2335,49 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     return details;
   }
 
+  function projectPhase(record) {
+    const runtime = running.get(record.id);
+    let phase = record.status;
+    if (runtime?.controller.signal.aborted) phase = 'stopping';
+    else if (runtime?.execution?.stage === 'waiting-workspace-write') phase = 'waiting-workspace-write';
+    else if (liveInteractions(record, approvalCollection).length) phase = 'approval';
+    else if (liveInteractions(record, questionCollection).length) phase = 'question';
+    else if (record.activity?.some(activity => activity.state === 'running')) phase = 'tool';
+    else if (['waiting-model', 'receiving-model', 'receiving-reasoning', 'receiving-text', 'receiving-tool', 'retrying-model'].includes(runtime?.execution?.stage)) phase = 'model';
+    return phase;
+  }
+
+  function projectRunSummary(task) {
+    const runtime = running.get(task.id);
+    const pending = pendingStatuses.has(task.status);
+    return { conversationId: task.conversationId, runId: task.id, title: task.projectTaskTitle || task.title,
+      status: task.status, phase: pending ? projectPhase(task) : task.status,
+      stage: pending ? runtime?.execution?.stage : undefined, createdAt: task.createdAt,
+      updatedAt: pending && runtime?.lastActivityAt || task.updatedAt };
+  }
+
+  // Look up a specific turn even after the next queued message has started.
+  function projectRun(cwd, conversationId, runId) {
+    requireUnarchived(conversationId);
+    const scope = { conversationId, workerId: projectWorkerId, workspace: cwd };
+    const task = runId ? state.tasks.get(runId) : state.tasks.latest(scope);
+    if (!task || task.workerId !== projectWorkerId || task.conversationId !== conversationId
+        || relative(task.workspace, cwd) !== '') return;
+    return { ...projectRunSummary(task), resumable: projectResumeId(state, task) === task.id,
+      ...(task.status === 'completed' && { reply: task.result?.slice(0, 3000) }),
+      ...(task.status === 'failed' && { error: task.error?.slice(0, 500) }),
+      questions: liveQuestions(task).map(({ id, questions, projectInstructionsPatch }) => ({ id, questions,
+        requiresDesktop: Boolean(projectInstructionsPatch) })),
+      approvalIds: liveInteractions(task, approvalCollection).map(entry => entry.id) };
+  }
+
+  // Direct project turns can be untracked. Read only pending rows, including their live interactions.
+  function projectActivity(cwd, conversationIds) {
+    return state.tasks.select({ workspace: cwd, workerId: projectWorkerId, statuses: [...pendingStatuses] })
+      .filter(task => conversationIds.has(task.conversationId) && relative(task.workspace, cwd) === '')
+      .map(projectRunSummary);
+  }
+
   function listTasks(conversationId, cwd) {
     return state.tasks.select({ conversationId, workspace: cwd }).filter(task => trackedTask(task) && (conversationId === undefined || task.conversationId === conversationId)
       && (cwd === undefined || (isAbsolute(cwd) && relative(task.workspace, cwd) === '')))
@@ -2569,7 +2626,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     browserTargets.delete(input.id);
   }
 
-  async function submitWorkerMessage({ conversationId, workerId, cwd, id, input, resolveModel, signal, liveVoice = false, enterPlan, planDecision, accessLimit, mode }) {
+  async function submitWorkerMessage({ conversationId, workerId, cwd, id, input, resolveModel, signal, liveVoice = false, enterPlan, planDecision, accessLimit, mode, delegation }) {
     const hasAttachments = Boolean(input.imageAttachments?.length || input.fileAttachments?.length);
     const earlyAdmission = liveVoice && workerOnly && workerId === projectWorkerId && !input.manualCompact && !planState(state, conversationId)
       ? Promise.withResolvers() : undefined;
@@ -2583,6 +2640,10 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       if (previous) {
         if (!sameWorkerInput(previous, input)) {
           throw new WorkerError('消息标识已被使用。', 409);
+        }
+        if (delegation?.steerRunId) {
+          const owner = records.find(row => row.chatInputs?.includes(previous));
+          if (owner.id !== delegation.steerRunId) throw new WorkerError('这条补充已用于其他执行。', 409);
         }
         return { records, worker, duplicate: true };
       }
@@ -2605,6 +2666,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         };
         if (workerId === projectWorkerId && mode === 'steer' && !enterPlan) {
           const active = steerProjectInput(draft, records, record);
+          if (delegation?.steerRunId && active?.id !== delegation.steerRunId) throw new WorkerError('该轮已变化或暂时无法插话，请重新检查进度。', 409);
           if (active) {
             appendTo = active.id;
             return { records, worker, queuedBehindWork: false };
@@ -2618,6 +2680,16 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       const task = workerFocus(records);
       if (input.resumeFrom && (projectResumeId(draft, task) !== input.resumeFrom || records.some(row => pendingStatuses.has(row.status)))) {
         throw new WorkerError('会话进度已更新，请查看最新消息。', 409);
+      }
+      if (delegation) {
+        const project = projectWorkerWorkspace(workspace);
+        requireUnarchived(conversationId);
+        if (workerId !== projectWorkerId || !project || project.id !== delegation.workspaceId
+            || !workspaceRegistry.get(project.id)?.sessionIds.includes(conversationId)) throw new WorkerError('项目范围已变化。', 409);
+        if (delegation.access) {
+          if (!workerAccessModes.includes(delegation.access)) throw new WorkerError('无效的项目权限。');
+          draft.projectPermissions[project.id] = delegation.access;
+        }
       }
       const override = workerOverride(draft, conversationId, workerId);
       const effective = sessionWorker(worker, override);
@@ -2652,7 +2724,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       }
       if (workerId === projectWorkerId || task?.projectExecutionId || task?.projectPlanning || task?.transferredToTaskId || hasAttachments || input.manualCompact
           || task?.chatInputs?.some(message => message.id === task.attemptInputId && message.manualCompact)) {
-        const selection = effective.model ?? await resolveModel?.(conversationId);
+        const selection = delegation?.model ?? effective.model ?? await resolveModel?.(conversationId);
         if (resolveModel && !selection && override?.model === null) throw new WorkerError('请先为当前会话选择模型。');
         const model = selection ? await models.select(selection) : task?.model;
         if (!model) throw new WorkerError('请为会话选择已配置的模型。');
@@ -2699,6 +2771,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       signal?.throwIfAborted();
       return createDirect(model, effective, selection);
     }, () => {
+      if (delegation?.access) stopRevokedAccess();
       if (appendTo) deliverAdditionalInput(appendTo, input);
     }, earlyAdmission && ((_draft, value) => {
       if (value.queuedBehindWork !== false || input.planModeId || signal?.aborted || closed) return;
@@ -3040,12 +3113,13 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       });
       return { decision };
     },
-    async answerUserQuestions({ id, conversationId, cwd, answers, cancel, signal }) {
+    async answerUserQuestions({ id, conversationId, cwd, answers, cancel, signal, expectedRunId }) {
       const workspace = await usableWorkspace(cwd);
       await transaction(draft => {
         requireOpen();
         signal?.throwIfAborted();
         const { task, entry, live } = getPendingInteraction(draft, questionCollection, id, conversationId, workspace, '会话提问');
+        if (expectedRunId && (task.id !== expectedRunId || entry.projectInstructionsPatch)) throw new WorkerError('请在原会话确认该问题。', 409);
         const normalized = cancel ? undefined : normalizeWorkerAnswers(answers, entry.questions);
         if (!cancel && !normalized) throw new WorkerError('请核对每道题的选项和答案。');
         Object.assign(entry, { status: cancel ? 'cancelled' : 'answered', decidedAt: new Date().toISOString(),
@@ -3078,6 +3152,11 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       return () => workerListeners.delete(listener);
     },
     hasPendingTasks: () => running.size > 0 || state.tasks.select({ statuses: [...pendingStatuses] }).length > 0,
+    projectActivity, projectRun,
+    pendingProjectRuns() {
+      return state.tasks.select({ workerId: projectWorkerId, statuses: [...pendingStatuses] })
+        .map(task => ({ ...projectRunSummary(task), directory: task.workspace }));
+    },
     projectWorkerRunning: conversationId => state.tasks.select({ conversationId, workerId: projectWorkerId, statuses: [...pendingStatuses] }).length > 0,
     hasConversationHistory: id => conversationHasRecords(id, false),
     projectExecution(conversationId, cwd) {
@@ -3210,6 +3289,8 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       return records.length ? [workerSession(records, worker, conversationId, readOnly)] : [];
     },
     projectActivityAt(conversationId, cwd) {
+      const cached = activityTimes.get(conversationId);
+      if (cached && cached.cwd === cwd) return cached.at;
       const records = workerRecords(state, conversationId, projectWorkerId, cwd);
       let latest = Number.NEGATIVE_INFINITY;
       for (const task of records) {
@@ -3220,7 +3301,9 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           if (Number.isFinite(at)) latest = Math.max(latest, at);
         }
       }
-      return Number.isFinite(latest) ? latest : undefined;
+      const at = Number.isFinite(latest) ? latest : undefined;
+      activityTimes.set(conversationId, { cwd, at });
+      return at;
     },
     async snapshotProjectConversation(conversationId, cwd, signal, messageId) {
       const { workspace, records } = await workerScope(state, conversationId, projectWorkerId, cwd);
@@ -3279,6 +3362,28 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         ...(review && { planReview: { id: review.id, markdown: planMarkdown(review.markdown),
           ...(callId && { callId }) } }),
         ...(activeRequests?.length && { activeRequests }) };
+    },
+    async steerProjectRun({ conversationId, cwd, workspaceId, runId, resolveModel, signal, ...message }) {
+      const input = workerInput({ ...message, fromProjectComposer: true }, true);
+      if (input.manualCompact || input.imageAttachments || input.fileAttachments) throw new WorkerError('插话仅支持文字。');
+      const { duplicate } = await submitWorkerMessage({ conversationId, workerId: projectWorkerId, cwd, input,
+        mode: 'steer', resolveModel, signal, delegation: { workspaceId, steerRunId: runId } });
+      return { duplicate: Boolean(duplicate), runId };
+    },
+    async stopProjectRun({ conversationId, cwd, runId, signal }) {
+      const workspace = await usableWorkspace(cwd);
+      requireUnarchived(conversationId);
+      signal.throwIfAborted();
+      const task = state.tasks.get(runId);
+      if (task?.workerId !== projectWorkerId || task.conversationId !== conversationId || relative(task.workspace, workspace)
+          || !pendingStatuses.has(task.status)) throw new WorkerError('该轮已经结束或已变化。', 409);
+      await stopWorkerTask(task);
+    },
+    async delegateProjectMessage({ conversationId, cwd, workspaceId, access, model, resolveModel, signal, ...message }) {
+      const input = workerInput({ ...message, fromProjectComposer: true }, true);
+      const { duplicate } = await submitWorkerMessage({ conversationId, workerId: projectWorkerId, cwd, input,
+        resolveModel, signal, delegation: { workspaceId, access, model } });
+      return { duplicate: Boolean(duplicate), runId: input.id, access: projectAccess(state, registeredWorkspace(cwd)) };
     },
     async createWorkerSession({ conversationId, workerId, cwd, id, text, imageAttachments, fileAttachments,
       fromProjectComposer, resolveModel, signal, accessLimit, mode, resumeFrom, resumeLanguage }) {
@@ -3341,15 +3446,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       requireUnarchived(conversationId);
       const record = workerFocus(workerRecords(state, conversationId, projectWorkerId, workspace));
       if (!record || !pendingStatuses.has(record.status)) return;
-      const runtime = running.get(record.id);
-      let phase = record.status;
-      if (runtime?.controller.signal.aborted) phase = 'stopping';
-      else if (runtime?.execution?.stage === 'waiting-workspace-write') phase = 'waiting-workspace-write';
-      else if (liveInteractions(record, approvalCollection).length) phase = 'approval';
-      else if (liveInteractions(record, questionCollection).length) phase = 'question';
-      else if (record.activity?.some(activity => activity.state === 'running')) phase = 'tool';
-      else if (['waiting-model', 'receiving-model', 'retrying-model'].includes(runtime?.execution?.stage)) phase = 'model';
-      return { id: record.id, phase, question: record.prompt.slice(0, 600) };
+      return { id: record.id, phase: projectPhase(record), question: record.prompt.slice(0, 600) };
     },
     async stopProjectVoiceTask({ conversationId, cwd, taskId, signal }) {
       const workspace = await usableWorkspace(cwd);

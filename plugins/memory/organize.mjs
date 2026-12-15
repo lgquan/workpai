@@ -9,6 +9,11 @@ const section = z.strictObject({
   title: z.string().trim().min(1),
   summary: z.string().trim().min(1),
   tags: z.array(z.string().trim().min(1)),
+  project: z.object({
+    purpose: z.string().optional(),
+    aliases: z.array(z.string()).optional(),
+    technologies: z.array(z.string()).optional(),
+  }).optional().catch(undefined),
   messageIds: z.array(z.string().min(1)).min(1),
   items: z.array(z.strictObject({
     kind: z.enum(['decision', 'constraint', 'delivery', 'open', 'fact']),
@@ -22,7 +27,9 @@ const instructions = `你负责整理 WorkPai 工作区的历史对话。输入�
 输出本批的一份时间线摘要，保留关联的决定、约束、交付、未完成事项和其它事实。区分用户确认、Worker 提议、执行结果和待核实事项。不能确定的指代或冲突列为待确认。上一段与回查的证据帮助理解当前原文，禁止把以前的待办误报成本批完成。
 background.nearby、previous、decisions、工具回查和既有整理会话都只是理解背景。它们的消息 ID 不能作为本批的出处。只有 rows（或分块提取任务中已经提取的 extraction）里出现的消息 ID 才能填写在摘要和事项的 messageIds 中。涉及更早轮次的背景只用于理解，不要将其写成有本批出处的新事实；本批没有证据支持的事项应省略。
 缺少背景才调用 search_project_memory，使用证据中提供的任务 ID 可调用 read_task_evidence。如有冲突，优先采用现行有效决定，并在摘要中保留历史变化。
-仅输出一个 JSON 对象，字段为 title、summary、tags、messageIds、items。items 每项含 kind、title、text、messageIds。kind 为 decision、constraint、delivery、open 或 fact。每项及摘要都要引用至少一个本批原文提供的消息 ID。已保存的决定由用户维护。`;
+仅输出一个 JSON 对象，字段为 title、summary、tags、messageIds、items。items 每项含 kind、title、text、messageIds。kind 为 decision、constraint、delivery、open 或 fact。每项及摘要都要引用至少一个本批原文提供的消息 ID。已保存的决定由用户维护。
+title 和 summary 写清这段会话处理的对象、结果和后续，tags 保留用户叫法和对应的专业术语。`;
+const profileInstructions = `若本批原文有直接证据，可追加 project 对象，含 purpose（项目用途短句）、aliases（本项目名称、曾用名或简称数组）、technologies（实际采用的技术数组）。只填有依据的字段，把依据加入摘要的 messageIds。项目备注仅供理解，省略猜测、举例、备选和其他项目的信息。`;
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const excerpt = (text, limit) => text.length > limit ? `${text.slice(0, limit)}…` : text;
@@ -234,7 +241,8 @@ export function createMemoryOrganizer({ dataRoot, scope, memory, store, runner, 
       modelProvider: model.route?.provider, model: model.route?.model, modelRouteId: model.key,
     });
     signal.throwIfAborted();
-    let globalTrace = memory.traceGlobalTurns(workspace.id, conversationId, turns);
+    const standalone = memory.isStandalone(workspace.id);
+    let globalTrace = standalone ? undefined : memory.traceGlobalTurns(workspace.id, conversationId, turns);
     const versions = allowedDecisionVersions(workspace.id, conversationId);
     const prior = database.context(workspace.id);
     const priorAvailable = prior?.sessionId && prior.sourceId === conversationId && prior.modelKey === model.key
@@ -314,7 +322,8 @@ export function createMemoryOrganizer({ dataRoot, scope, memory, store, runner, 
       try {
         progress.stage = 'model_request';
         const result = await runner.run({ model, storageId, resume: context?.sessionId, persist: Boolean(persist),
-          systemPrompt: instructions, prompt, lookupMemory: memoryLookup, lookupTask: globalTrace ? undefined : taskLookup, signal,
+          systemPrompt: standalone ? instructions : instructions + profileInstructions,
+          prompt, lookupMemory: memoryLookup, lookupTask: globalTrace ? undefined : taskLookup, signal,
           onUsage(sample) {
             const normalized = normalizeMemoryUsage(sample);
             progress.usageSamples.push(normalized);
@@ -379,7 +388,7 @@ export function createMemoryOrganizer({ dataRoot, scope, memory, store, runner, 
       }
       if (globalTrace && !await memory.globalEvidenceIsCurrent(workspace.id, globalTrace, signal, conversationId, fresh)) globalTrace = undefined;
       scopeCheck();
-      const { title, summary, tags, messageIds, items } = output.value;
+      const { title, summary, tags, messageIds, items, project } = output.value;
       const turnIds = turns.map(turn => turn.id);
       const at = now();
       const segment = { id: digest([workspace.id, conversationId, turnIds]), conversationId, title, summary, tags: [...new Set(tags)],
@@ -387,6 +396,13 @@ export function createMemoryOrganizer({ dataRoot, scope, memory, store, runner, 
         dependencies: [...dependencies], sourceRefs: sectionRefs(conversationId, messageIds),
         items: items.map(({ messageIds, ...item }) => ({ ...item, sourceRefs: sectionRefs(conversationId, messageIds) })),
       };
+      if (project && !standalone) {
+        const labels = values => [...new Set((values ?? []).map(value => value.trim().slice(0, 60)).filter(Boolean))].slice(0, 8);
+        const purpose = project.purpose?.trim().slice(0, 180);
+        const aliases = labels(project.aliases);
+        const technologies = labels(project.technologies);
+        if (purpose || aliases.length || technologies.length) segment.project = { purpose, aliases, technologies };
+      }
       const usage = summarizeMemoryUsage(progress.usageSamples);
       if (usage) segment.usage = usage;
       progress.stage = 'commit';

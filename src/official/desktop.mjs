@@ -2,7 +2,7 @@ import { createShellTray, shellIcon } from './shell-icons.mjs';
 import { desktopSettings } from './desktop-settings.mjs';
 import { sources } from './updates.mjs';
 import { isMetered, restartWithUpdate } from './application-update.mjs';
-import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, protocol, safeStorage, screen, session, shell } from 'electron';
+import { app, Notification, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, protocol, safeStorage, screen, session, shell } from 'electron';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { readFile, stat, writeFile, rm } from 'node:fs/promises';
@@ -636,6 +636,11 @@ async function start() {
       if (!request.control) return checkBrowser(request, signal);
       if (!browserControl) throw new Error('右侧浏览器当前不可用。');
       return browserControl.handle(request.control, signal, confirmAction);
+    }, text => {
+      if (!Notification.isSupported()) return;
+      const notice = new Notification({ title: 'WorkPai · Marina', body: text.slice(0, 240) });
+      notice.on('click', showWindow);
+      notice.show();
     });
     const keyFile = join(app.getAppPath(), 'update-public.pem');
     const key = app.isPackaged && existsSync(keyFile) ? await readFile(keyFile, 'utf8') : undefined;

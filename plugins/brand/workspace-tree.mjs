@@ -8,6 +8,35 @@ const projectDialog = readFileSync(new URL('./project-dialog.js', import.meta.ur
 // has no row-layout slot. Adapt the published tree without replacing its rows
 // or writing into node_modules. Recheck these anchors when upgrading DSH.
 const changes = [
+  [
+    'const workspaces=workspaceSnapshot.items;',
+    `const { standaloneIds } = react.useSyncExternalStore(subscribeWorkspacePins, readWorkspacePins);
+    const workspaces = react.useMemo(() => workspaceSnapshot.items.filter(row => !standaloneIds.has(row.workspaceId)),
+      [workspaceSnapshot.items, standaloneIds]);`,
+  ],
+  [
+    'storedWorkspaces.map(workspace=>({...workspace,title:workspaceDisplayTitle(workspace.title,defaultWorkspaceName)})),[storedWorkspaces,defaultWorkspaceName]',
+    `storedWorkspaces.map(workspace => ({ ...workspace, title: workspacePins.standaloneIds.has(workspace.workspaceId)
+        ? workspacePins.chatLabel : workspaceDisplayTitle(workspace.title, defaultWorkspaceName) })),
+      [storedWorkspaces, defaultWorkspaceName, workspacePins.standaloneIds, workspacePins.chatLabel]`,
+  ],
+  [
+    'workspace?.workspaceId??recentWorkspace(workspaces.items,sessions.byId)',
+    'workspace?.workspaceId ?? recentWorkspace(workspaces.items.filter(row => !readWorkspacePins().standaloneIds.has(row.workspaceId)), sessions.byId)',
+  ],
+  [
+    'startSession(workspaceId,options){const{agentPreset,...draft}=',
+    `startSession(workspaceId,options){
+      if (workspaceId === undefined && window.workPaiWorkspacePins) {
+        window.workPaiWorkspacePins.newChat(options);
+        return;
+      }
+      const{agentPreset,...draft}=`,
+  ],
+  [
+    'function SessionTree({list,useSessionStatus,startSession,open,workspaces,',
+    'function SessionTree({list,useSessionStatus,startSession,open,workspaces:allWorkspaces,',
+  ],
   ['将把“{name}”从工作区列表中移除。文件夹与会话记录会保留，其会话将显示在“未分组”下。',
     '将移除“{name}”，并删除项目助手的对话记录。项目文件夹和项目会话记录会保留，仍可搜索到这些会话。'],
   ['This removes “{name}” from the workspace list. The folder and session logs will be kept. Its sessions will appear under Ungrouped.',
@@ -128,17 +157,26 @@ const changes = [
   ],
   [
     'onSessionRevealed,shortcuts}){const panelActive=',
-    `onSessionRevealed,shortcuts,workspacePins}){
+    `onSessionRevealed,shortcuts,workspacePins,orderedFlatSessionIds}){
       const { ids: pinnedIds, expanded: pinsExpanded, label: pinnedLabel, projectsExpanded, projectsLabel } = workspacePins;
+      const { standaloneIds, recentExpanded, recentLabel } = workspacePins;
+      const workspaces = react.useMemo(() => allWorkspaces.filter(row => !standaloneIds.has(row.workspaceId)),
+        [allWorkspaces, standaloneIds]);
       const panelActive=`,
   ],
   [
     'const[storedWatermarks,setStoredWatermarks]',
-    `react.useEffect(() => {
-      if (revealGroup !== undefined) {
-        window.workPaiWorkspacePins?.setSectionExpanded(pinnedIds.has(revealGroup), true);
+    `const standalone = react.useMemo(() => {
+      const ids = new Set(allWorkspaces.filter(row => standaloneIds.has(row.workspaceId)).flatMap(row => row.sessionIds));
+      return deriveFlat(list, orderedFlatSessionIds.filter(id => ids.has(id)), rowState, statuses);
+    }, [allWorkspaces, standaloneIds, orderedFlatSessionIds, list, rowState, statuses]);
+    const revealChat = revealSessionId && standalone.find(node => node.id === revealSessionId);
+    react.useEffect(() => {
+      if (revealChat) window.workPaiWorkspacePins?.setSectionExpanded(revealChat.pinned ? 'pinned' : 'recent', true);
+      else if (revealGroup) {
+        window.workPaiWorkspacePins?.setSectionExpanded(pinnedIds.has(revealGroup) ? 'pinned' : 'projects', true);
       }
-    }, [pinnedIds, revealGroup]);
+    }, [pinnedIds, revealGroup, revealChat]);
     const[storedWatermarks,setStoredWatermarks]`,
   ],
   [
@@ -170,20 +208,78 @@ const changes = [
     'const workspaceDropAtListStart = false;',
   ],
   [
+    'async pinSession(sessionId){await this.workspaces.pinSession(sessionId);',
+    `async pinSession(sessionId){await this.workspaces.pinSession(sessionId);
+      revealStandaloneSection(this.workspaces, sessionId, 'pinned');`,
+  ],
+  [
+    'async unpinSession(sessionId){await this.workspaces.unpinSession(sessionId)}',
+    `async unpinSession(sessionId){await this.workspaces.unpinSession(sessionId);
+      revealStandaloneSection(this.workspaces, sessionId, 'recent');}`,
+  ],
+  [
+    'const rowKeys=groups.length===0?[`empty`]:[];',
+    "const rowKeys = groups.length === 0 && standalone.length === 0 && rowState.archivedFilter === 'only' ? ['empty'] : [];",
+  ],
+  // Each temporary chat owns a workspace. Use the native flat order across them,
+  // keeping other sessions in that order and project-specific orders independent.
+  [
+    'const group=groups.find(candidate=>candidate.key===activeDrag.accountKey);',
+    `if (activeDrag.accountKey === FLAT_SESSION_ORDER_KEY) {
+      const order = sessionDragOrder(orderedFlatSessionIds, standalone, activeDrag, over);
+      if (order !== undefined) setSessionOrder(activeDrag.accountKey, order);
+      return;
+    }
+    const group=groups.find(candidate=>candidate.key===activeDrag.accountKey);`,
+  ],
+  // Share the native drag handlers, including blank-row and pinned-row rules.
+  [
+    /(const renderGroup=\(group,depth\)=>\{[\s\S]*?sessions\.map\(node=>\{)(const sameGroupDrag=[\s\S]*?;)(?=return\(0,react_jsx_runtime\.jsx\)\(SessionNodeItem,)/u,
+    (_, renderGroup, handlers) => `function sessionRowDrag(node, accountKey) {
+      ${handlers.replaceAll('group.key', 'accountKey')}
+      return dragProps;
+    }
+    ${renderGroup}const dragProps = sessionRowDrag(node, group.key);`,
+  ],
+  [
     'const groupRows=rootGroups.map(group=>renderGroup(group,0));',
     `const pinnedGroups = rootGroups.filter(group => pinnedIds.has(group.workspaceId));
     const regularGroups = rootGroups.filter(group => !pinnedIds.has(group.workspaceId));
+    function renderChat(node) {
+      const expanded = node.pinned ? pinsExpanded : recentExpanded;
+      rowKeys.push('session:' + node.id);
+      return react.createElement(SessionNodeItem, {
+        key: node.id, node, currentId: current, now, onOpen: open, onRenameRequest: onSessionRenameRequest,
+        renderSlot, renderFactorySlot, useContextMenu, useContextMenuTarget, home, useSessionAccess, t,
+        drag: sessionRowDrag(node, FLAT_SESSION_ORDER_KEY),
+        onReveal: expanded && node.id === revealSessionId ? () => onSessionRevealed(node.id) : undefined,
+      });
+    }
+    const newShortcut = shortcuts.find(row => row.id === 'session.new');
     const groupRows = [
       react.createElement('div', {
         key: 'pinned-workspaces', id: 'workpai-pinned-workspaces', role: 'group',
         'aria-label': pinnedLabel, hidden: !pinsExpanded,
-      }, pinnedGroups.map(group => renderGroup(group, 0))),
-      workspaceSectionToggle(workspacePins, false),
+      }, pinnedGroups.map(group => renderGroup(group, 0)), standalone.filter(node => node.pinned).map(renderChat)),
+      workspaceSectionToggle(workspacePins, 'projects'),
       react.createElement('div', {
         key: 'regular-workspace-rows', id: 'workpai-projects', 'data-workpai-regular-workspaces': '', role: 'group',
         'aria-label': projectsLabel, hidden: !projectsExpanded,
-      }, groups.length === 0 ? react.createElement(EmptySessions, { rowState, onLeaveArchivedOnly, t })
-        : regularGroups.map(group => renderGroup(group, 0))),
+      }, regularGroups.map(group => renderGroup(group, 0))),
+      react.createElement('div', { key: 'recent-heading', className: 'workpai-chat-section-heading' },
+        workspaceSectionToggle(workspacePins, 'recent'),
+        react.createElement(_deepseek_ai_dsh_client_ui_primitives.Tooltip, {
+          label: t('actions.newSession'), shortcutKeys: newShortcut?.keys, side: 'bottom', align: 'end', delayMs: 500, portal: true,
+        }, react.createElement('button', {
+          type: 'button', className: Rows_module_css_default.iconButton,
+          'aria-label': t('actions.newSession.aria', { name: recentLabel }), 'aria-keyshortcuts': newShortcut?.aria,
+          onClick: () => startSession(),
+        }, react.createElement(_deepseek_ai_dsh_client_ui_primitives.IconNewChatOutlineRegular, { size: 14 })))),
+      react.createElement('div', {
+        key: 'recent-chats', id: 'workpai-recent', role: 'group', 'aria-label': recentLabel, hidden: !recentExpanded,
+      }, standalone.filter(node => !node.pinned).map(renderChat)),
+      groups.length === 0 && standalone.length === 0 && rowState.archivedFilter === 'only'
+        && react.createElement(EmptySessions, { key: 'empty', rowState, onLeaveArchivedOnly, t }),
     ];`,
   ],
   [
@@ -197,7 +293,7 @@ const changes = [
   ],
   [
     'workspaceReady,nestWorkspaces:groupBy===`workspace-tree`,',
-    'workspaceReady,workspacePins,nestWorkspaces:groupBy===`workspace-tree`,',
+    'workspaceReady,workspacePins,orderedFlatSessionIds,nestWorkspaces:groupBy===`workspace-tree`,',
   ],
   [
     'children:groupBy===`flat`?t(`section.sessions`):t(`section.workspaces`)}),wide&&',
@@ -208,21 +304,28 @@ const changes = [
     `onClose:()=>{closeAddWorkspace()}})]}),
     wide && normalizedQuery === '' && react.createElement('div', {
       className: 'workpai-workspace-section-heading',
-    }, workspaceSectionToggle(workspacePins, true)), !wide&&`,
+    }, workspaceSectionToggle(workspacePins, 'pinned')), !wide&&`,
   ],
 ];
 
 const pinsBridge = `
 window.workPaiWorkspaceTreeReady = true;
-const emptyWorkspacePins = { ids: new Set(), expanded: true, label: 'Pinned', projectsExpanded: true, projectsLabel: 'Projects', addProjectLabel: 'Add project' };
-function workspaceSectionToggle(preferences, pinned) {
-  const expanded = pinned ? preferences.expanded : preferences.projectsExpanded;
-  const target = pinned ? 'workpai-pinned-workspaces' : 'workpai-projects';
+const emptyWorkspacePins = { standaloneIds: new Set(window.workPaiStandaloneIds), recentExpanded: true, recentLabel: 'Temporary chats', chatLabel: 'Temporary chat', ids: new Set(), expanded: true, label: 'Pinned', projectsExpanded: true, projectsLabel: 'Projects', addProjectLabel: 'Add project' };
+function workspaceSectionToggle(preferences, section) {
+  const pinned = section === 'pinned';
+  const expanded = pinned ? preferences.expanded : preferences[section + 'Expanded'];
+  const target = pinned ? 'workpai-pinned-workspaces' : 'workpai-' + section;
   return react.createElement('button', {
     key: target + '-toggle', type: 'button', className: 'workpai-workspace-section-toggle',
     'aria-expanded': expanded, 'aria-controls': target,
-    onClick: () => window.workPaiWorkspacePins?.setSectionExpanded(pinned, !expanded),
-  }, pinned ? preferences.label : preferences.projectsLabel, react.createElement('span', { 'aria-hidden': true }));
+    onClick: () => window.workPaiWorkspacePins?.setSectionExpanded(section, !expanded),
+  }, pinned ? preferences.label : preferences[section + 'Label'], react.createElement('span', { 'aria-hidden': true }));
+}
+function revealStandaloneSection(workspaces, sessionId, section) {
+  const { standaloneIds } = readWorkspacePins();
+  if (workspaces.list.getSnapshot().items.some(row => standaloneIds.has(row.workspaceId) && row.sessionIds.includes(sessionId))) {
+    window.workPaiWorkspacePins?.setSectionExpanded(section, true);
+  }
 }
 function readWorkspacePins() {
   return window.workPaiWorkspacePins?.getSnapshot() ?? emptyWorkspacePins;
@@ -255,7 +358,7 @@ export function withPinnedWorkspaceTree(source) {
     if (matches !== 1) {
       throw new Error(`DSH workspace tree anchor changed: ${String(anchor).slice(0, 60)}`);
     }
-    factory = factory.replace(anchor, () => replacement);
+    factory = factory.replace(anchor, typeof replacement === 'function' ? replacement : () => replacement);
   }
   factory = factory.replace('function SessionTree(', `${pinsBridge}\nfunction SessionTree(`);
   // The upstream source map no longer matches this combined response.

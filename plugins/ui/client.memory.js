@@ -40,7 +40,7 @@ window.__ModuleLoader__.load({
     };
     const enabledDescription = () => uiText('后台分批整理本会话已结束的对话，包含开启前的历史轮次。整理结果供同一工作区查阅。',
       'Summarize completed turns in the background, including earlier conversations in this chat. Summaries are available across this workspace.');
-    const disabledDescription = () => uiText('关闭后，后台暂停整理当前会话。仍可查阅和搜索已有的项目记忆。', 'This pauses summaries for this chat. You can still browse and search existing project memories.');
+    const disabledDescription = () => uiText('关闭后，后台暂停整理当前会话。仍可查阅和搜索已有的记忆。', 'This pauses summaries for this chat. You can still browse and search existing memories.');
     const failureMessages = {
       get configuration() { return uiText('模型配置或账户认证失败，请检查当前会话的模型设置。', 'Check the model settings and account credentials for this chat.'); },
       get network() { return uiText('连接模型服务时遇到网络问题。', 'Network error while connecting to the model service.'); },
@@ -636,13 +636,13 @@ window.__ModuleLoader__.load({
             draft.organizerModel && !models.some(model => model.provider === draft.organizerModel.provider && model.model === draft.organizerModel.model)
               && h('optgroup', { label: uiText('当前设置不可用', 'Current setting unavailable') }, h('option', { value: modelValue(draft.organizerModel) },
                 `${draft.organizerModel.provider} · ${draft.organizerModel.model}`))),
-            h('p', null, uiText('用于项目会话和 Marina 的记忆摘要、日记、周月小结及用户画像。选择「跟随当前会话模型」时，使用对应会话的模型。',
-              'Used for project and Marina chat summaries, journals, weekly and monthly reviews, and your profile. Choose “Use the current chat model” to follow each chat’s model.'))),
+            h('p', null, uiText('用于临时会话、项目会话和 Marina 的记忆摘要、日记、周月小结及用户画像。选择「跟随当前会话模型」时，使用对应会话的模型。',
+              'Used for temporary, project, and Marina chat summaries, journals, weekly and monthly reviews, and your profile. Choose “Use the current chat model” to follow each chat’s model.'))),
           h(GlobalMemorySettings),
           draft && h('div', { className: 'workpai-memory-settings-presets' },
-            h('h3', null, uiText('新建项目会话预设', 'Defaults for new project chats')),
+            h('h3', null, uiText('新建会话预设', 'Defaults for new chats')),
             h('div', { className: 'workpai-memory-settings-switch' },
-              h('div', null, h('strong', null, uiText('自动整理记忆', 'Summarize automatically')), h('p', null, uiText('此默认值用于之后新建的项目会话。', 'Applies to new project chats.'))),
+              h('div', null, h('strong', null, uiText('自动整理记忆', 'Summarize automatically')), h('p', null, uiText('此默认值用于之后新建的临时会话和项目会话。', 'Applies to new temporary and project chats.'))),
               h(Switch, { label: uiText('新会话默认自动整理记忆', 'Automatically summarize new chats'), checked: draft.defaultEnabled, disabled: saving,
                 onChange: () => setDraft(current => ({ ...current, defaultEnabled: !current.defaultEnabled })) }))),
           draft && h('footer', null,
@@ -745,11 +745,12 @@ window.__ModuleLoader__.load({
         confirmation === null && state.error && h('span', { role: 'alert' }, state.error));
     }
 
-    function MemoryPage({ sessionId, workspaceId, openSource }) {
+    function MemoryPage({ sessionId, workspaceId, standalone, openSource }) {
       useUiLocale();
       const cached = pageState.get(sessionId);
       const [query, setQuery] = useState(cached?.query ?? '');
-      const [searchScope, setSearchScope] = useState(cached?.searchScope ?? 'workspace');
+      const [selectedScope, setSearchScope] = useState(cached?.searchScope ?? 'workspace');
+      const searchScope = standalone ? 'session' : selectedScope;
       const [selected, setSelected] = useState(cached?.selected);
       const [data, setData] = useState(null);
       const [results, setResults] = useState(null);
@@ -927,13 +928,13 @@ window.__ModuleLoader__.load({
 
       return h('section', { className: 'workpai-memory-page workpai-session-memory', 'aria-label': uiText('当前会话记忆', 'Memory for this chat') },
         h('header', { className: 'workpai-memory-header' },
-          h('div', null, h('h2', null, data?.title ? uiText('{0} · 会话记忆', '{0} · Chat memory', data.title) : uiText('会话记忆', 'Chat memory')),
-            h('p', { role: 'status' }, uiText('记忆在工作区共享 · {0}', 'Shared across this workspace · {0}', organizingStatus))),
+          h('div', null, h('h2', null, !standalone && data?.title ? uiText('{0} · 会话记忆', '{0} · Chat memory', data.title) : uiText('会话记忆', 'Chat memory')),
+            h('p', { role: 'status' }, standalone ? organizingStatus : uiText('记忆在工作区共享 · {0}', 'Shared across this workspace · {0}', organizingStatus))),
           h('div', { className: 'workpai-task-timeline-toolbar' },
             h('label', { className: 'workpai-task-search' }, h(IconSearchOutlineRegular, { size: 16, 'aria-hidden': true }),
               h('input', { type: 'search', 'aria-label': uiText('搜索记忆与对话', 'Search memories and chats'), placeholder: uiText('搜索记忆与对话', 'Search memories and chats'),
                 maxLength: 400, value: query, onChange: event => { setError(''); setQuery(event.target.value); } })),
-            h('select', { className: 'workpai-conversation-task-filter', 'aria-label': uiText('记忆搜索范围', 'Search scope'), value: searchScope,
+            !standalone && h('select', { className: 'workpai-conversation-task-filter', 'aria-label': uiText('记忆搜索范围', 'Search scope'), value: searchScope,
               onChange: event => { select(undefined); setSearchScope(event.target.value); } },
               h('option', { value: 'workspace' }, uiText('整个项目', 'Entire project')), h('option', { value: 'session' }, uiText('当前会话', 'Current chat'))),
           )),
@@ -945,8 +946,10 @@ window.__ModuleLoader__.load({
         error && h('div', { role: 'alert' }, error, h(Button, { size: 'sm', onClick: () => { setError(''); reload(value => value + 1); } }, uiText('刷新', 'Refresh'))),
         (loading || (!data && !error)) && h('p', { role: 'status' }, loading ? uiText('正在查找…', 'Searching…') : uiText('正在加载记忆…', 'Loading memories…')),
         shown?.incomplete && h('p', { role: 'status' }, uiText('仍有消息待纳入搜索。', 'Some messages are still being indexed.')),
-        shown && !records.length && !messages.length && !segments.length && h('p', null, query.trim() ? uiText('没有找到匹配的记录。', 'No matching results.') : uiText('当前会话还没有整理出记忆。可以搜索项目记忆与对话。',
-          'This chat has no summaries yet. You can search project memories and chats.')),
+        shown && !records.length && !messages.length && !segments.length && h('p', null, query.trim() ? uiText('没有找到匹配的记录。', 'No matching results.')
+          : standalone ? uiText('当前会话还没有整理出记忆。可以搜索聊天原文。', 'No summaries yet. You can search this chat.')
+          : uiText('当前会话还没有整理出记忆。可以搜索项目记忆与对话。',
+            'This chat has no summaries yet. You can search project memories and chats.')),
         h('div', { ref: layoutElement, className: 'workpai-memory-layout', 'data-show-detail': record || segment || draft ? '' : undefined },
           h('div', { ref: resultsElement, className: 'workpai-memory-results' },
             ...records.map(item => h('button', { key: item.id, type: 'button', 'aria-pressed': selected === item.id,
