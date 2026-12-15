@@ -282,6 +282,9 @@ try {
     perMachine: false,
     selectPerMachineByDefault: true,
     allowToChangeInstallationDirectory: true,
+    // Offline updates use WorkPaiUpdater in the active slot. The generic
+    // electron-updater helper assumes resources/ beside the root executable.
+    packElevateHelper: thin,
     differentialPackage: false,
     deleteAppDataOnUninstall: false,
     runAfterFinish: true,
