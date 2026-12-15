@@ -42,6 +42,54 @@ function toolResults(messages) {
   return (messages ?? []).flatMap(message => message.content).filter(block => block?.type === 'tool_result');
 }
 
+test('project and plan runs enforce the registered knowledge, memory and ledger access', { timeout: 35_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-project-tools-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const cwd = join(root, 'work');
+  await mkdir(cwd);
+  const calls = [
+    toolUse('toolu_search', 'mcp__workpai_knowledge__search_knowledge', { query: 'release' }),
+    toolUse('toolu_read', 'mcp__workpai_knowledge__read_knowledge', { action: 'list_libraries' }),
+    toolUse('toolu_memory', 'mcp__workpai_memory__search_project_memory', { query: 'release' }),
+    toolUse('toolu_ledger', 'mcp__workpai_project_ledger__read_project_ledger', { overview: true }),
+    toolUse('toolu_library', 'mcp__workpai_knowledge__manage_knowledge', { action: 'create_library', name: 'Docs' }),
+    toolUse('toolu_group', 'mcp__workpai_project_ledger__update_project_ledger', { change: { action: 'createGroup', name: 'QA' } }),
+  ];
+  for (const reviewPlan of [false, true]) {
+    const writes = [];
+    let results;
+    const server = createServer(async (request, response) => {
+      if (!request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
+      const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+      if (body.tools?.some(entry => entry.name === calls[0].name)) {
+        results = toolResults(body.messages);
+        if (!results.length) return reply(response, body, 'msg_tools', calls);
+      }
+      reply(response, body, 'msg_done', [{ type: 'text', text: 'Done.' }]);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+    // Supply both writers even in plan mode to exercise the adapter's own checks.
+    await runClaudeWorker({ prompt: 'Check project tools', cwd, configDir: join(root, 'claude'), signal: t.signal,
+      model: 'claude-sonnet-4-6', apiKey: 'fixture-key', baseUrl: 'http://127.0.0.1:' + server.address().port,
+      projectWorker: true, reviewPlan, access: 'workspace-write', projectKnowledge: true,
+      lookupKnowledge: () => ({ matches: [] }), readKnowledge: () => ({ libraries: [] }),
+      manageKnowledge: input => { writes.push(input.name); return { name: input.name }; },
+      lookupMemory: () => ({ decisions: [], messages: [], segments: [] }),
+      projectLedger: { read: () => ({ total: 0 }), write: change => { writes.push(change.name); return { group: change }; } },
+    });
+    assert.equal(results?.length, calls.length);
+    for (const call of calls) {
+      const result = results.find(entry => entry.tool_use_id === call.id);
+      assert.ok(result, call.name);
+      const writing = ['toolu_library', 'toolu_group'].includes(call.id);
+      assert.equal(Boolean(result.is_error), reviewPlan && writing, JSON.stringify(result));
+    }
+    assert.deepEqual(writes.sort(), reviewPlan ? [] : ['Docs', 'QA']);
+  }
+});
+
 test('a DSH Office slash skill reaches Claude with the original user message and can load a format skill', { timeout: 20_000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-native-office-')));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));

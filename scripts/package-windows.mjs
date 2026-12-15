@@ -37,7 +37,7 @@ const noticesHash = '4bd8832885ca31daf3e480fb950b9e849446438c0089b05fab67d6c2673
 const runtimeFiles = [
   'scripts/installer/licenses/GPL-3.0-LICENSE.txt', 'scripts/installer/licenses/LGPL-3.0-LICENSE.txt',
   'package.json', 'package-lock.json', 'LICENSE', 'TRADEMARKS.md', 'THIRD_PARTY_NOTICES.md',
-  ...['WorkPai-App.png', 'WorkPai-App.ico', 'WorkPai-Shell-Light.ico', 'WorkPai-Shell-Dark.ico', 'WorkPai-Light.svg', 'WorkPai-Dark.svg', 'WorkPai-Small.svg'].map(file => join(branding, file)),
+  ...['WorkPai-App.png', 'WorkPai-App.ico', 'WorkPai-Light.svg', 'WorkPai-Dark.svg', 'WorkPai-Small.svg'].map(file => join(branding, file)),
   'src/main.mjs', 'src/official', 'config/harness/official.patch.yml', 'plugins', 'skill-market',
 ];
 

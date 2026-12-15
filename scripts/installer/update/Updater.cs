@@ -5,6 +5,23 @@ using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 
 internal static class Updater {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    static extern void SHChangeNotify(int change, uint flags, string path, IntPtr unused);
+
+    static void RefreshIcons(string root) {
+        const int updateItem = 0x00002000;
+        const uint pathW = 0x0005;
+        var launcher = Path.GetFullPath(Path.Combine(root, @"..\..\..\..\WorkPai.exe"));
+        SHChangeNotify(updateItem, pathW, launcher, IntPtr.Zero);
+        foreach (var folder in new[] { Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.CommonDesktopDirectory,
+                Environment.SpecialFolder.Programs, Environment.SpecialFolder.CommonPrograms }) {
+            var directory = Environment.GetFolderPath(folder);
+            if (directory.Length == 0) continue;
+            var shortcut = Path.Combine(directory, "WorkPai.lnk");
+            if (File.Exists(shortcut)) SHChangeNotify(updateItem, pathW, shortcut, IntPtr.Zero);
+        }
+    }
+
     [ComImport, Guid("DCB00008-570F-4A9B-8D69-199FDBA5723B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface INetworkCostManager {
         void GetCost(out uint cost, IntPtr destination);
@@ -28,8 +45,12 @@ internal static class Updater {
     static int Main(string[] args) {
         try {
             if (args.Length == 1 && args[0] == "cost") return Cost();
-            if (args.Length != 1 || !Regex.IsMatch(args[0], @"\A[a-f0-9]{32}\z")) return 2;
             var root = AppDomain.CurrentDomain.BaseDirectory;
+            if (args.Length == 1 && args[0] == "refresh-icons") {
+                RefreshIcons(root);
+                return 0;
+            }
+            if (args.Length != 1 || !Regex.IsMatch(args[0], @"\A[a-f0-9]{32}\z")) return 2;
             var node = Path.GetFullPath(Path.Combine(root, @"..\node\node.exe"));
             // The privileged child only receives a random pipe ID. No caller-selected paths or commands.
             var start = new ProcessStartInfo(node, "--no-addons apply.mjs " + args[0]) {

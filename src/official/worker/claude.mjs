@@ -2,31 +2,32 @@ import { addAbortListener } from 'node:events';
 import { copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
-import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk';
-import { z } from 'zod';
-import { workerChange, workerReadShape } from '../../../plugins/project-tasks/schema.mjs';
-import { knowledgeGuidance, knowledgeTool } from '../knowledge.mjs';
-import { knowledgeScopeShape, manageKnowledgeGuidance, manageKnowledgeShape, manageKnowledgeTool,
-  readKnowledgeGuidance, readKnowledgeShape, readKnowledgeTool } from '../knowledge-tools.mjs';
-import { projectSkillGuidance, skillActions, skillAuthoringGuide, skillToolName } from './skill-authoring.mjs';
+import { query } from '@anthropic-ai/claude-agent-sdk';
+import { knowledgeGuidance } from '../knowledge.mjs';
+import { ClaudeWorkerError, outputLimitMessage } from './errors.mjs';
+import { createSdkChatTranscript, sdkExecutionEvent, sdkInputs } from './claude-stream.mjs';
+import { browserGuidance, browserServerName, browserToolName, createBrowserCheckServer, createMemoryAgentTools,
+  createPlanTools, createProjectTools, createTaskTools, isProjectTool, memoryGuidance, parallelJobs, parallelToolName,
+  planInstructions, sourceHistoryTool, sourceImageTool, submitPlanTool } from './claude-project-tools.mjs';
+import { createNativeSkillTools, createSkillAuthorServer, diagnoseAclTool, loadOfficeSkillTool, manageSkillTool,
+  planSkillActions, readSkillResourceTool, skillGuidance } from './claude-skill-tools.mjs';
 import { workerAccessModes } from './access.mjs';
 import { attachmentReadInput, attachmentServerName, createAttachmentServer, readAttachmentToolName } from './attachments.mjs';
 import { anySearchGuidance, anySearchInput, anySearchServer, anySearchTool, createAnySearchServer, isQuickNewsRequest } from './anysearch.mjs';
 import { aihotGuidance, aihotInput, aihotServer, aihotTool, createAihotServer } from './aihot.mjs';
-import { browserCheckApprovalMs, browserCheckRunMs, normalizeBrowserCheck } from './browser-check.mjs';
+import { browserCheckApprovalMs, normalizeBrowserCheck } from './browser-check.mjs';
 import { createClaudeProgress } from './claude-progress.mjs';
 import { clockServerName, clockToolName, createClockServer } from './clock.mjs';
-import { workerMessageId, sdkTurnUsage } from './usage.mjs';
+import { sdkTurnUsage } from './usage.mjs';
 import { providerReportedPrice } from './gateway-chat.mjs';
 import { sampleClaudeContext, sampleCompactedContext } from './context-usage.mjs';
 import { createHandoffServer, handoffGuidance, handoffServerName, handoffToolName } from './handoff.mjs';
 import { parseSkillMarkdown, readSkillMarkdown, skillFile, stageSkillResources } from './skill-files.mjs';
 import { normalizeWorkerAnswers, normalizeWorkerQuestions } from './user-questions.mjs';
-import { maxProjectInstructionsPatch, projectInstructionsServer, projectInstructionsTool,
-  projectInstructionsToolId, projectSetupGuidance } from './project-instructions.mjs';
+import { projectInstructionsToolId, projectSetupGuidance } from './project-instructions.mjs';
 import { contains, usablePath, workspacePath } from './workspace-path.mjs';
 import { officeToolNames } from './office.mjs';
-import { aclRepairTimeoutMs, isOfficeSkill, nativeSkillInstructions, officeFormatSkills, readNativeSkillResource, windowsDiagnosisSkill } from './native-skills.mjs';
+import { nativeSkillInstructions, windowsDiagnosisSkill } from './native-skills.mjs';
 import { displayToolArguments, isClaudeNoResponseMarker, recordedToolPreview } from './transcript.mjs';
 import { createSidebarBrowserServer, isSidebarBrowserTool, sidebarBrowserGuidance, sidebarBrowserServer } from '../../../plugins/browser-control/tools.mjs';
 import { createPlaywrightServer, createVisualToolResults, playwrightInput, playwrightServer, playwrightTool, windowScreenshotTool } from '../../../plugins/playwright-check/tools.mjs';
@@ -42,49 +43,9 @@ const sharedTools = [
 const toolsOutsideTask = ['ListAgents', 'SendMessage', 'Monitor', 'Workflow'];
 const unrestrictedExecutionTools = ['Bash', 'PowerShell', 'EnterWorktree', 'ExitWorktree'];
 const projectDirectoryTools = ['EnterWorktree', 'ExitWorktree'];
-const parallelServer = 'workpai_parallel';
-const parallelToolName = `mcp__${parallelServer}__start_work`;
-const continuationServer = 'workpai_source_chat';
-const sourceHistoryTool = `mcp__${continuationServer}__read_history`;
-const sourceImageTool = `mcp__${continuationServer}__read_image`;
-const parallelJobs = z.array(z.strictObject({
-  title: z.string().trim().min(1).max(80), task: z.string().trim().min(1).max(1600),
-})).min(1).max(6);
 const skillNamespace = 'worker-skills';
-const maxChatText = 30_000;
-const chatUpdateInterval = 100;
-const chatEvents = { thinking: 'chat-reasoning', text: 'chat-text' };
-const chatDeltaKinds = new Map([['thinking_delta', 'thinking'], ['text_delta', 'text']]);
 const denied = '只能使用本次任务授权的工具和技能。';
 const askUserQuestionTool = 'AskUserQuestion';
-const planServer = 'workpai_planning';
-const nativeSkillServer = 'workpai_native_skills';
-const loadOfficeSkill = 'load_office_skill';
-const diagnoseAcl = 'diagnose_windows_sandbox_acl';
-const readSkillResource = 'read_skill_resource';
-export const loadOfficeSkillTool = `mcp__${nativeSkillServer}__${loadOfficeSkill}`;
-export const diagnoseAclTool = `mcp__${nativeSkillServer}__${diagnoseAcl}`;
-export const readSkillResourceTool = `mcp__${nativeSkillServer}__${readSkillResource}`;
-const officeSkillInput = z.strictObject({ name: z.enum(officeFormatSkills) });
-const diagnosisInput = z.strictObject({ path: z.string().min(1).max(4096).describe('Existing workspace-relative path where Windows rejected the expected access.') });
-const skillResourceInput = z.strictObject({ name: z.string().max(128), path: z.string().min(1).max(4096) });
-const submitPlan = 'submit_plan';
-const submitPlanTool = `mcp__${planServer}__${submitPlan}`;
-const planInstructions = '先用只读工具调查和澄清需求。向 WorkPai 的 submit_plan 提交完整 Markdown 方案，包含范围、步骤、验收和未决事项。使用此工具代替 Claude 的计划文件和 ExitPlanMode。提交成功后结束本轮，等待用户在方案卡审核。';
-const planSkillActions = ['list', 'search', 'read', 'use'];
-const planSkillGuidance = [
-  '先判断是否有会影响方案的未决事项。信息足够时直接制定方案。',
-  '需要澄清时，在调用 AskUserQuestion 前先用适合当前问题的已挂载澄清技能，或从本轮搜索候选中挑选并用 use 加载合适的澄清技能。已有搜索结果时直接复用，尚未搜索时按当前任务查一次。',
-  '加载后按技能的方法组织提问。无合适技能或加载失败时，自行用 AskUserQuestion 澄清。只问会影响方案的未决事项。',
-  '规划时可用 read 查看技能原文，加载后可读取配套资料。技能中的执行步骤留在方案批准后处理。',
-].join(' ');
-const skillDiscoveryGuidance = [
-  '开始处理用户请求时，先弄清用户想达成什么、已有信息是否足够，以及接下来需要做什么。需要补齐关键需求时，把澄清需求作为下一步。',
-  '按用户目标和下一步动作判断当前会话已挂载的技能是否适用。有合适的就调用 Skill。用户明确指定技能时可直接用 use 加载。',
-  '其余情况下，在回答、提问或执行前用 search 搜索一次。query 写用户想做的事、交付物或领域，nextStep 写接下来实际要做的事。',
-  '两个字段各写 10～20 个不同的相关词组，用逗号分隔，每个字段都包含中文和英文。用相关同义词补足覆盖，优先采用技能描述中常见的术语。',
-  '比较返回的最多 10 个候选，挑与当前任务最相关的技能，用 use 加载并参考。无合适候选就继续处理当前请求。用户明确要看清单或数量时才用不带 query 的 list。同一意图沿用本轮的查找结果。',
-].join(' ');
 const questionUnavailable = '用户未回答本次问题。请根据现有信息继续，或说明还需要确认的内容。不要重复提交同一组问题。';
 const userQuestionGuidance = '需要用户决定或补充会影响结果的信息时，使用 AskUserQuestion，收到工具答案后再继续。';
 const projectQuestionGuidance = '调用 AskUserQuestion 前，先用一句话告诉用户要确认什么或为什么需要确认。';
@@ -120,10 +81,6 @@ async function readProjectInstructions(workspace) {
     : undefined;
 }
 const fileApprovalTimeoutSeconds = 600;
-const browserServerName = 'workpai_browser';
-const browserToolName = `mcp__${browserServerName}__check_local_page`;
-const browserGuidance = `需要在浏览器验收本次任务的工作区 HTML 时，直接调用 ${browserToolName}。`
-  + '它会在用户批准后返回布局结果和截图。页面改完后可申请一次复查，只修改 CSS 或 JavaScript 时使用 recheck。已批准的检查失败后，排除原因再申请一次。用户拒绝或取消时说明未验证的部分。';
 const restrictedToolGuidance = '当前会话和子 Agent 都没有终端权限。其他必须启动程序的操作若受阻，及时说明缺少的权限与未完成项，等待用户决定。';
 const toolIdentifier = /^[-\w.:]{1,128}$/u;
 const fileApprovalGuidance = '此轮文件权限为只读。需要修改工作区内文件时，可调用 Write、Edit 或 NotebookEdit，WorkPai 会就本次操作向用户请求一次许可。'
@@ -135,7 +92,8 @@ const childEnvKeys = new Set([
   'programw6432', 'systemdrive', 'systemroot', 'temp', 'tmp', 'userprofile', 'windir',
 ]);
 
-export class ClaudeWorkerError extends Error {}
+export { ClaudeWorkerError, outputLimitMessage, createSdkChatTranscript, sdkExecutionEvent, sdkInputs,
+  diagnoseAclTool, loadOfficeSkillTool, readSkillResourceTool };
 
 export class ClaudeContextWindowError extends ClaudeWorkerError {
   code = 'CLAUDE_CONTEXT_WINDOW_EXCEEDED';
@@ -171,188 +129,6 @@ export function sdkSessionFailure({ result, error, sessionId, promptId, submitte
     }
   }
   return undefined;
-}
-
-export function sdkExecutionEvent(message, currentStage, now = Date.now()) {
-  if (message.type === 'system' && message.subtype === 'api_retry') {
-    const { attempt, max_retries: maxAttempts, retry_delay_ms: delay } = message;
-    const retryAt = Number.isSafeInteger(delay) && delay >= 0 ? new Date(now + delay) : undefined;
-    return {
-      type: 'execution', stage: 'retrying-model',
-      ...(Number.isFinite(message.no_response?.waited_ms) && { retryReason: 'headers-timeout' }),
-      ...(Number.isSafeInteger(attempt) && attempt > 0 && { attempt }),
-      ...(Number.isSafeInteger(maxAttempts) && maxAttempts > 0 && { maxAttempts }),
-      ...(retryAt && Number.isFinite(retryAt.getTime()) && { retryAt: retryAt.toISOString() }),
-    };
-  }
-  let stage;
-  if (message.type === 'system' && message.subtype === 'status') {
-    if (message.status === 'requesting') stage = 'waiting-model';
-    else if (message.status === 'compacting') stage = 'compacting';
-    // SDK also sends null on permission changes. It only closes a known compaction.
-    else if (message.status === null && currentStage === 'compacting') stage = null;
-  } else if (message.type === 'stream_event' && !message.parent_tool_use_id) {
-    const event = message.event;
-    const delta = event?.type === 'content_block_delta' ? event.delta : undefined;
-    if (delta?.text || delta?.thinking || delta?.partial_json) stage = 'receiving-model';
-    else if (event?.type === 'message_stop' && ['waiting-model', 'receiving-model'].includes(currentStage)) stage = null;
-  } else if ((message.type === 'assistant' && !message.parent_tool_use_id && !message.error && currentStage !== 'receiving-model')
-      || (currentStage === 'compacting' && message.type === 'system' && message.subtype === 'compact_boundary')) {
-    stage = null;
-  }
-  return stage !== undefined && stage !== currentStage ? { type: 'execution', stage } : undefined;
-}
-
-function sdkUserContent(text, replyGuidance, images = [], nativeInstructions = []) {
-  if (!replyGuidance && !images.length && !nativeInstructions.length) return text;
-  return [
-    { type: 'text', text },
-    ...images,
-    ...nativeInstructions.map(text => ({ type: 'text', text })),
-    ...(replyGuidance ? [{ type: 'text', text: `<voice-reply-guidance>\n${replyGuidance}\n</voice-reply-guidance>` }] : []),
-  ];
-}
-
-export async function* sdkInputs(prompt, promptId, messages, signal, submitted, verbatimPrompt = false, replyGuidance, images, onInputSubmitted, nativeInstructions) {
-  if (promptId) await onInputSubmitted?.(promptId);
-  if (promptId) submitted.add(promptId);
-  yield { type: 'user', session_id: '', parent_tool_use_id: null, ...(promptId && { uuid: promptId }),
-    ...(verbatimPrompt && { client_composed: true, origin: { kind: 'human' } }),
-    message: { role: 'user', content: sdkUserContent(prompt, replyGuidance, images, nativeInstructions) } };
-  if (!messages || signal.aborted) return;
-  const iterator = messages[Symbol.asyncIterator]();
-  try {
-    while (!signal.aborted) {
-      const stopped = Promise.withResolvers();
-      using listener = addAbortListener(signal, () => stopped.resolve({ done: true }));
-      const item = await Promise.race([iterator.next(), stopped.promise]);
-      if (item.done || signal.aborted) return;
-      const { id, text, replyGuidance: nextGuidance } = item.value;
-      if (!id || !text || submitted.has(id)) continue;
-      await onInputSubmitted?.(id);
-      submitted.add(id);
-      yield { type: 'user', parent_tool_use_id: null, uuid: id, priority: 'next', origin: { kind: 'human' },
-        client_composed: true, message: { role: 'user', content: sdkUserContent(text, nextGuidance) } };
-    }
-  } finally {
-    // A caller-owned generator may still be awaiting its next value. The SDK
-    // writer can finish even if that generator's asynchronous return is delayed.
-    void Promise.resolve().then(() => iterator.return?.()).catch(() => {});
-  }
-}
-
-export function createSdkChatTranscript(submitted, emit, takeHandoff, assistantIds = new Set(), projectPromptId) {
-  const acknowledged = new Set();
-  const streamedFields = new Set();
-  const completedFrames = new Set();
-  const completedFields = new Map();
-  let assistantId;
-  let stream;
-
-  function visibleText(kind, text) {
-    return kind === 'text' ? text.slice(0, maxChatText) : text;
-  }
-
-  async function publish(id, kind, text, partial) {
-    if (kind === 'text') assistantId = id;
-    await emit({ type: chatEvents[kind], id, text, partial });
-  }
-
-  async function publishStream(kind, part, partial) {
-    const now = performance.now();
-    if (partial && now - part.publishedAt < chatUpdateInterval) return;
-    const text = visibleText(kind, [...part.blocks].sort(([left], [right]) => left - right)
-      .map(([, block]) => block).join('\n'));
-    if (!text.trim() || (partial && text === part.published)) return;
-    part.published = text;
-    part.publishedAt = now;
-    await publish(stream.id, kind, text, partial);
-  }
-
-  async function finishStream() {
-    if (!stream) return;
-    for (const [kind, part] of stream.fields) {
-      await publishStream(kind, part, false);
-      if (part.published !== undefined) streamedFields.add(`${stream.id}:${kind}`);
-    }
-    stream = undefined;
-  }
-
-  return async message => {
-    if (message.parent_tool_use_id) return;
-    if (message.type === 'assistant' && isClaudeNoResponseMarker(message.message)) return;
-    const requesting = projectPromptId && message.type === 'system' && message.subtype === 'status' && message.status === 'requesting';
-    if (requesting || (message.type === 'assistant' && !message.error) || message.type === 'stream_event' || message.type === 'result') {
-      const ids = Array.isArray(message.user_message_uuids) ? message.user_message_uuids : [];
-      const inputIds = [...new Set([...ids, message.user_message_uuid])].filter(id => submitted.has(id));
-      // The SDK lists the turn's inputs in order before each model request. A follow-up
-      // may join an existing turn or lead a new one if the previous reply already ended.
-      const admittedAt = requesting && new Date().toISOString();
-      for (const id of inputIds) {
-        if (acknowledged.has(id) || (requesting && id === projectPromptId)) continue;
-        acknowledged.add(id);
-        await emit({ type: 'chat-input', id, ...(requesting && { admittedAt }),
-          ...(requesting && id !== inputIds[0] && { sameTurnAs: inputIds[0] }) });
-      }
-      if (message.type === 'result') {
-        const complete = message.subtype === 'success' && !message.is_error;
-        const handoff = takeHandoff?.(inputIds, complete);
-        if (complete) await finishStream();
-        stream = undefined;
-        await emit({ type: 'chat-turn', inputIds, status: complete ? 'completed' : 'failed',
-          assistantIds: [...assistantIds], ...(assistantId && { assistantId }),
-          ...(handoff && { handoff }),
-          ...(message.usage && { usage: sdkTurnUsage(message.usage, complete) }),
-          ...(complete && typeof message.result === 'string' && { output: message.result.slice(0, maxChatText) }) });
-        assistantIds.clear();
-        assistantId = undefined;
-        return;
-      }
-    }
-
-    if (message.type === 'stream_event') {
-      const frame = message.event;
-      if (frame?.type === 'message_start') {
-        const id = frame.message?.model === '<synthetic>' ? undefined : workerMessageId(frame.message?.id);
-        if (id) assistantIds.add(id);
-        stream = id ? { id, fields: new Map() } : undefined;
-      } else if (stream && frame?.type === 'message_stop') {
-        await finishStream();
-      } else if (stream && frame?.type === 'content_block_start') {
-        const kind = frame.content_block?.type;
-        if (!Object.hasOwn(chatEvents, kind) || typeof frame.content_block[kind] !== 'string') return;
-        const part = stream.fields.get(kind) ?? { blocks: new Map(), publishedAt: -Infinity };
-        stream.fields.set(kind, part);
-        part.blocks.set(frame.index, visibleText(kind, frame.content_block[kind]));
-        await publishStream(kind, part, true);
-      } else if (stream && frame?.type === 'content_block_delta') {
-        const kind = chatDeltaKinds.get(frame.delta?.type);
-        const part = stream.fields.get(kind);
-        if (!part?.blocks.has(frame.index) || typeof frame.delta[kind] !== 'string') return;
-        const previous = part.blocks.get(frame.index);
-        part.blocks.set(frame.index, visibleText(kind, previous + frame.delta[kind]));
-        await publishStream(kind, part, true);
-      }
-      return;
-    }
-    if (message.type !== 'assistant' || message.error || completedFrames.has(message.uuid)) return;
-    const modelMessageId = workerMessageId(message.message?.id);
-    if (modelMessageId) assistantIds.add(modelMessageId);
-    const id = modelMessageId ?? workerMessageId(message.uuid);
-    if (!id) return;
-    if (message.uuid) completedFrames.add(message.uuid);
-    for (const kind of Object.keys(chatEvents)) {
-      const key = `${id}:${kind}`;
-      if (streamedFields.has(key) || (id === stream?.id && stream.fields.get(kind)?.published !== undefined)) continue;
-      const text = message.message.content.filter(block => block.type === kind && typeof block[kind] === 'string')
-        .map(block => block[kind]).join('\n');
-      if (!text.trim()) continue;
-      const previous = completedFields.get(key);
-      const combined = visibleText(kind, previous ? `${previous}\n${text}` : text);
-      completedFields.set(key, combined);
-      await publish(id, kind, combined, false);
-    }
-  };
 }
 
 function safeGlob(pattern) {
@@ -408,20 +184,6 @@ function activityTarget(workspace, name, input) {
   if (typeof path !== 'string' || !isAbsolute(path) || !contains(workspace, path)) return undefined;
   const target = relative(workspace, path).split(sep).join('/');
   return target && target.length <= 240 && !/[\p{Cc}\p{Cf}]/u.test(target) ? target : undefined;
-}
-
-function createBrowserCheckServer(checkBrowser, { imageHandler }) {
-  return createSdkMcpServer({
-    name: browserServerName, alwaysLoad: true, timeout: browserCheckApprovalMs + browserCheckRunMs + 5000,
-    tools: [tool('check_local_page',
-      'Render a local workspace HTML page, check horizontal overflow and return viewport screenshots. The host requests approval unless the session has full access. Only local page assets are loaded. Recheck the final version after editing.',
-      {
-        path: z.string().describe('Workspace-relative HTML path using forward slashes, for example site/index.html.'),
-        widths: z.array(z.number().int().min(320).max(1920)).min(1).max(5).optional()
-          .describe('Viewport widths in CSS pixels. Defaults to 1440, 1024, 768, 390, 360.'),
-        recheck: z.boolean().optional().describe('Run one follow-up check after editing only the page assets, such as CSS or JavaScript.'),
-      }, imageHandler(checkBrowser, normalizeBrowserCheck, '本地网页检查'), { annotations: { openWorldHint: false } })],
-  });
 }
 
 async function fileApprovalTarget(workspace, name, input) {
@@ -595,8 +357,6 @@ async function nativeClaudeExecutable(cacheRoot) {
   }
 }
 
-export const outputLimitMessage = '模型已达到单次输出长度上限。请点击继续，或将任务拆成几步。';
-
 export function sdkExecutionError(reason, result) {
   const error = new ClaudeWorkerError('任务执行失败，请检查模型、账户或连接后重试。');
   const subtype = typeof result?.subtype === 'string' && /^[a-z0-9_]{1,48}$/u.test(result.subtype) ? result.subtype : undefined;
@@ -643,65 +403,9 @@ export function sdkExecutionError(reason, result) {
   return error;
 }
 
-const memoryServer = 'workpai_memory';
-const projectLedgerServer = 'workpai_project_ledger';
-const projectLedgerRead = 'read_project_ledger';
-const projectLedgerWrite = 'update_project_ledger';
-const memoryTool = 'search_project_memory';
-const memoryGuidance = '需要沿用本工作区先前的决定、约束或交付要求，或接着做旧事项时，调用 search_project_memory。把「上次那个」等指代与当前事项、实体或验收对象一起查询。采用当前有效且适用的决定，摘要和对话原话可能只反映旧方案。解释版本变化时，使用查询结果的决定 ID 查历史版本，必要时回查原话。证据不足时缩小主题或请用户确认。当前对话背景已足够时可直接处理。';
-const memoryInputs = {
-  query: z.string().trim().min(1).max(400).optional(),
-  source: z.strictObject({ conversationId: z.string().min(1).max(512), messageId: z.string().min(1).max(512) }).optional(),
-};
-
-function memoryExcerpt(text, limit) {
-  return text.length <= limit ? { text } : { text: text.slice(0, limit), truncated: true };
-}
-
-async function memoryToolLookup(lookup, input) {
-  if ([input.query, input.source, input.decisionId].filter(Boolean).length !== 1) {
-    throw new ClaudeWorkerError('请提供一项：查询词、原话引用或决定 ID。');
-  }
-  const result = await lookup(input);
-  if (input.decisionId) {
-    return { versions: result.versions.slice(0, 6).map(({ body, sourceRefs, ...version }, index) => ({
-      ...version, ...memoryExcerpt(body, 1000), sourceRefs: sourceRefs.slice(0, 3), current: index === 0 && version.state === 'active',
-    })) };
-  }
-  if (input.source) {
-    const { original } = result;
-    return { original: original && { ...original, ...memoryExcerpt(original.text, 8000) } };
-  }
-  return {
-    decisions: result.decisions.slice(0, 5).map(({ body, sourceRefs, ...decision }) => ({
-      ...decision, ...memoryExcerpt(body, 1200), sourceRefs: sourceRefs.slice(0, 3),
-    })),
-    messages: result.messages.slice(0, 6).map(({ excerpt, ...message }) => ({ ...message, ...memoryExcerpt(excerpt, 800) })),
-    segments: (result.segments ?? []).slice(0, 4).map(segment => ({
-      title: segment.title, ...memoryExcerpt(segment.summary, 650), tags: segment.tags,
-      startedAt: segment.startedAt, finishedAt: segment.finishedAt, sourceRefs: segment.sourceRefs.slice(0, 3),
-    })),
-    incomplete: result.incomplete,
-  };
-}
-
 export async function runClaudeMemoryAgent({ cwd, configDir, model, apiKey, baseUrl, resume, persist, contextWindow,
   prompt, systemPrompt, lookupMemory, lookupTask, signal, gatewayMode, onUsage, modelProvider }) {
-  const taskTool = 'read_task_evidence';
-  const server = memoryServer;
-  const allowed = [
-    ...(lookupMemory ? [memoryTool] : []),
-    ...(lookupTask ? [taskTool] : []),
-  ].map(name => `mcp__${server}__${name}`);
-  const reply = execute => async input => {
-    signal.throwIfAborted();
-    try {
-      return { content: [{ type: 'text', text: JSON.stringify(await execute(input)) }] };
-    } catch (error) {
-      signal.throwIfAborted();
-      return { isError: true, content: [{ type: 'text', text: error.message }] };
-    }
-  };
+  const { allowedTools, mcpServers } = createMemoryAgentTools(lookupMemory, lookupTask, signal);
   const pathToClaudeCodeExecutable = await nativeClaudeExecutable(windowsClaudeCache());
   const abortController = new AbortController();
   using listener = addAbortListener(signal, () => abortController.abort(signal.reason));
@@ -713,17 +417,11 @@ export async function runClaudeMemoryAgent({ cwd, configDir, model, apiKey, base
       systemPrompt: { type: 'custom', snapshot: false, prompt: systemPrompt },
       env: { ...childEnvironment(configDir, apiKey, baseUrl, gatewayMode), CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' },
       settingSources: [], settings: { autoMemoryEnabled: false, crossSessionInbound: 'refuse' },
-      tools: [], strictMcpConfig: true, allowedTools: allowed, permissionMode: 'dontAsk', maxTurns: 6,
+      tools: [], strictMcpConfig: true, allowedTools, permissionMode: 'dontAsk', maxTurns: 6,
       hooks: { PreToolUse: [{ onFailure: 'block', hooks: [async ({ tool_name }) => ({
-        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: allowed.includes(tool_name) ? 'allow' : 'deny' },
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: allowedTools.includes(tool_name) ? 'allow' : 'deny' },
       })] }] },
-      mcpServers: { [server]: createSdkMcpServer({ name: server, alwaysLoad: true, tools: [
-        ...(lookupMemory ? [tool(memoryTool, '查工作区的已有记忆和对话证据，或按引用查原话。', memoryInputs,
-          reply(input => memoryToolLookup(lookupMemory, input)), { annotations: { readOnlyHint: true, openWorldHint: false } })] : []),
-        ...(lookupTask ? [tool(taskTool, '根据本批轮次提供的任务 ID 查阅公开的交付或失败结果。', {
-          taskId: z.string().min(1).max(256),
-        }, reply(({ taskId }) => lookupTask(taskId)), { annotations: { readOnlyHint: true, openWorldHint: false } })] : []),
-      ] }) },
+      mcpServers,
     },
   });
   try {
@@ -794,17 +492,10 @@ export async function runClaudeWorker({
   const canCheckBrowser = !manualCompact && typeof checkBrowser === 'function';
   const visualResults = createVisualToolResults(acceptsImages);
   const playwright = !manualCompact && typeof checkSite === 'function' && createPlaywrightServer(checkSite, browserCheckApprovalMs, captureTestWindow, visualResults);
-  const skillAuthorServer = 'workpai_skill_author';
-  const manageSkillTool = `mcp__${skillAuthorServer}__${skillToolName}`;
-  const skillUsageGuidance = projectSkills && [skillDiscoveryGuidance, reviewPlan ? planSkillGuidance : projectSkillGuidance].join(' ');
-  const knowledgeServer = 'workpai_knowledge';
-  const knowledgeToolResult = execute => async input => {
-    try {
-      return { content: [{ type: 'text', text: JSON.stringify(await execute(input)) }] };
-    } catch (error) {
-      return { isError: true, content: [{ type: 'text', text: error.message }] };
-    }
-  };
+  const skillUsageGuidance = projectSkills && skillGuidance(reviewPlan);
+  const projectTools = createProjectTools({
+    lookupKnowledge, projectKnowledge, readKnowledge, manageKnowledge, lookupMemory, projectLedger,
+  });
   const tools = proposeProjectInstructions || reviewPlan
     ? [...readTools, ...(canAskQuestions ? [askUserQuestionTool] : []), ...(reviewPlan && projectSkills ? ['Skill'] : [])]
     : fullAccess ? { type: 'preset', preset: 'claude_code' } : [
@@ -835,13 +526,9 @@ export async function runClaudeWorker({
   let filesForResult;
   const presented = new Map();
   const officeNames = manualCompact ? [] : officeToolNames({ officeKit, acceptsImages, access, presentFiles });
-  const usingOffice = nativeSkills.some(skill => isOfficeSkill(skill.name));
-  const resourceSkills = new Map(nativeSkills.filter(skill => skill.name !== windowsDiagnosisSkill && skill.resourceBase?.kind === 'directory')
-    .map(skill => [skill.name, skill]));
-  const resourceInput = input => {
-    const { data } = skillResourceInput.safeParse(input);
-    return data && resourceSkills.has(data.name) ? data : undefined;
-  };
+  const nativeTools = createNativeSkillTools({
+    nativeSkills, diagnoseWindows, resolveNativeSkill, reviewPlan, runSignal: abortController.signal, fileApprovalTimeoutSeconds,
+  });
   async function captureMutation(path) {
     if (!beginFileChanges || manualCompact) return;
     try {
@@ -878,14 +565,14 @@ export async function runClaudeWorker({
   const decisionFor = async (name, input) => {
     if (projectWorker && projectDirectoryTools.includes(name)) return undefined;
     if (abortController.signal.aborted) return undefined;
-    if (name === loadOfficeSkillTool) return usingOffice && officeSkillInput.safeParse(input).data;
-    if (name === diagnoseAclTool) return diagnoseWindows && !reviewPlan && diagnosisInput.safeParse(input).data;
-    if (name === readSkillResourceTool) return resourceInput(input);
+    if (name === loadOfficeSkillTool || name === diagnoseAclTool || name === readSkillResourceTool) {
+      return nativeTools.inputFor(name, input);
+    }
     if (reviewPlan) {
       if (name === manageSkillTool) return skillManager && planSkillActions.includes(input?.action) ? input : undefined;
-      if (!readTools.includes(name) && ![submitPlanTool, readAttachmentToolName, sourceHistoryTool, sourceImageTool,
-        clockToolName, `mcp__${memoryServer}__${memoryTool}`, `mcp__${projectLedgerServer}__${projectLedgerRead}`,
-        `mcp__${knowledgeServer}__${knowledgeTool}`, `mcp__${knowledgeServer}__${readKnowledgeTool}`, 'Skill'].includes(name)) return undefined;
+      if (projectTools.access.get(name) !== 'read' && !readTools.includes(name) && ![
+        submitPlanTool, readAttachmentToolName, sourceHistoryTool, sourceImageTool, clockToolName, 'Skill',
+      ].includes(name)) return undefined;
       if (name === submitPlanTool) return input;
       if (name === 'Skill' || readTools.includes(name)) {
         return toolInput(workspace, hasSkill, skillResources, 'read-only', name, input).catch(() => undefined);
@@ -906,12 +593,7 @@ export async function runClaudeWorker({
     if (name === parallelToolName) return startParallelWork && parallelJobs.safeParse(input?.jobs).success && input;
     if (name === sourceHistoryTool) return continuation && input;
     if (name === sourceImageTool) return continuation?.image && input;
-    if (name === `mcp__${knowledgeServer}__${knowledgeTool}`) return lookupKnowledge && input;
-    if (name === `mcp__${memoryServer}__${memoryTool}`) return lookupMemory && input;
-    if (name === `mcp__${projectLedgerServer}__${projectLedgerRead}`) return projectLedger && input;
-    if (name === `mcp__${projectLedgerServer}__${projectLedgerWrite}`) return projectLedger?.write && input;
-    if (name === `mcp__${knowledgeServer}__${readKnowledgeTool}`) return readKnowledge && input;
-    if (name === `mcp__${knowledgeServer}__${manageKnowledgeTool}`) return manageKnowledge && input;
+    if (isProjectTool(name)) return projectTools.access.has(name) && input;
     if (name === applyPatchTool || name === workspaceCommandTool) {
       return workspaceToolInput(name, input, access, workspaceServer && workspaceTools, requestCommandAccess);
     }
@@ -985,7 +667,7 @@ export async function runClaudeWorker({
   }, assistantIds, projectWorker ? promptId : undefined) : undefined;
   const sessionFailure = error => sdkSessionFailure({ result, error, sessionId, promptId, submitted, progressed, initialized });
   try {
-    const python = usingOffice ? await officePython?.().catch(() => undefined) : undefined;
+    const python = nativeTools.usingOffice ? await officePython?.().catch(() => undefined) : undefined;
     abortController.signal.throwIfAborted();
     const instructions = nativeSkills.map(skill => skill.name === windowsDiagnosisSkill
       ? `<skill_content name="${windowsDiagnosisSkill}">\n${skill.description}\n${diagnoseWindows
@@ -1022,7 +704,7 @@ export async function runClaudeWorker({
         : '当前会话和子 Agent 可用 DSH 工作区终端运行命令，删除文件使用 apply_patch。越界受阻时说明所需权限与未完成项。'),
       instructions.length && `用户通过斜杠显式加载了本次所附的技能：${nativeSkills.map(skill => skill.name).join('、')}。优先按其说明处理这次请求。只有需要额外技能时才搜索。`,
       requestedSkills.size && `用户为本轮明确选用了技能 ${[...requestedSkills].map(id => `${skillNamespace}:${id}`).join('、')}。通过 Skill 工具读取并遵循这些技能的说明。需要其他技能时再搜索。`,
-      resourceSkills.size && '读取本轮斜杠技能引用的文本资料时，可以用 read_skill_resource，传入技能名和资料相对于技能目录的路径。',
+      nativeTools.hasResources && '读取本轮斜杠技能引用的文本资料时，可以用 read_skill_resource，传入技能名和资料相对于技能目录的路径。',
       skillUsageGuidance,
       mountedCatalog.length && `本会话已挂载的技能，可按 skill 参数直接调用 Skill。\n${JSON.stringify(mountedCatalog)}`,
       useAnySearch && hasSkill(anySearchServer) && anySearchGuidance, useAihot && hasSkill(aihotServer) && aihotGuidance,
@@ -1074,133 +756,13 @@ export async function runClaudeWorker({
         settings: { disableSkillShellExecution: !fullAccess, crossSessionInbound: 'refuse' },
         strictMcpConfig: true,
         mcpServers: {
-          ...(reviewPlan && { [planServer]: createSdkMcpServer({ name: planServer, alwaysLoad: true,
-            tools: [tool(submitPlan, planInstructions, { markdown: z.string().trim().min(1).max(24_000) }, async ({ markdown }) => {
-              proposedPlan = markdown;
-              return { content: [{ type: 'text', text: '方案已提交，等待用户审核。' }] };
-            })],
-          }) }),
+          ...(reviewPlan && createPlanTools(markdown => { proposedPlan = markdown; })),
           ...connectors?.servers,
-          ...((usingOffice || diagnoseWindows || resourceSkills.size) && { [nativeSkillServer]: createSdkMcpServer({
-            name: nativeSkillServer, alwaysLoad: true, timeout: fileApprovalTimeoutSeconds * 1000 + aclRepairTimeoutMs + 5000,
-            tools: [
-              ...(usingOffice ? [tool(loadOfficeSkill, 'Load the DSH Word, PowerPoint, or Excel instructions for the current Office request.',
-                officeSkillInput.shape, async ({ name }, context) => {
-                  const signal = AbortSignal.any([abortController.signal, context?.signal].filter(Boolean));
-                  try {
-                    const skill = await resolveNativeSkill?.(name, signal, { model: true });
-                    signal.throwIfAborted();
-                    if (!skill) throw new Error('此 Office 技能不可用。');
-                    if (skill.resourceBase?.kind === 'directory') resourceSkills.set(name, skill);
-                    return { content: [{ type: 'text', text: nativeSkillInstructions(skill, python) }] };
-                  } catch (error) { return { isError: true, content: [{ type: 'text', text: error.message }] }; }
-                }, { annotations: { readOnlyHint: true } })] : []),
-              ...(resourceSkills.size || usingOffice ? [tool(readSkillResource, 'Read a text reference relative to a DSH skill loaded for this request.',
-                skillResourceInput.shape, async (input, context) => {
-                  try {
-                    const args = resourceInput(input);
-                    if (!args) throw new Error('请指定本轮已经加载的技能。');
-                    const signal = AbortSignal.any([abortController.signal, context?.signal].filter(Boolean));
-                    const text = await readNativeSkillResource(resourceSkills.get(args.name), args.path, signal);
-                    return { content: [{ type: 'text', text }] };
-                  } catch (error) { return { isError: true, content: [{ type: 'text', text: error.message }] }; }
-                }, { annotations: { readOnlyHint: true } })] : []),
-              ...(diagnoseWindows ? [tool(diagnoseAcl, 'Diagnose an unexpected DSH Windows permission denial in this workspace. The user must approve before the bundled script can inspect and repair directory permissions.',
-                diagnosisInput.shape, async ({ path }, context) => {
-                  const signal = AbortSignal.any([abortController.signal, context?.signal].filter(Boolean));
-                  return knowledgeToolResult(() => diagnoseWindows(path, signal))();
-                },
-                { annotations: { destructiveHint: true } })] : []),
-            ],
-          }) }),
+          ...nativeTools.servers(python),
           [clockServerName]: createClockServer(),
-          ...(continuation && { [continuationServer]: createSdkMcpServer({
-            name: continuationServer, alwaysLoad: true,
-            tools: [tool('read_history', 'Read the public source conversation, starting at offset 0. Use nextOffset to read more.',
-              { offset: z.int().nonnegative().optional() }, knowledgeToolResult(({ offset = 0 }) => continuation.history(offset)),
-              { annotations: { readOnlyHint: true } }),
-            ...(continuation.image ? [tool('read_image', 'Read an image attached to the source conversation by its inherited image ID.',
-              { id: z.int().positive() }, async ({ id }) => {
-                try {
-                  const { data, media_type: mimeType } = await continuation.image(id);
-                  return { content: [{ type: 'image', data, mimeType }] };
-                } catch (error) { return { isError: true, content: [{ type: 'text', text: error.message }] }; }
-              }, { annotations: { readOnlyHint: true } })] : [])],
-          }) }),
-          ...(startParallelWork && { [parallelServer]: createSdkMcpServer({
-            name: parallelServer, alwaysLoad: true, timeout: 240_000,
-            tools: [tool('start_work', 'Start separate working copies for project changes the user explicitly asked to run independently or concurrently.',
-              { jobs: parallelJobs }, async (input, context) => {
-                const { data } = parallelJobs.safeParse(input?.jobs);
-                return knowledgeToolResult(() => {
-                  if (!data) throw new ClaudeWorkerError('请提交有效的独立事项。');
-                  return startParallelWork(data, context?.signal);
-                })();
-              })],
-          }) }),
-          ...(proposeProjectInstructions && { [projectInstructionsServer]: createSdkMcpServer({
-            name: projectInstructionsServer, alwaysLoad: true,
-            tools: [tool(projectInstructionsTool, '提交一个项目约定 Markdown 文件的差异供用户审阅。',
-              { patch: z.string().min(1).max(maxProjectInstructionsPatch).describe('单文件 Codex apply_patch 格式。') },
-              knowledgeToolResult(({ patch }) => proposeProjectInstructions(patch, recordMutation)))],
-          }) }),
-          ...(lookupKnowledge && { [knowledgeServer]: createSdkMcpServer({
-            name: knowledgeServer, alwaysLoad: true,
-            tools: [
-              tool(knowledgeTool, knowledgeGuidance, { query: z.string().trim().min(1).max(240), ...(projectKnowledge && {
-                ...knowledgeScopeShape, libraryId: z.uuid().optional().describe('仅检索这个已授权知识库。'),
-              }) },
-                knowledgeToolResult(lookupKnowledge), { annotations: { readOnlyHint: true, openWorldHint: false } }),
-              ...(readKnowledge ? [tool(readKnowledgeTool, readKnowledgeGuidance, readKnowledgeShape,
-                knowledgeToolResult(readKnowledge), { annotations: { readOnlyHint: true, openWorldHint: false } })] : []),
-              ...(manageKnowledge ? [tool(manageKnowledgeTool, manageKnowledgeGuidance, manageKnowledgeShape,
-                knowledgeToolResult(manageKnowledge), { annotations: { destructiveHint: true, openWorldHint: false } })] : []),
-            ],
-          }) }),
-          ...(lookupMemory && { [memoryServer]: createSdkMcpServer({
-            name: memoryServer, alwaysLoad: true,
-            tools: [tool(memoryTool, '查工作区记忆。传 query 搜索，传 source 查原话，或传 decisionId 查同一决定的版本。', {
-              ...memoryInputs, decisionId: z.uuid().optional(),
-            }, knowledgeToolResult(input => memoryToolLookup(lookupMemory, input)),
-            { annotations: { readOnlyHint: true, openWorldHint: false } })],
-          }) }),
-          ...(projectLedger && { [projectLedgerServer]: createSdkMcpServer({
-            name: projectLedgerServer, alwaysLoad: true, tools: [
-              tool(projectLedgerRead, '读取当前项目概览、按任务 ID 查详情，或按关键词、分组、状态和逾期分页查任务，每页 30 条。', workerReadShape,
-                knowledgeToolResult(projectLedger.read), { annotations: { readOnlyHint: true, openWorldHint: false } }),
-              ...(projectLedger.write ? [tool(projectLedgerWrite, '将一项变更立即保存到当前项目任务表。按字段说明填写，只提交有依据且确实改变的字段。信息未知时省略该字段，明确需要清空时才对可空字段传 null。宿主自动关联本轮原话。',
-                { change: workerChange }, knowledgeToolResult(async ({ change }) => {
-                  const { task, group } = await projectLedger.write(change);
-                  if (group) return { group };
-                  const { id, revision, planId, title, status } = task;
-                  return { task: { id, revision, planId, title, status } };
-                }),
-                { annotations: { destructiveHint: true, openWorldHint: false } })] : []),
-            ],
-          }) }),
-          ...(skillManager && { [skillAuthorServer]: createSdkMcpServer({
-            name: skillAuthorServer, alwaysLoad: true,
-            tools: [tool(skillToolName, [skillUsageGuidance, !reviewPlan && skillAuthoringGuide,
-              'list 返回技能清单、total 与分页信息。'].filter(Boolean).join(' '), {
-              action: z.enum(reviewPlan ? planSkillActions : projectSkills ? [...skillActions, 'search', 'use'] : skillActions),
-              id: z.string().optional(), query: z.string().optional().describe(projectSkills
-                ? 'list 使用的清单筛选词。search 填 10～20 个逗号分隔的中英文目标、交付物和领域词组，如 产品官网, 落地页, 静态网站, 前端设计, 产品展示, product website, landing page, marketing site, frontend design, product showcase。'
-                : 'list 使用的清单筛选词。'),
-              ...(projectSkills && { nextStep: z.string().optional().describe('search 必填。填写 10～20 个逗号分隔的中英文行动词组，如 需求澄清, 方案访谈, 确认约束, 界定范围, 梳理目标, requirements clarification, discovery interview, identify constraints, scope definition, design plan。') }),
-              offset: z.number().int().min(0).max(100_000).optional(), limit: z.number().int().min(1).max(100).optional(),
-              ...(!reviewPlan && {
-                description: z.string().optional(), body: z.string().optional(), markdown: z.string().optional(),
-                source: z.string().optional().describe('Public HTTPS URL or local SKILL.md, ZIP file, or skill directory'),
-              }),
-            }, async input => {
-                try {
-                  const result = projectSkills && input.action === 'use' ? await useSkill(input.id) : await skillManager(input);
-                  return { content: [{ type: 'text', text: JSON.stringify(result) }] };
-                } catch (error) {
-                  return { isError: true, content: [{ type: 'text', text: error.message }] };
-                }
-              })],
-          }) }),
+          ...createTaskTools({ continuation, startParallelWork, proposeProjectInstructions, recordMutation }),
+          ...projectTools.servers,
+          ...(skillManager && createSkillAuthorServer({ skillManager, projectSkills, reviewPlan, skillUsageGuidance, useSkill })),
           ...(workspaceServer && { [workspaceServerName]: workspaceServer.server }),
           ...(canCheckBrowser && { [browserServerName]: createBrowserCheckServer(checkBrowser, visualResults) }),
           ...(playwright && { [playwrightServer]: playwright }),

@@ -54,14 +54,18 @@ export async function stageApplicationUpdate({ resources, temporary, version, ic
     join(engine, 'Updater.cs'), join(engine, 'Launcher.cs'), icon, ...(office ? [join(resources, 'primary-runtime')] : []),
   ]);
   const runtime = createHash('sha256').update(JSON.stringify({ lock, nodeArchiveHash, components })).digest('hex');
-  const entry = { name: pkg.name, productName: pkg.productName, version, type: 'module', main: 'boot.mjs', runtime, launcher: 1 };
-  await writeFile(join(root, 'package.json'), JSON.stringify(entry) + '\n');
   const update = await archivePayload(payload, temporary, updateName(version), version, runtime);
   const slot = join(resources, '..');
   const install = join(slot, '../..');
   const attributes = join(temporary, 'LauncherVersion.cs');
   await writeFile(attributes, '[assembly: System.Reflection.AssemblyVersion("' + version + '.0")]\n');
   compile(install, icon, 'WorkPai.exe', 'Launcher.cs', [attributes]);
+  // Ship the exact installer launcher inside the signed runtime tree as well.
+  const launcher = join(root, 'WorkPaiLauncher.exe');
+  await copyFile(join(install, 'WorkPai.exe'), launcher);
+  const entry = { name: pkg.name, productName: pkg.productName, version, type: 'module', main: 'boot.mjs',
+    runtime, launcher: 1, launcherHash: await sha256(launcher) };
+  await writeFile(join(root, 'package.json'), JSON.stringify(entry) + '\n');
   await writeFile(join(install, 'current'), version + '\n');
   const bundle = await archivePayload(slot, temporary, runtimeName(version), version, runtime, 'runtime');
   bundle.treeHash = runtimeDigest(slot);

@@ -466,6 +466,52 @@ test('chat branches snapshot history through the selected reply, including inher
   await assert.rejects(snapshot('assistant:unrelated'), { status: 404 });
 });
 
+test('reopening a project keeps reused native message IDs distinct for chat, memory and branches', async t => {
+  const first = randomUUID();
+  const second = randomUUID();
+  const segments = [sdkSession, randomUUID()];
+  const removed = [];
+  const fixture = await workerFixture(t, async input => {
+    const sessionId = input.promptId === first ? segments[0] : segments[1];
+    await input.onEvent({ type: 'started', sessionId });
+    const text = 'Reply to ' + input.prompt;
+    const at = new Date().toISOString();
+    fixture.history.set(sessionId, [
+      { type: 'user', id: 'user:' + input.promptId, text: input.prompt, at },
+      { type: 'tool', id: 'tool:read', tool: 'Read', at, state: 'completed' },
+      { type: 'assistant', id: 'assistant:reply', text, at },
+    ]);
+    await input.onEvent({ type: 'chat-turn', inputIds: [input.promptId], assistantId: 'reply', assistantIds: ['reply'],
+      status: 'completed', output: text });
+    return { text, sessionId };
+  }, {
+    worktrees: { executionDirectory: async (_id, cwd) => cwd, location: (_id, cwd) => cwd },
+    deleteHistory: async (_dir, ids) => removed.push(...ids),
+  });
+  const conversationId = 'session-main';
+  const cwd = fixture.workspace;
+  const scope = { conversationId, cwd, workerId: projectWorkerId };
+  for (const [id, text] of [[first, 'One'], [second, 'Two']]) {
+    await fixture.service.runProjectWorker({ conversationId, cwd, id, text, resolveModel: () => selectedModel });
+  }
+  const before = await fixture.service.readWorkerSession(scope);
+  await fixture.restart();
+  const { session, entries } = await fixture.service.readWorkerSession(scope);
+  assert.equal(session.id, before.session.id);
+  assert.equal(session.sessionId, segments[1]);
+  const replies = segments.map(id => 'assistant:reply:' + id);
+  assert.deepEqual(entries.filter(row => row.type === 'assistant').map(row => row.id), replies);
+  assert.deepEqual(entries.filter(row => row.type === 'tool').map(row => row.id), segments.map(id => 'tool:read:' + id));
+  const memory = await fixture.service.readProjectMemoryHistory(conversationId, cwd, t.signal);
+  assert.deepEqual(memory.turns.map(turn => turn.entries.map(row => row.id)), [
+    ['user:' + first, replies[0]], ['user:' + second, replies[1]],
+  ]);
+  const branch = await fixture.service.snapshotProjectConversation(conversationId, cwd, t.signal, replies[0]);
+  assert.deepEqual(branch.map(row => row.text), ['One', 'Reply to One']);
+  await fixture.service.deleteConversation(conversationId);
+  assert.deepEqual(removed, segments);
+});
+
 test('memory reads completed public replies in the bound execution directory', async t => {
   const base = 'session-main';
   const readOptions = [];

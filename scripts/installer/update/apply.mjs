@@ -1,14 +1,15 @@
 // Runs inside the active installation. The caller supplies a pipe ID, never a target path.
 import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
 import { access, lstat, mkdtemp, readFile, readdir, rename, rm, statfs, writeFile } from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
 import { basename, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { compareVersions, runtimeDigest, verifyUpdate } from './updates.mjs';
+import { compareVersions, runtimeDigest, sha256, verifyUpdate } from './updates.mjs';
 
 const root = import.meta.dirname;
 const slot = resolve(root, '../..');
@@ -63,6 +64,14 @@ async function extract(receive, update, staging) {
   await rm(archive);
 }
 
+async function launcherBytes(app, pkg) {
+  const source = join(app, 'WorkPaiLauncher.exe');
+  if (pkg.launcher !== 1 || !(await lstat(source)).isFile()) throw new Error('Missing launcher');
+  const bytes = await readFile(source);
+  if (createHash('sha256').update(bytes).digest('hex') !== pkg.launcherHash) throw new Error('Invalid launcher');
+  return bytes;
+}
+
 async function validate(staging, update, current, key) {
   let payload = staging;
   if (update.kind === 'runtime') {
@@ -74,6 +83,7 @@ async function validate(staging, update, current, key) {
         pkg.launcher !== 1 || !(await readFile(join(app, 'update-public.pem'))).equals(key)) {
       throw new Error('Wrong runtime');
     }
+    await launcherBytes(app, pkg);
     payload = join(app, 'v', update.version);
   }
   const pkg = await readJson(join(payload, 'package.json'));
@@ -147,8 +157,36 @@ async function apply(socket, work) {
   }
 }
 
+// 0.1.6 already starts cleanup from the new slot after committing current.
+// Keep the fixed entry usable even when Windows temporarily locks the old EXE.
+async function refreshLauncher(active) {
+  const target = join(install, 'WorkPai.exe');
+  const pkg = await readJson(entry);
+  if (!(await lstat(target)).isFile() || await sha256(target) === pkg.launcherHash) return;
+  const bytes = await launcherBytes(root, pkg);
+  const temporary = join(install, '.launcher-' + randomUUID() + '.tmp');
+  try {
+    await writeFile(temporary, bytes, { flag: 'wx', flush: true });
+    for (let attempt = 0; ; attempt++) {
+      if (await readSlot() !== active) return;
+      try {
+        await rename(temporary, target);
+        break;
+      } catch (error) {
+        if (attempt >= 5 || !['EBUSY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+        await wait(150 * 2 ** attempt);
+      }
+    }
+  } finally {
+    await rm(temporary, { force: true });
+  }
+  await promisify(execFile)(join(root, 'WorkPaiUpdater.exe'), ['refresh-icons'], { windowsHide: true, timeout: 5000 });
+}
+
 async function prune(active) {
-  if (!numericSlot.test(active) || await readSlot() !== active) return;
+  if (!numericSlot.test(active) || slot !== join(slots, active) || await readSlot() !== active) return;
+  // A later update, including a lightweight one, retries any deferred replacement.
+  await refreshLauncher(active).catch(() => {});
   for (const name of await readdir(slots)) {
     const pending = /^\.ready-(\d+\.\d+\.\d+)$/.exec(name);
     const obsolete = numericSlot.test(name) && compareVersions(name, active) < 0;
@@ -160,18 +198,28 @@ async function prune(active) {
 
 async function main() {
   const id = process.argv[2];
-  if (id === 'cleanup') {
-    await prune(basename(slot));
-    return 0;
-  }
-  if (!/^[a-f0-9]{32}$/.test(id)) return 2;
+  if (id !== 'cleanup' && !/^[a-f0-9]{32}$/.test(id)) return 2;
   const channel = '\\\\.\\pipe\\workpai-';
   const lock = createServer(client => client.destroy());
   let socket;
   let work;
   try {
-    lock.listen(channel + 'installer-' + createHash('sha256').update(install.toLowerCase()).digest('hex'));
-    await once(lock, 'listening');
+    const address = channel + 'installer-' + createHash('sha256').update(install.toLowerCase()).digest('hex');
+    // The previous updater may still hold the installation lock while exiting.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        lock.listen(address);
+        await once(lock, 'listening');
+        break;
+      } catch (error) {
+        if (id !== 'cleanup' || error.code !== 'EADDRINUSE' || attempt >= 20) throw error;
+        await wait(250);
+      }
+    }
+    if (id === 'cleanup') {
+      await prune(basename(slot));
+      return 0;
+    }
     try {
       work = await mkdtemp(join(slots, '.prepare-'));
     } catch (error) {

@@ -198,7 +198,7 @@ async function settle(settings, action) {
   return state.phase;
 }
 
-test('Windows checks after 30s and every 12h, defers metered downloads and ignores obsolete switches', async t => {
+test('Windows checks after 30s and every 6h, defers metered downloads and ignores obsolete switches', async t => {
   const directory = await temporary(t);
   await writeFile(join(directory, 'desktop-settings.json'), JSON.stringify({ autoCheck: false, autoDownload: false }));
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -211,7 +211,10 @@ test('Windows checks after 30s and every 12h, defers metered downloads and ignor
   t.mock.timers.tick(1);
   assert.equal(await settle(settings, 'read'), 'metered');
   assert.equal(settings.updateAvailable, true);
-  t.mock.timers.tick(12 * 3_600_000);
+  t.mock.timers.tick(6 * 3_600_000 - 1);
+  assert.equal((await settings.command('read')).phase, 'metered');
+  assert.equal(checks, 1);
+  t.mock.timers.tick(1);
   assert.equal(await settle(settings, 'read'), 'metered');
   assert.equal(checks, 2);
   assert.equal(await settle(settings, 'download'), 'ready');

@@ -10,3 +10,7 @@ export class WorkerMatchError extends WorkerError {
     super(message, 404);
   }
 }
+
+export class ClaudeWorkerError extends Error {}
+
+export const outputLimitMessage = '模型已达到单次输出长度上限。请点击继续，或将任务拆成几步。';

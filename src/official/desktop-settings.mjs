@@ -56,7 +56,7 @@ export function desktopSettings({ app, dataRoot, key, onUpdateChange, confirmIns
     if (packaged && !closed) {
       timer = setTimeout(() => {
         if (!active) void run('check', true);
-        schedule(12 * 3600000);
+        schedule(6 * 3_600_000);
       }, delay);
     }
   }

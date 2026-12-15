@@ -3,6 +3,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { clockToolName } from './clock.mjs';
 import { anySearchInput, anySearchTool } from './anysearch.mjs';
 import { aihotInput, aihotTool } from './aihot.mjs';
+import { assistantEntryId } from './worker-session.mjs';
 import { WorkerError } from './errors.mjs';
 import { maxSkillSearchFieldLength } from './skill-authoring.mjs';
 import { normalizeWorkerQuestions } from './user-questions.mjs';
@@ -195,7 +196,7 @@ function displayRows(bytes, sessionId, workspace, signal, messagesOnly, state) {
         const target = toolTarget(workspace, block.name, block.input);
         const displayArgs = displayToolArguments(block.name, block.input);
         const questions = block.name === 'AskUserQuestion' ? normalizeWorkerQuestions(block.input?.questions) : undefined;
-        if (target !== null && !rows.has(id)) rows.set(id, { id, type: 'tool', tool: block.name, assistantId: `assistant:${providerId}:${sessionId}`,
+        if (target !== null && !rows.has(id)) rows.set(id, { id, type: 'tool', tool: block.name, assistantId: assistantEntryId(providerId, sessionId),
           ...(target && { target }), ...(displayArgs && { displayArgs }), ...(questions && { questions }), state: 'interrupted', at });
       } else if (type === 'user' && block?.type === 'tool_result' && isId(block.tool_use_id)) {
         const entry = rows.get(`tool:${block.tool_use_id}`);

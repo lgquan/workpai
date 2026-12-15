@@ -1,5 +1,17 @@
 # 更新记录
 
+## 0.1.7 Windows release
+
+- The sea otter is 10% larger on Windows desktop shortcuts, the taskbar and the system tray. Upgrading from 0.1.6 refreshes the launcher after the new version starts successfully. Existing shortcuts keep working.
+- WorkPai now checks for updates every six hours while running, down from twelve.
+- Project conversations and memory now share the same logic for replaying history. The Worker also uses a single registry for project tools and permission checks.
+
+### 简体中文
+
+- Windows 桌面快捷方式、任务栏和托盘里的海獭放大了 10%。从 0.1.6 升级时，新版成功启动后会自动更新启动器，原有快捷方式继续可用。
+- 运行期间自动检查更新的间隔从 12 小时缩短到 6 小时。
+- 项目会话和记忆统一了历史消息回放逻辑，Worker 集中管理项目工具注册和权限检查。
+
 ## 0.1.6 Windows release
 
 - After the one-time installer upgrade from 0.1.5 or earlier, both application and runtime updates support Restart now. WorkPai verifies the new version before making it the default. Windows may ask for administrator approval.

@@ -8,13 +8,17 @@ import { playwrightApproval, playwrightInput, playwrightRunMs, windowScreenshotA
 import { runPlaywrightCheck } from '../../../plugins/playwright-check/run.mjs';
 import { workerDataDirectory } from '../data-directory.mjs';
 import { advanceAutomaticProject, applyProjectAction, nextAutomaticProject, prepareProjectDraft, projectExecutionDetails, projectExecutionSnapshot } from '../project-execution.mjs';
+import { createExecutionStatus } from './execution-status.mjs';
+import { createWorkerOutput, recordChatEvent, saveGatewayReasoning, workerTurnMetrics } from './worker-output.mjs';
 import { createChatInput } from './chat-input.mjs';
-import { contextForRecord } from './context-usage.mjs';
+import { assistantEntryId, interruptedAttempts, interruptedProjectTurn, latestNativeRecord, latestSessionContext, pendingStatuses,
+  projectWorkerId, projectWorkerName, resumeSessionId, sameModel, sessionFields, trackedTask, unsharedSessionIds, workerSessionId } from './worker-session.mjs';
+import { inheritedRowId, planMarkdown, projectMemoryHistory, readWorkerEntries, snapshotHistory } from './worker-history.mjs';
 import { taskFileAccess } from './attachments.mjs';
 import { workerAccessModes, limitWorkerAccess, permitsWorkerAccess } from './access.mjs';
 import { browserCheckAction, browserCheckApprovalMs, browserCheckRunMs, browserFingerprint, normalizeBrowserCheck,
   readBrowserResource } from './browser-check.mjs';
-import { ClaudeWorkerError, diagnoseAclTool, listClaudeWorkerSkills, loadOfficeSkillTool, outputLimitMessage, readSkillResourceTool, runClaudeWorker } from './claude.mjs';
+import { ClaudeWorkerError, diagnoseAclTool, listClaudeWorkerSkills, loadOfficeSkillTool, readSkillResourceTool, runClaudeWorker } from './claude.mjs';
 import { WorkerError, WorkerMatchError } from './errors.mjs';
 import { reasoningRejectionMessage, startWorkerGateway } from './gateway.mjs';
 import { parseWorkerHandoff } from './handoff.mjs';
@@ -42,20 +46,15 @@ import { groupSubagentProgress, interruptWorkerSubagents, latestWorkerChecklist,
   updateWorkerSubagent } from './worker-progress.mjs';
 
 export { WorkerError } from './errors.mjs';
-export const projectWorkerId = 'workpai-project-worker';
-export const projectWorkerName = 'WorkPai Worker';
+export { projectWorkerId, projectWorkerName };
 
 const eligibleForFollowUp = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
-const pendingStatuses = new Set(['queued', 'running']);
 const activityLimit = 20;
 const fileApprovalTools = new Set(['Write', 'Edit', 'NotebookEdit']);
 const approvalCollection = 'fileApprovals';
 const sidebarBrowserApproval = 'SidebarBrowser';
 const questionCollection = 'userQuestions';
-const submitPlanTool = 'mcp__workpai_planning__submit_plan';
 const maxWorkerImageBytes = 6 * 1024 * 1024;
-const maxContinuationBytes = 4 * 1024 * 1024;
-const inheritedRowId = (row, index) => `inherited:${index}:${row.id}`;
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu;
 const legacyCredentialRef = 'DSH_EXPERT_ANTHROPIC_API_KEY';
 const temporaryWorkerPrompt = '依据用户原话、附件和工作区内可引用的资料，在授权范围内独立处理交办。自行决定执行和验证方式，交付实际结果和关键证据。';
@@ -182,14 +181,6 @@ function taskTitle(title, prompt) {
   return characters.length > 40 ? characters.slice(0, 39).join('').trimEnd() + '…' : name;
 }
 
-const modelFailures = {
-  'headers-timeout': { errorCode: 'MODEL_HEADERS_TIMEOUT', error: '等待模型服务响应超时。请稍后重试或切换模型。' },
-  'idle-timeout': { errorCode: 'MODEL_IDLE_TIMEOUT', error: '模型长时间没有返回新内容，连接已超时。请点击继续。' },
-  'connection-failed': { errorCode: 'MODEL_CONNECTION_FAILED', error: '无法连接模型服务。请检查网络和模型地址后重试。' },
-  'stream-interrupted': { errorCode: 'MODEL_STREAM_INTERRUPTED', error: '模型回复中断或格式异常。请检查网络后继续。' },
-  'output-limit': { errorCode: 'MAX_OUTPUT_TOKENS', error: outputLimitMessage },
-};
-
 function executionMessage(error) {
   if (error instanceof WorkerError || error instanceof ClaudeWorkerError) return error.message;
   return '未能完成任务，请检查 API Key、网络或所选技能后重试。';
@@ -234,10 +225,6 @@ function addMember(state, { conversationId, workerId, workerName }) {
 
 function permanentWorkers(state) {
   return state.workers.filter(worker => !worker.temporaryScope);
-}
-
-function trackedTask(task) {
-  return task.origin !== 'direct' || (task.workerId === projectWorkerId && task.tracked === true);
 }
 
 function workerInScope(worker, conversationId, workspace) {
@@ -318,43 +305,9 @@ function sameWorkerInput(left, right) {
     && isDeepStrictEqual(left.replyGuidance, right.replyGuidance);
 }
 
-function workerTurnMetrics(event, requests, sessionId, translated) {
-  const assistantIds = new Set(event.assistantIds ?? []);
-  const matched = [];
-  for (const [id, request] of requests) {
-    if (!request.assistantId || !assistantIds.has(request.assistantId)) continue;
-    matched.push(request);
-    requests.delete(id);
-  }
-  const matchedAssistantIds = new Set(matched.map(request => request.assistantId));
-  const gatewayUsage = matchedAssistantIds.size === assistantIds.size
-    ? matched.reduce((total, request) => mergeWorkerUsage(total, request.usage), undefined) : undefined;
-  const usage = translated ? gatewayUsage : event.usage;
-  const assistantId = event.assistantId && sessionId && `assistant:${event.assistantId}:${sessionId}`;
-  if (!assistantId && !matched.length && !event.fileChanges && !event.presentedFiles?.length && !event.memoryTurn) return undefined;
-  return {
-    inputIds: event.inputIds, ...(assistantId && { assistantId }),
-    ...(event.memoryTurn && { settledAt: event.memoryTurn, outcome: event.status }),
-    ...(usage?.complete === true && { usage }),
-    ...(matched.length && { requests: matched }),
-    ...(event.fileChanges && { fileChanges: event.fileChanges }),
-    ...(event.presentedFiles?.length && { presentedFiles: event.presentedFiles }),
-  };
-}
-
 function workerRecords(state, conversationId, workerId, workspace) {
   return state.tasks.select({ conversationId, workerId, workspace }).filter(task => task.conversationId === conversationId
     && task.workerId === workerId && relative(task.workspace, workspace) === '');
-}
-
-function workerSessionId(records) {
-  return records.find(record => record.workerSessionId)?.workerSessionId
-    ?? records.reduce((first, record) => !first || record.createdAt < first.createdAt ? record : first, undefined)?.id;
-}
-
-function sameModel(left, right) {
-  return left?.routeId === right?.routeId && left?.provider === right?.provider
-    && left?.model === right?.model && left?.protocol === right?.protocol;
 }
 
 function attemptReasoning(effective, model, selection) {
@@ -362,62 +315,6 @@ function attemptReasoning(effective, model, selection) {
   const reasoningEffort = followModel ? selection?.reasoningEffort
     : sameModel(effective.reasoningModel, model) ? effective.reasoningEffort : undefined;
   return { followModel, reasoningEffort: reasoningEffort ?? 'default' };
-}
-
-function saveGatewayReasoning(task, sessionId, rows, replay) {
-  task.gatewayReasoning ??= [];
-  let history = task.gatewayReasoning.find(item => item.sessionId === sessionId);
-  if (!history) {
-    history = { sessionId, rows: [], replay: [] };
-    task.gatewayReasoning.push(history);
-  }
-  const entries = new Map(history.rows.map(row => [row.id, row]));
-  for (const row of rows) entries.set(row.id, row);
-  history.rows = [...entries.values()].slice(-240);
-  if (replay.size) {
-    const groups = new Map();
-    for (const [id, text] of replay) {
-      if (!groups.has(text)) groups.set(text, []);
-      groups.get(text).push(id);
-    }
-    history.replay.push(...[...groups].map(([text, ids]) => ({ ids, text })));
-  }
-}
-
-function latestClaudeContext(records, sessionId, model) {
-  const latest = records.reduce((previous, record) => {
-    const sample = record.contextUsage;
-    return sample && sample.sessionId === sessionId && sameModel(record.model, model)
-      && (!previous || sample.sampledAt >= previous.contextUsage.sampledAt) ? record : previous;
-  }, undefined);
-  return contextForRecord(latest);
-}
-
-function latestNativeRecord(records) {
-  const startedAt = record => record.sessionStartedAt ?? record.attemptCreatedAt ?? record.updatedAt;
-  return records.reduce((latest, record) => record.sessionId && (!latest || startedAt(record) >= startedAt(latest))
-    ? record : latest, undefined);
-}
-
-function interruptedProjectTurn(task) {
-  const first = task?.chatInputs?.[0];
-  return task?.workerId === projectWorkerId && task.origin === 'direct' && first?.fromProjectComposer
-    && !first.manualCompact && !task.queueRemoved && task.progress !== '排队消息已删除。'
-    && ['cancelled', 'failed', 'interrupted'].includes(task.status);
-}
-
-// Walk consecutive Continue clicks back to the user's original request, even across restarts.
-function interruptedAttempts(records, sourceId) {
-  const byId = new Map(records.map(record => [record.id, record]));
-  const attempts = [];
-  while (sourceId) {
-    const source = byId.get(sourceId);
-    if (!source) throw new WorkerError('无法找到中断的任务，请重新发送要求。', 409);
-    attempts.push(source);
-    byId.delete(sourceId);
-    sourceId = source.chatInputs[0].resumeFrom;
-  }
-  return attempts.reverse();
 }
 
 function recoveryPrompt(attempts, entries) {
@@ -535,7 +432,8 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
   profilePrompt = () => '',
   knowledge, lookupMemory, openProjectLedger, resolveProjectModel, workerOnly = false,
   defaultProjectPermission = () => 'workspace-write',
-  worktrees, dispatchProjectWork, onProjectReply, run = runClaudeWorker, startGateway = startWorkerGateway, readTranscript = readClaudeTranscript, beforeSave }) {
+  worktrees, dispatchProjectWork, onProjectReply, run = runClaudeWorker, startGateway = startWorkerGateway,
+  readTranscript = readClaudeTranscript, deleteHistory = deleteClaudeHistory, beforeSave }) {
   const reserveWorkspaceWrite = createWorkspaceWrites();
   const directory = workerDataDirectory(dataRoot);
   const configDir = join(directory, 'claude');
@@ -1560,16 +1458,9 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     const usageRequests = [];
     const requestSamples = new Map();
     const requestContexts = new Map();
-    const reasoningReplay = new Map();
-    const recordedReplay = new Map();
-    const pendingReasoning = new Map();
-    const pendingReplay = new Map();
     let output;
     let started = false;
     let runError;
-    let modelError;
-    let modelRequest;
-    let observeChildModelActivity;
     let progressInputId;
     const speechKey = JSON.stringify([task.conversationId, task.workerId, runtime.promptId]);
     function notifyVoiceSpeech(update) {
@@ -1671,106 +1562,22 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     let skillInstallReceipt;
     let skillInstallError;
 
-    function sessionFields(sessionId) {
-      if (!sessionId) return {};
-      const current = getTask(state, task.id);
-      const archive = current.sessionId && current.sessionId !== sessionId
-        ? [...new Set([...(current.archivedSessionIds ?? []), current.sessionId])] : undefined;
-      return { sessionId, sessionStartedAt: new Date().toISOString(), ...(archive && { archivedSessionIds: archive }) };
-    }
-
-    function setExecution(stage, { at = new Date().toISOString(), attempt, maxAttempts, retryAt, retryReason } = {}) {
-      runtime.lastActivityAt = at;
-      if (runtime.waitingForWrite && stage !== 'stopping') stage = 'waiting-workspace-write';
-      const previous = runtime.execution;
-      runtime.execution = stage ? {
-        stage, since: previous?.stage === stage ? previous.since : at,
-        updatedAt: at, ...(attempt !== undefined && { attempt, maxAttempts, retryAt }),
-        ...(stage === 'retrying-model' && { retryReason: retryReason ?? modelRequest?.retryReason ?? modelError?.diagnostic }),
-        ...(modelRequest?.stage === stage && { requestStartedAt: modelRequest.startedAt }),
-      } : undefined;
-      publishWorker(task);
-    }
-
-    const assistantForTool = new Map();
-    function onModelActivity(event) {
-      if (signal.aborted) return;
-      void Promise.resolve(observeChildModelActivity?.(event)).catch(() => {});
-      if (event.type === 'tool-call') {
-        if (event.assistantId) assistantForTool.set(event.toolUseId, event.assistantId);
-        if (assistantForTool.size > 512) assistantForTool.delete(assistantForTool.keys().next().value);
-        return;
-      }
-      if (event.type === 'start') {
-        // A stream can fall back to a non-streaming request without an SDK api_retry event.
-        const retryReason = modelError?.diagnostic ?? runtime.execution?.retryReason;
-        modelError = undefined;
-        modelRequest = {
-          id: event.requestId, stage: retryReason ? 'retrying-model' : 'waiting-model', startedAt: event.at,
-          retryReason, nonStreaming: event.nonStreaming,
-        };
-      } else {
-        if (event.requestId !== modelRequest?.id) return;
-        if (event.type === 'output') {
-          const stages = { reasoning: 'receiving-reasoning', text: 'receiving-text', tool: 'receiving-tool' };
-          modelRequest.stage = stages[event.outputKind] ?? 'receiving-model';
-        }
-        if (event.type === 'end') {
-          // Some endpoints reject the SDK's non-streaming fallback. Keep the original interruption.
-          const fallbackRejected = modelRequest.nonStreaming && event.httpStatus === 400 && !modelError;
-          const diagnostic = event.diagnostic ?? (fallbackRejected ? modelRequest.retryReason : undefined);
-          modelRequest = undefined;
-          if (Object.hasOwn(modelFailures, diagnostic)) {
-            modelError = { ...modelFailures[diagnostic], diagnostic };
-          }
-          if (event.httpStatus === 402) modelError = {
-            errorCode: 'QUOTA', error: '模型服务账户或额度不可用（HTTP 402）。请检查余额或切换模型后继续。',
-          };
-        }
-      }
-      if (runtime.execution?.stage === 'compacting') runtime.lastActivityAt = event.at;
-      else setExecution(modelRequest?.stage, event);
-    }
-
-    function updateAssistantEntry({ id: messageId, text, partial }, field) {
-      if (typeof messageId !== 'string' || typeof text !== 'string') return;
-      const id = `assistant:${messageId}`;
-      const previous = runtime.entries.get(id);
-      const row = { id, type: 'assistant', text: '', ...previous, at: previous?.at ?? new Date().toISOString(), [field]: text };
-      row[field === 'text' ? 'partial' : 'reasoningPartial'] = partial === true;
-      runtime.entries.set(id, row);
-      publishWorker(task);
-      return row;
-    }
-
-    function onGatewayReasoning(event, partial = true) {
-      if (signal.aborted || !event.text) return;
-      const row = updateAssistantEntry({ ...event, partial }, 'reasoning');
-      if (row) pendingReasoning.set(row.id, { id: row.id, reasoning: row.reasoning, at: row.at,
-        ...(partial && { reasoningInterrupted: true }),
-      });
-    }
-
-    async function persistReasoning(sessionId) {
-      if (!sessionId || (!pendingReasoning.size && !pendingReplay.size)) return;
-      const rows = [...pendingReasoning.values()];
-      const replay = new Map(pendingReplay);
-      pendingReasoning.clear();
-      pendingReplay.clear();
-      try {
-        await transaction(draft => saveGatewayReasoning(getTask(draft, task.id), sessionId, rows, replay));
-      } catch (error) {
-        for (const row of rows) if (!pendingReasoning.has(row.id)) pendingReasoning.set(row.id, row);
-        for (const [id, text] of replay) if (!pendingReplay.has(id)) pendingReplay.set(id, text);
-        throw error;
-      }
-    }
+    const publish = () => publishWorker(task);
+    const execution = createExecutionStatus({ runtime, signal, publish });
+    const messages = createWorkerOutput({
+      runtime, signal, publish,
+      onText: projectChat ? (event, row) => {
+        notifyVoiceSpeech({ type: 'text', id: event.id, text: row.text });
+        publishProjectReply({ type: 'text', id: row.id, text: row.text, partial: event.partial === true });
+      } : undefined,
+      saveReasoning: (sessionId, rows, replay) => transaction(draft => saveGatewayReasoning(getTask(draft, task.id), sessionId, rows, replay)),
+    });
 
     function onStop() {
       runtime.input.close();
       notifyVoiceSpeech({ type: 'reset' });
       publishProjectReply({ type: 'cancel' });
-      setExecution('stopping');
+      execution.setExecution('stopping');
     }
     signal.addEventListener('abort', onStop, { once: true });
     try {
@@ -1793,14 +1600,14 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         toolSignal.throwIfAborted();
         reservation ??= reserveWorkspaceWrite(cwd, toolSignal === signal ? signal : AbortSignal.any([signal, toolSignal]), () => {
           runtime.waitingForWrite = true;
-          setExecution('waiting-workspace-write');
+          execution.setExecution('waiting-workspace-write');
         }).then(release => {
           runtime.releaseWrite = release;
         }).finally(() => {
           if (!runtime.releaseWrite) reservation = undefined;
           if (!runtime.waitingForWrite) return;
           runtime.waitingForWrite = false;
-          if (!signal.aborted) setExecution(modelRequest?.stage);
+          execution.resumeAfterWrite();
         });
         return reservation.then(() => toolSignal.throwIfAborted());
       };
@@ -1818,19 +1625,8 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       if (reviewPlan && state.projectPlans?.[task.conversationId]?.id !== runtime.planModeId) {
         throw new WorkerError('计划模式已退出。', 409);
       }
-      const prior = latestNativeRecord(records);
-      const resume = task.attemptKind === 'legacy' && task.sessionId
-        ? task.sessionId : prior && sameModel(prior.model, task.model) ? prior.sessionId : undefined;
-      if (resume) {
-        for (const record of records) {
-          if (!sameModel(record.model, task.model)) continue;
-          const replay = record.gatewayReasoning?.find(item => item.sessionId === resume)?.replay ?? [];
-          for (const { ids, text } of replay) {
-            for (const id of ids) reasoningReplay.set(id, text);
-          }
-        }
-        for (const [id, text] of reasoningReplay) recordedReplay.set(id, text);
-      }
+      const resume = resumeSessionId(task, records);
+      if (resume) messages.restoreReplay(records, task.model, resume);
       let continuation;
       if (inherited?.rows.length && !manualCompact) {
         const inheritedImages = uniqueAttachments(inherited.rows.flatMap(row => row.imageAttachments ?? []));
@@ -1854,7 +1650,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         };
       }
       if (manualCompact && !resume) throw new WorkerError('请先用当前模型完成一轮对话，再压缩会话。');
-      const previousContextWindow = manualCompact && latestClaudeContext(records, resume, task.model)?.contextWindow;
+      const previousContextWindow = manualCompact && latestSessionContext(records, resume, task.model)?.contextWindow;
       const worker = resolveWorker(state, task.workerId);
       if (!worker) throw new WorkerError('找不到这个专家。', 404);
       const access = limitWorkerAccess(currentTask.config.access,
@@ -1928,25 +1724,16 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         const officeNames = manualCompact ? [] : officeToolNames({ officeKit: reviewPlan || initializeInstructions ? undefined : officeKit,
           access, acceptsImages: route.acceptsImages, presentFiles: reviewPlan ? undefined : presentFiles });
         gateway = await startGateway({
-          ...route, signal, onModelActivity, reasoning: reasoning.gateway, reasoningReplay,
+          ...route, signal, onModelActivity: execution.onModelActivity, reasoning: reasoning.gateway, reasoningReplay: messages.reasoningReplay,
           excludedTools: new Set([...unavailableOfficeTools(officeNames),
             ...(!canDiagnose ? [diagnoseAclTool] : []),
             ...(!usesOfficeSkill ? [loadOfficeSkillTool] : []),
             ...(!usesOfficeSkill && !nativeSkills.some(skill => skill.name !== windowsDiagnosisSkill && skill.resourceBase?.kind === 'directory')
               ? [readSkillResourceTool] : []),
           ]),
-          onReasoningRejection(message = reasoningRejectionMessage) { modelError = { error: message }; },
-          onReasoning: onGatewayReasoning,
-          async onReasoningEnd(event) {
-            if (signal.aborted) return;
-            onGatewayReasoning(event, false);
-            for (const [id, text] of event.replay ?? []) {
-              if (recordedReplay.get(id) === text) continue;
-              recordedReplay.set(id, text);
-              pendingReplay.set(id, text);
-            }
-            await persistReasoning(runtime.sessionId);
-          },
+          onReasoningRejection(message = reasoningRejectionMessage) { execution.onReasoningRejection(message); },
+          onReasoning: messages.onGatewayReasoning,
+          onReasoningEnd: messages.onReasoningEnd,
           onRequest({ context, ...sample }) {
             if (context && sample.assistantId) requestContexts.set(sample.assistantId, context);
             requestSamples.set(sample.requestId, sample);
@@ -2148,10 +1935,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         access: initializeInstructions ? 'read-only' : access, cwd, configDir, apiKey: gateway?.apiKey ?? route.apiKey,
         baseUrl: gateway?.baseUrl,
         gatewayMode: translated, model: route.model, sessionId, signal, contextWindow: route.contextWindow, requestContexts,
-        subscribeModelActivity(listener) {
-          observeChildModelActivity = listener;
-          return () => { if (observeChildModelActivity === listener) observeChildModelActivity = undefined; };
-        },
+        subscribeModelActivity: execution.subscribeModelActivity,
         reasoning: reasoning.claude,
         previousContextWindow,
         ...(!manualCompact && { requestUserQuestions: request => requestUserQuestions(task, runtime, interactionLifetime.signal, request) }),
@@ -2187,14 +1971,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         async onEvent(event) {
           if (signal.aborted && getTask(state, task.id).transferredToTaskId) return;
           if (event.type === 'chat-text' || event.type === 'chat-reasoning') {
-            if (!signal.aborted) {
-              const isText = event.type === 'chat-text';
-              const row = updateAssistantEntry(event, isText ? 'text' : 'reasoning');
-              if (projectChat && isText && row) {
-                notifyVoiceSpeech({ type: 'text', id: event.id, text: row.text });
-                publishProjectReply({ type: 'text', id: row.id, text: row.text, partial: event.partial === true });
-              }
-            }
+            messages.onMessage(event);
             return;
           }
           if (event.type === 'chat-input' || event.type === 'chat-turn') {
@@ -2217,28 +1994,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
               }
             }
             await transaction(draft => {
-              const record = getTask(draft, task.id);
-              if (event.type === 'chat-turn') {
-                const at = new Date().toISOString();
-                for (const checklist of record.checklists ?? []) {
-                  if (checklist.inputIds.some(id => ids.includes(id))) checklist.finishedAt ??= at;
-                }
-              }
-              if (event.type === 'chat-turn' && ids.includes(runtime.promptId)) {
-                runtime.primaryOutcome.activity = structuredClone(record.activity ?? []);
-              }
-              if (turnMetrics) {
-                record.turnMetrics ??= [];
-                record.turnMetrics.push(turnMetrics);
-              }
-              for (const input of record.chatInputs ?? []) {
-                if (!ids.includes(input.id) || input.state !== 'queued') continue;
-                input.state = 'accepted';
-                if (input.steered && event.admittedAt) {
-                  input.admittedAt = event.admittedAt;
-                  if (event.sameTurnAs) input.steeredAfter = event.sameTurnAs;
-                }
-              }
+              recordChatEvent(getTask(draft, task.id), runtime, event, ids, turnMetrics);
             }, () => {
               if (event.type === 'chat-turn') runtime.input.settle(ids);
             });
@@ -2273,13 +2029,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
             return;
           }
           if (event.type === 'execution') {
-            if (signal.aborted) return;
-            if (event.stage === 'retrying-model') modelRequest = undefined;
-            if (event.stage === null && runtime.execution?.stage === 'compacting') {
-              setExecution(modelRequest?.stage, event);
-            } else if (!modelRequest || ![null, 'waiting-model'].includes(event.stage)) {
-              setExecution(event.stage, event);
-            }
+            execution.onExecution(event);
             return;
           }
           if (event.type === 'usage') {
@@ -2293,26 +2043,17 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
             return;
           }
           if (event.type === 'activity' && !signal.aborted && typeof event.id === 'string' && event.id.length <= 256) {
-            const reply = assistantForTool.get(event.id);
-            const assistantId = reply && runtime.sessionId && `assistant:${reply}:${runtime.sessionId}`;
+            const assistantId = execution.toolAssistantId(event.id);
             const changed = await updateTask(task.id, {}, { event: { ...event, assistantId } });
             const row = changed.activity.find(item => item.id === event.id);
-            if (row) {
-              const { tool, target, state, startedAt, updatedAt, agentId, resultPreview, resultImages, resultImagesOnlySaved, displayArgs, durationMs } = row;
-              const id = `tool:${row.id}`;
-              runtime.entries.set(id, { id, type: 'tool', tool, target, state, at: startedAt, toolUseId: row.id,
-                ...(row.assistantId && { assistantId: row.assistantId }),
-                ...(resultPreview && { text: resultPreview }), ...(resultImages && { resultImages, resultImagesOnlySaved }), ...(displayArgs && { displayArgs }),
-                ...(durationMs !== undefined && { durationMs }),
-                ...(state !== 'running' && { finishedAt: updatedAt }), ...(agentId && { agentId }) });
-            }
+            if (row) messages.onActivity(row);
             return;
           }
           const fields = {};
           if (event.type === 'started') {
             if (runtime.sessionId === event.sessionId) return;
             runtime.sessionId = event.sessionId;
-            Object.assign(fields, sessionFields(event.sessionId));
+            Object.assign(fields, sessionFields(getTask(state, task.id), event.sessionId));
             fields.phase = 'running';
             fields.progress = `${projectWorkerName} 已开始执行。`;
           } else if (event.type === 'progress') {
@@ -2323,7 +2064,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
             if (event.type === 'started' && runtime.saveInBackground) void updated.catch(stopQueue);
             else await updated;
           }
-          if (event.type === 'started') await persistReasoning(runtime.sessionId);
+          if (event.type === 'started') await messages.persistReasoning(runtime.sessionId);
         },
       });
       const runWorker = async (sessionId, prompt) => {
@@ -2373,14 +2114,11 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         runtime.input = createChatInput({ id: runtime.promptId }, [], controller.signal);
         progressInputId = undefined;
         runtime.primaryOutcome = undefined;
-        reasoningReplay.clear();
-        assistantForTool.clear();
-        recordedReplay.clear();
-        pendingReplay.clear();
+        messages.resetReplay();
         requestSamples.clear();
         requestContexts.clear();
         runtime.requestSamples.clear();
-        setExecution('continuing');
+        execution.continueInNewSession();
         await updateTask(task.id, { progress: '正在接续会话。' });
         output = await runWorker(undefined, attempts ? prompt : openingPrompt(prompt, previous));
       }
@@ -2397,12 +2135,14 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       if (gateway) await gateway.close().catch(error => { runError ??= error; });
       signal.removeEventListener('abort', onStop);
     }
-    await persistReasoning(output?.sessionId ?? runtime.sessionId).catch(error => { runError ??= error; });
+    await messages.persistReasoning(output?.sessionId ?? runtime.sessionId).catch(error => { runError ??= error; });
 
     if (!translated && !attemptUsage && output?.usage) attemptUsage = sdkTurnUsage(output.usage, !runError);
     if (started && !attemptUsage && (runError || translated)) attemptUsage = { complete: false };
     const metrics = attemptUsage ? { usage: mergeWorkerUsage(task.usage, attemptUsage) } : {};
     if (usageRequests.length) metrics.usageRequests = [...(task.usageRequests ?? []), ...usageRequests];
+    const finalSession = output?.sessionId && output.sessionId !== runtime.sessionId
+      ? sessionFields(getTask(state, task.id), output.sessionId) : undefined;
     const delegatedOutcome = !projectPlanning && !verifySkillInstall
       && (runtime.separateTurn || (runError && runtime.primaryOutcome?.status === 'completed'))
       ? runtime.primaryOutcome : undefined;
@@ -2410,7 +2150,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       await updateTask(task.id, { ...metrics, status: closed ? 'interrupted' : 'cancelled',
         progress: closed ? '应用关闭时任务中断。' : '任务已取消。', error: '' }, { delegatedOutcome });
     } else if (runError && !skillInstallReceipt) {
-      if (!modelError && runError.diagnosticCode === 'SDK_MAX_OUTPUT_TOKENS') modelError = modelFailures['output-limit'];
+      const modelError = execution.failure(runError);
       await updateTask(task.id, { ...metrics,
         status: 'failed', progress: '任务执行失败。',
         error: modelError?.error ?? executionMessage(runError), errorCode: modelError?.errorCode,
@@ -2418,18 +2158,18 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     } else if (verifySkillInstall && !skillInstallReceipt) {
       await updateTask(task.id, { ...metrics, status: 'failed', progress: '技能安装未完成。',
         error: skillInstallError ? `技能安装失败。${boundedText(skillInstallError, 400)}` : '未取得技能安装回执，请查看专家原始回复。',
-        result: boundedText(output.text, 30_000), ...(output.sessionId !== runtime.sessionId && sessionFields(output.sessionId)) });
+        result: boundedText(output.text, 30_000), ...finalSession });
     } else if (projectPlanning && !runtime.primaryOutcome?.handoff?.projectPlan) {
       await updateTask(task.id, { ...metrics, status: 'failed', progress: '开工方案未提交。',
         error: '专家未提交可用于确认开工的方案和验收条件。', result: boundedText(output.text, 30_000),
-        ...(output.sessionId !== runtime.sessionId && sessionFields(output.sessionId)) });
+        ...finalSession });
     } else {
       const result = skillInstallReceipt ? `WorkPai 技能库安装回执：${JSON.stringify(skillInstallReceipt)}${output?.text ? `\n\n${output.text}` : ''}` : output.text;
       await updateTask(task.id, { ...metrics, status: 'completed', progress: '任务已完成。', error: '',
         result: boundedText(result, 30_000),
         ...(runtime.planModeId && output.proposedPlan && { planProposal: output.proposedPlan }),
         ...((projectPlanning || !runtime.separateTurn) && runtime.primaryOutcome?.handoff && { handoff: runtime.primaryOutcome.handoff }),
-        ...(output?.sessionId !== runtime.sessionId && sessionFields(output?.sessionId)),
+        ...finalSession,
       }, { delegatedOutcome });
     }
   }
@@ -2698,159 +2438,10 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     };
   }
 
-  async function workerEntries(records, workspace, signal, compactRecovery, messagesOnly = false, forMemory = false, transcriptCache) {
+  function workerEntries(records, workspace, signal, options) {
     const live = records.find(record => pendingStatuses.has(record.status) && running.has(record.id));
     const runtime = live && running.get(live.id);
-    const liveEntries = forMemory ? [] : [...(runtime?.entries.values() ?? [])];
-    const liveSession = runtime?.sessionId ?? live?.sessionId ?? live?.id;
-    const rows = new Map();
-    const histories = new Map();
-    const sessionIds = new Set(records.flatMap(record => [...(record.archivedSessionIds ?? []), record.sessionId]).filter(Boolean));
-    const entryId = (row, sessionId) => row.type === 'user' ? row.id : `${row.id}:${sessionId}`;
-    for (const sessionId of sessionIds) {
-      const onManualCompact = compactRecovery?.sessionId === sessionId && (sample => {
-        if (sample.at >= compactRecovery.attemptCreatedAt && sample.at <= compactRecovery.updatedAt) {
-          compactRecovery.usedTokens = sample.usedTokens;
-        }
-      });
-      const history = await readTranscript({ configDir, workspace, sessionId, signal, onManualCompact, messagesOnly, forMemory,
-        cache: transcriptCache });
-      histories.set(sessionId, history);
-      for (const row of history) {
-        const id = entryId(row, sessionId);
-        rows.set(id, { ...row, id, ...(row.type === 'tool' && { toolUseId: row.id.slice('tool:'.length), sessionId }) });
-      }
-    }
-    for (const task of records) {
-      const sessionKey = task.sessionId ?? task.id;
-      const history = histories.get(task.sessionId) ?? [];
-      const inputs = task.chatInputs ?? [];
-      const compact = inputs.find(input => input.manualCompact === true);
-      const assignmentText = task.sourceRequests?.length && !task.projectPlanning && !task.projectExecutionId
-        ? task.sourceRequests.map(request => request.text).join('\n\n') : task.prompt;
-      const assignment = trackedTask(task) && {
-        taskId: task.id,
-        ...(task.imageAttachments?.length && { imageAttachments: task.imageAttachments }),
-        ...(task.fileAttachments?.length && { fileAttachments: task.fileAttachments }),
-      };
-      for (const { sessionId, rows: storedRows } of task.gatewayReasoning ?? []) {
-        for (const row of storedRows) {
-          const id = entryId({ ...row, type: 'assistant' }, sessionId);
-          const previous = rows.get(id);
-          rows.set(id, { type: 'assistant', text: '', ...previous, ...row, id });
-        }
-      }
-      for (const input of inputs) {
-        const id = `user:${input.id}`;
-        if (input === compact) {
-          rows.set(id, { id, type: 'command', name: 'compact', at: input.at, status: task.status,
-            ...(task.error && { error: task.error }),
-            ...(!pendingStatuses.has(task.status) && { finishedAt: task.updatedAt }),
-          });
-          continue;
-        }
-        // The SDK transcript can contain only the last message of a batch. Use the
-        // live receipt and reinsert the batch in submission order for timestamp ties.
-        if (input.steered && (task === live || input.admittedAt)) rows.delete(id);
-        const state = rows.has(id) ? 'accepted' : input.state;
-        const isAssignment = input === inputs[0] && input.text === task.prompt;
-        // Replace the SDK's internal resume prompt, including receipts saved by earlier versions.
-        const entry = input.resumeFrom ? { type: 'resume' } : { type: 'user', text: isAssignment ? assignmentText : input.text };
-        // A queued prompt may have been written long before the step that first used it.
-        rows.set(id, { id, ...entry, state, at: input.admittedAt ?? input.at, ...(isAssignment && assignment),
-          ...(input.id === task.attemptInputId && interruptedProjectTurn(task) && {
-            turnOutcome: { status: task.status, error: task.error, errorCode: task.errorCode },
-          }),
-          ...(input.steeredAfter && { steeredAfter: input.steeredAfter }),
-          ...(state === 'queued' && task.queuedBehindWork === false && { queuedBehindWork: false }),
-          ...(state === 'queued' && input.steered && { steered: true }),
-          ...(input.imageAttachments && { imageAttachments: input.imageAttachments }),
-          ...(input.fileAttachments && { fileAttachments: input.fileAttachments }),
-        });
-      }
-      if (!inputs.some(input => input.text === task.prompt)) {
-        const original = history.find(row => row.type === 'user' && row.text === task.prompt);
-        const id = original?.id ?? `prompt:${task.id}`;
-        rows.set(id, { id, type: 'user', text: assignmentText, at: original?.at ?? task.createdAt, ...assignment });
-      }
-      for (const activity of task.activity ?? []) {
-        const id = `tool:${activity.id}:${sessionKey}`;
-        const previous = rows.get(id);
-        const resultImages = activity.resultImages ?? (activity.resultImage ? [activity.resultImage] : undefined);
-        rows.set(id, { id, type: 'tool', tool: activity.tool, target: activity.target, at: activity.startedAt,
-          ...(activity.assistantId && { assistantId: activity.assistantId }),
-          ...(activity.displayArgs && { displayArgs: activity.displayArgs }),
-          ...(activity.resultPreview && !resultImages && { text: activity.resultPreview }),
-          ...(activity.durationMs !== undefined && { durationMs: activity.durationMs }),
-          ...(activity.state !== 'running' && { finishedAt: activity.updatedAt }),
-          ...previous, ...(resultImages && { resultImages, resultImagesOnlySaved: activity.resultImagesOnlySaved, text: activity.resultPreview }),
-          state: previous?.finishedAt ? previous.state : activity.state,
-          toolUseId: activity.id, sessionId: sessionKey, ...(activity.agentId && { agentId: activity.agentId }) });
-      }
-      for (const entry of [...(task.subagents ?? []), ...(task.checklists ?? [])]) rows.set(entry.id, entry);
-      if (!compact && task.status === 'completed' && task.result && !history.some(row => row.type === 'assistant'
-        && row.text
-        && row.at >= (task.attemptCreatedAt ?? task.createdAt) && row.at <= task.updatedAt)) {
-        const id = `result:${task.attemptInputId ?? task.id}`;
-        rows.set(id, { id, type: 'assistant', text: task.result, at: task.updatedAt });
-      }
-    }
-    for (const row of liveEntries) {
-      const id = entryId(row, liveSession);
-      const previous = rows.get(id);
-      const merged = { ...previous, ...row, id, at: previous?.at ?? row.at };
-      if (row.type === 'tool') merged.sessionId = liveSession;
-      if (row.type === 'assistant') {
-        if (!row.text || (row.partial && previous?.text?.length >= row.text.length)) {
-          merged.text = previous?.text ?? '';
-          merged.partial = false;
-        }
-        if (row.reasoningPartial && previous?.reasoning?.length > row.reasoning.length) {
-          merged.reasoning = previous.reasoning;
-          merged.reasoningPartial = false;
-        }
-      }
-      rows.set(id, merged);
-    }
-    if (!messagesOnly) {
-      for (const task of records) {
-        const sessionId = task.sessionId ?? task.id;
-        if (task.workerId === projectWorkerId) {
-          for (const entry of task.userQuestions ?? []) {
-            const callId = `tool:${entry.toolUseId}:${sessionId}`;
-            const call = rows.get(callId);
-            if (call?.tool !== 'AskUserQuestion') continue;
-            rows.set(callId, { ...call, questions: entry.questions, questionStatus: entry.status,
-              ...(entry.status === 'answered' && { answers: entry.answers }) });
-          }
-        }
-        if (!task.planProposal) continue;
-        const call = task.activity?.findLast(row => row.tool === submitPlanTool && row.state === 'completed');
-        if (call) {
-          const id = `tool:${call.id}:${sessionId}`;
-          const row = rows.get(id);
-          if (row) rows.set(id, { ...row, planReviewId: task.id, planMarkdown: planMarkdown(task.planProposal) });
-        }
-      }
-      // Publish the final plan invocation with its saved Markdown once the planning turn settles.
-      if (live?.chatInputs?.[0]?.planModeId) {
-        for (const [id, row] of rows) {
-          if (row.tool === submitPlanTool && row.sessionId === liveSession && row.at >= (live.attemptCreatedAt ?? live.createdAt)) {
-            rows.delete(id);
-          }
-        }
-      }
-    }
-    const ordinary = [];
-    const progress = [];
-    for (const row of rows.values()) {
-      (row.type === 'subagent' || row.type === 'checklist' ? progress : ordinary).push(row);
-    }
-    const byTime = (left, right) => left.at.localeCompare(right.at);
-    ordinary.sort(byTime);
-    if (messagesOnly) return ordinary.filter(row => (row.type === 'user' && row.state === 'accepted') || (row.type === 'assistant' && row.text));
-    // Keep the complete projected log. DSH loads its event window from the tail and pages older events as needed.
-    return [...ordinary, ...progress].sort(byTime);
+    return readWorkerEntries(records, { readTranscript, configDir, workspace, signal, live, runtime, ...options });
   }
 
   function queueContinuation(draft, task, worker, input, conversationId, selection, legacy = false) {
@@ -2897,10 +2488,6 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
 
   function planState(draft, conversationId) {
     return Object.hasOwn(draft.projectPlans ?? {}, conversationId) ? draft.projectPlans[conversationId] : undefined;
-  }
-
-  function planMarkdown(markdown) {
-    return /^#\s+\S/u.test(markdown.trim()) ? markdown : `# 实施方案\n\n${markdown}`;
   }
 
   function planReview(records, mode) {
@@ -3290,10 +2877,8 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         const all = draft.tasks.select();
         const targets = all.filter(task => conversationIds.has(task.conversationId) || task.workerId !== projectWorkerId);
         const retained = all.filter(task => !targets.includes(task));
-        const ids = tasks => tasks.flatMap(task => [task.sessionId, ...(task.archivedSessionIds ?? [])]).filter(Boolean);
-        const shared = new Set(ids(retained).map(id => id.toLowerCase()));
         if (targets.length) await store.discardBackup();
-        await deleteClaudeHistory(configDir, new Set(ids(targets).filter(id => !shared.has(id.toLowerCase()))));
+        await deleteHistory(configDir, unsharedSessionIds(targets, retained));
         for (const task of targets) draft.tasks.remove(task.id);
         draft.workers = [];
         draft.members = [];
@@ -3589,10 +3174,8 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           throw new WorkerError('会话仍有运行中的任务。', 409);
         }
         const remaining = targets.length ? store.tasks.select().filter(record => !belongs(record)) : [];
-        const sessionIds = records => records.flatMap(record => [record.sessionId, ...(record.archivedSessionIds ?? [])]).filter(Boolean);
-        const shared = new Set(sessionIds(remaining).map(id => id.toLowerCase()));
         if (hasConversationActivity(conversationId) || draft.projectSkills?.[conversationId]) await store.discardBackup();
-        await deleteClaudeHistory(configDir, new Set(sessionIds(targets).filter(id => !shared.has(id.toLowerCase()))));
+        await deleteHistory(configDir, unsharedSessionIds(targets, remaining));
         for (const task of targets) draft.tasks.remove(task.id);
         draft.workers = draft.workers.filter(worker => worker.temporaryScope?.conversationId !== conversationId);
         for (const key of ['reports', 'members', 'overrides', 'projectExecutions', 'projectDrafts']) {
@@ -3614,53 +3197,13 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     async readProjectMemoryHistory(conversationId, cwd, signal) {
       const { workspace, records } = await workerScope(state, conversationId, projectWorkerId, cwd);
       requireUnarchived(conversationId);
-      const pending = records.filter(record => pendingStatuses.has(record.status));
-      const cutoff = pending.map(record => record.attemptCreatedAt ?? record.createdAt).sort()[0];
       const freshness = JSON.stringify(records.map(({ id, status, updatedAt }) => [id, status, updatedAt]));
       const directory = worktrees?.location(conversationId, workspace) ?? workspace;
-      const rows = await workerEntries(records, directory, signal, undefined, true, true);
+      const rows = await workerEntries(records, directory, signal, { view: 'memory' });
       requireUnarchived(conversationId);
       const current = workerRecords(state, conversationId, projectWorkerId, workspace);
       if (freshness !== JSON.stringify(current.map(({ id, status, updatedAt }) => [id, status, updatedAt]))) return;
-      // A resumed answer belongs to the original user input, even after multiple interruptions.
-      const resumedInputs = new Map();
-      for (const record of records) {
-        const source = record.chatInputs?.[0]?.resumeFrom;
-        if (source) resumedInputs.set(record.id, resumedInputs.get(source) ?? source);
-      }
-      const metrics = records.flatMap(record => (record.turnMetrics?.length ? record.turnMetrics : record.status === 'completed'
-        ? [{ inputIds: [record.attemptInputId ?? record.id], settledAt: record.updatedAt, outcome: record.status }] : [])
-        .map(metric => ({ ...metric, inputIds: metric.inputIds.map(id => resumedInputs.get(id) ?? id),
-          ...(trackedTask(record) && { taskId: record.id }) })));
-      const explicitReplies = new Set(metrics.map(metric => metric.assistantId).filter(Boolean));
-      const inputsById = new Map(metrics.map(metric => [`user:${metric.inputIds.at(-1)}`, metric]));
-      const rowById = new Map(rows.map(row => [row.id, row]));
-      const included = new Set();
-      const replyAfter = new Map();
-      let preceding;
-      for (const row of rows) {
-        if (cutoff && row.at >= cutoff) break;
-        if (row.type === 'user') {
-          included.add(row.id);
-          preceding = row.id;
-        } else if (preceding && !explicitReplies.has(row.id)
-          && (row.id.startsWith('result:') || !inputsById.get(preceding)?.assistantId)) {
-          replyAfter.set(preceding, row);
-        }
-      }
-      for (const reply of replyAfter.values()) included.add(reply.id);
-      const turns = new Map();
-      for (const [id, metric] of inputsById) {
-        const inputs = metric.inputIds.map(id => rowById.get(`user:${id}`)).filter(Boolean);
-        if (inputs.length !== metric.inputIds.length) continue;
-        const answer = rowById.get(metric.assistantId) ?? replyAfter.get(id);
-        if (!metric.settledAt && !answer) continue;
-        const entries = [...inputs, ...(answer ? [answer] : [])];
-        for (const entry of entries) included.add(entry.id);
-        turns.set(id, { id, entries, settledAt: metric.settledAt ?? answer.at, outcome: metric.outcome ?? 'completed', taskId: metric.taskId });
-      }
-      return { entries: rows.filter(row => included.has(row.id)),
-        turns: [...turns.values()].sort((a, b) => a.settledAt.localeCompare(b.settledAt)), complete: pending.length === 0 };
+      return projectMemoryHistory(records, rows);
     },
     async listWorkerSessions({ conversationId, workerId, cwd }) {
       const { worker, records, readOnly } = await workerScope(state, conversationId, workerId, cwd, true);
@@ -3685,20 +3228,9 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       if (records.some(task => pendingStatuses.has(task.status))) throw new WorkerError('请等当前会话这一轮结束后再继续。', 409);
       const directory = await worktrees.executionDirectory(conversationId, workspace);
       const inherited = worktrees.continuation?.(conversationId)?.rows ?? [];
-      const entries = await workerEntries(records, directory, signal, undefined, true);
+      const entries = await workerEntries(records, directory, signal, { view: 'branch' });
       requireUnarchived(conversationId);
-      const history = [...inherited, ...entries];
-      const end = messageId === undefined ? history.length : history.findIndex((row, index) => row.type === 'assistant'
-        && (index < inherited.length ? inheritedRowId(row, index) : row.id) === messageId) + 1;
-      if (messageId !== undefined && end === 0) throw new WorkerError('找不到要分支的回复，请重新打开会话后再试。', 404);
-      const rows = history.slice(0, end).map(({ id, at, type, text, imageAttachments, fileAttachments }) => ({
-        id, at, type, text, imageAttachments, fileAttachments,
-      }));
-      if (!rows.length) throw new WorkerError('当前会话还没有可续接的历史。', 409);
-      if (Buffer.byteLength(JSON.stringify(rows)) > maxContinuationBytes) {
-        throw new WorkerError('这条会话的历史过大，请将需要续接的内容整理为附件后新建工作树会话。', 409);
-      }
-      return rows;
+      return snapshotHistory(inherited, entries, messageId);
     },
     async readWorkerSession({ conversationId, workerId, cwd, id, signal, transcriptCache, metadataOnly = false }) {
       const { worker, workspace, records, readOnly } = await workerScope(state, conversationId, workerId, cwd, true);
@@ -3716,8 +3248,8 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       const runtime = running.get(focused.id);
       const activeRequests = runtime?.sessionId && [...runtime.requestSamples.values()]
         .filter(request => request.assistantId && request.usage?.complete === true)
-        .map(({ assistantId, usage }) => ({ assistantId: `assistant:${assistantId}:${runtime.sessionId}`, usage }));
-      const latestContext = latestClaudeContext(records, session.sessionId, focused.model);
+        .map(({ assistantId, usage }) => ({ assistantId: assistantEntryId(assistantId, runtime.sessionId), usage }));
+      const latestContext = latestSessionContext(records, session.sessionId, focused.model);
       const legacyCompact = records.findLast(record => record.sessionId === session.sessionId
         && sameModel(record.model, focused.model) && record.status === 'completed'
         && record.chatInputs?.some(input => input.manualCompact)
@@ -3726,7 +3258,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         sessionId: legacyCompact.sessionId, attemptCreatedAt: legacyCompact.attemptCreatedAt, updatedAt: legacyCompact.updatedAt,
       };
       const executionDirectory = workerId === projectWorkerId ? worktrees?.location(conversationId, workspace) : undefined;
-      const entries = await workerEntries(records, executionDirectory ?? workspace, signal, compactRecovery, false, false, transcriptCache);
+      const entries = await workerEntries(records, executionDirectory ?? workspace, signal, { compactRecovery, transcriptCache });
       const usage = records.reduce((total, record) => record.usage ? mergeWorkerUsage(total, record.usage) : total, undefined);
       const turnMetrics = records.flatMap(record => record.turnMetrics ?? []);
       const toolMs = records.reduce((sum, record) => sum + (record.toolDurationMs ?? measuredWorkerToolTime(record.activity)), 0);
