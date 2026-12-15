@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { desktopSettings } from './desktop-settings.mjs';
-import { checkRelease, compareVersions, downloadRelease, installerName, manifestName, signedContent, sourceOrder, updateContent, updateName } from './updates.mjs';
+import { checkRelease, compareVersions, downloadRelease, installerName, manifestName, runtimeName, signedContent, sourceOrder, updateContent, updateName } from './updates.mjs';
 import { prepareRelease, publishRelease, publicKeyPem } from '../../scripts/release-windows.mjs';
 
 const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -174,13 +174,13 @@ function desktop(t, dataRoot, overrides = {}) {
   const settings = desktopSettings({ dataRoot, windows: true, key: publicKey, request: response, notify() {},
     app: { getVersion: () => check.version, getPreferredSystemLanguages: () => ['en-US'], isPackaged: true,
       getLoginItemSettings: ({ path }) => {
-        assert.equal(path, process.execPath);
+        assert.equal(path, overrides.installRoot ? join(overrides.installRoot, 'WorkPai.exe') : process.execPath);
         return { openAtLogin: false, launchItems };
       },
       setLoginItemSettings(options) {
         assert.deepEqual(options.args, ['--workpai-login']);
         assert.equal(options.name, 'WorkPai');
-        assert.equal(options.path, process.execPath);
+        assert.equal(options.path, overrides.installRoot ? join(overrides.installRoot, 'WorkPai.exe') : process.execPath);
         launchItems = options.openAtLogin
           ? [{ name: options.name, scope: 'user', path: options.path, args: [], enabled: true }]
           : [];
@@ -386,10 +386,63 @@ test('A signed application update is unpacked before restart, verified again and
   await assert.rejects(checkRelease({ ...check, request }));
 });
 
+test('Signed dual packages select the compatible path and bind the runtime tree to the release', async t => {
+  const directory = await temporary(t);
+  const raw = Buffer.from('sample archive');
+  const compressed = gzipSync(raw);
+  const runtime = digest('target');
+  const update = { version, runtime, size: compressed.length, hash: digest(compressed), rawSize: raw.length, rawHash: digest(raw) };
+  const bundle = { ...update, kind: 'runtime', treeHash: digest('contents') };
+  const paths = { privateKey: join(directory, 'private.pem'), publicKey: join(directory, 'public.pem') };
+  await writeFile(paths.privateKey, privateKey.export({ format: 'pem', type: 'pkcs8' }));
+  await writeFile(paths.publicKey, publicKey.export({ format: 'pem', type: 'spki' }));
+  await writeFile(join(directory, installerName(version)), bytes);
+  await writeFile(join(directory, updateName(version)), compressed);
+  await writeFile(join(directory, runtimeName(version)), compressed);
+  await writeFile(join(directory, updateName(version) + '.json'), JSON.stringify({ installerHash: digest(bytes), update, bundle }));
+  const files = await prepareRelease({ version, directory, ...paths, requireUpdate: true });
+  assert.deepEqual(files.map(file => file.name), [installerName(version), updateName(version), runtimeName(version), manifestName]);
+  const signed = JSON.parse(await readFile(files.at(-1).path));
+  const request = url => {
+    if (url.endsWith(manifestName)) return Response.json(signed);
+    if (url.endsWith('.tar.gz')) return new Response(compressed);
+    return response(url);
+  };
+  let prepared = 0;
+  const options = { installRoot: directory, runtime: digest('old'), request,
+    async prepare(root, archive, item) {
+      assert.equal(root, directory);
+      assert.equal(item.kind, 'runtime');
+      assert.deepEqual(await readFile(archive), raw);
+      prepared++;
+    },
+    async restart(file, item) { return item.kind === 'runtime' ? 'busy' : 'restarting'; } };
+  const settings = desktop(t, directory, options);
+  assert.equal((await settings.command('set', 'login', true)).login, true);
+  assert.equal(await settle(settings, 'check'), 'ready');
+  assert.equal(prepared, 1);
+  assert.equal(await settle(settings, 'install'), 'busy');
+  const light = desktop(t, directory, { ...options, runtime });
+  assert.equal(await settle(light, 'check'), 'ready');
+  assert.equal(await settle(light, 'install'), 'restarting');
+  assert.equal(prepared, 1);
+  const legacy = desktop(t, directory, { ...options, installRoot: undefined });
+  assert.equal(await settle(legacy, 'check'), 'ready');
+  assert.equal((await legacy.command('read')).quick, false);
+  const fullDisk = desktop(t, directory, { ...options, prepare: async () => { throw Object.assign(new Error(), { code: 'ENOSPC' }); } });
+  assert.equal(await settle(fullDisk, 'check'), 'spaceError');
+  for (const change of [{ treeHash: digest('edited') }, { signature: signed.update.signature }, { kind: undefined }, { rawSize: 9 * 1024 ** 3 }]) {
+    const bad = { ...signed, bundle: { ...signed.bundle, ...change } };
+    await assert.rejects(checkRelease({ ...check, request: url => url.endsWith(manifestName) ? Response.json(bad) : response(url) }));
+  }
+  await writeFile(join(directory, runtimeName(version)), 'invalid');
+  await assert.rejects(prepareRelease({ version, directory, ...paths, requireUpdate: true }), /runtime update/);
+});
+
 test('Resume staged releases after upload failure and publish only verified matching assets', async t => {
   const directory = await temporary(t);
   const files = [];
-  for (const name of [installerName(version), updateName(version), manifestName]) {
+  for (const name of [installerName(version), updateName(version), runtimeName(version), manifestName]) {
     const path = join(directory, name);
     await writeFile(path, name);
     files.push({ name, path, size: name.length, hash: digest(name) });
@@ -432,7 +485,7 @@ test('Resume staged releases after upload failure and publish only verified matc
   assert.equal(releases.github.draft, false);
   assert.equal(releases.gitcode.release_status, 'latest');
   assert.deepEqual(releases.github.assets, releases.gitcode.assets);
-  assert.equal(releases.github.assets.length, 3);
+  assert.equal(releases.github.assets.length, 4);
   releases.gitcode.assets[0].digest = 'changed';
   await assert.rejects(publishRelease(options), /Unverified/);
 });

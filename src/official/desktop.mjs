@@ -639,9 +639,11 @@ async function start() {
     });
     const keyFile = join(app.getAppPath(), 'update-public.pem');
     const key = app.isPackaged && existsSync(keyFile) ? await readFile(keyFile, 'utf8') : undefined;
-    const runtime = key && JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8')).runtime;
+    const entry = app.isPackaged && JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'));
+    const runtime = entry?.runtime;
+    const installRoot = entry?.launcher === 1 ? join(app.getAppPath(), '../../../..') : undefined;
     settings = desktopSettings({ app, dataRoot, key, open: openAboutItem, confirmInstall, install: installUpdate,
-      version: currentVersion, runtime, restart: restartApplication, onUpdateChange: sendUpdateStatus,
+      version: currentVersion, runtime, installRoot, restart: restartApplication, onUpdateChange: sendUpdateStatus,
       metered: () => runtime ? isMetered(app.getAppPath()) : true });
     registerIpc();
     registerPermissions();

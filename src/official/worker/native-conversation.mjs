@@ -19,6 +19,14 @@ import { projectWorkerId, projectWorkerName } from './service.mjs';
 import { projectClaudeSessionPrefix, workerSessionPrefix } from './native-composer.mjs';
 import { readNativeSkill } from './native-skills.mjs';
 
+const retryEvent = 'plugin:workpai/model-retry';
+const retrySchema = z.enum(['retry', 'headers-timeout', 'idle-timeout', 'connection-failed', 'stream-interrupted', 'output-limit']).nullable();
+export const modelRetryProjection = {
+  key: 'workPaiModelRetry', stateVersion: 1, stateSchema: retrySchema, init: () => null,
+  apply: (state, event) => event.type === retryEvent ? event.data.reason : state,
+  wire: { viewSchema: retrySchema, view: state => state, summary: false },
+};
+
 const resumeEvent = 'plugin:workpai/project-resume';
 const resumeSchema = z.string().nullable();
 export const projectResumeProjection = {
@@ -231,7 +239,13 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
           view.resumeTaskId = resumeTaskId;
           appendPluginRecord(view.session, resumeEvent, { taskId: resumeTaskId ?? null });
         }
-        const waiting = snapshot.session?.execution?.stage === 'waiting-workspace-write';
+        const execution = snapshot.session?.execution;
+        const retry = execution?.stage === 'retrying-model' ? execution.retryReason ?? 'retry' : undefined;
+        if (retry !== view.retry) {
+          view.retry = retry;
+          appendPluginRecord(view.session, retryEvent, { reason: retry ?? null });
+        }
+        const waiting = execution?.stage === 'waiting-workspace-write';
         if (waiting !== Boolean(view.waitingForWrite)) {
           view.waitingForWrite = waiting;
           appendPluginRecord(view.session, workspaceWriteWaitEvent, { waiting });

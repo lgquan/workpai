@@ -14,7 +14,7 @@ import { taskFileAccess } from './attachments.mjs';
 import { workerAccessModes, limitWorkerAccess, permitsWorkerAccess } from './access.mjs';
 import { browserCheckAction, browserCheckApprovalMs, browserCheckRunMs, browserFingerprint, normalizeBrowserCheck,
   readBrowserResource } from './browser-check.mjs';
-import { ClaudeWorkerError, diagnoseAclTool, listClaudeWorkerSkills, loadOfficeSkillTool, readSkillResourceTool, runClaudeWorker } from './claude.mjs';
+import { ClaudeWorkerError, diagnoseAclTool, listClaudeWorkerSkills, loadOfficeSkillTool, outputLimitMessage, readSkillResourceTool, runClaudeWorker } from './claude.mjs';
 import { WorkerError, WorkerMatchError } from './errors.mjs';
 import { reasoningRejectionMessage, startWorkerGateway } from './gateway.mjs';
 import { parseWorkerHandoff } from './handoff.mjs';
@@ -182,6 +182,14 @@ function taskTitle(title, prompt) {
   return characters.length > 40 ? characters.slice(0, 39).join('').trimEnd() + '…' : name;
 }
 
+const modelFailures = {
+  'headers-timeout': { errorCode: 'MODEL_HEADERS_TIMEOUT', error: '等待模型服务响应超时。请稍后重试或切换模型。' },
+  'idle-timeout': { errorCode: 'MODEL_IDLE_TIMEOUT', error: '模型长时间没有返回新内容，连接已超时。请点击继续。' },
+  'connection-failed': { errorCode: 'MODEL_CONNECTION_FAILED', error: '无法连接模型服务。请检查网络和模型地址后重试。' },
+  'stream-interrupted': { errorCode: 'MODEL_STREAM_INTERRUPTED', error: '模型回复中断或格式异常。请检查网络后继续。' },
+  'output-limit': { errorCode: 'MAX_OUTPUT_TOKENS', error: outputLimitMessage },
+};
+
 function executionMessage(error) {
   if (error instanceof WorkerError || error instanceof ClaudeWorkerError) return error.message;
   return '未能完成任务，请检查 API Key、网络或所选技能后重试。';
@@ -201,6 +209,7 @@ function publicTask(task) {
     workerId, workerName: workerId === projectWorkerId ? projectWorkerName : workerName,
     id, prompt, followUp, status, progress, result, summary, error, conversationId, workspace,
     title: task.workerId === projectWorkerId ? task.projectTaskTitle || taskTitle(prompt, prompt) : task.title,
+    ...(status === 'failed' && task.errorCode && { errorCode: task.errorCode }),
     ...(projectStage && { projectStage }),
     ...(task.workerId === projectWorkerId && { projectWorker: true, submissionId: task.submissionId }),
     createdAt, ...(attemptCreatedAt && { attemptCreatedAt }), updatedAt, usage,
@@ -1670,13 +1679,14 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       return { sessionId, sessionStartedAt: new Date().toISOString(), ...(archive && { archivedSessionIds: archive }) };
     }
 
-    function setExecution(stage, { at = new Date().toISOString(), attempt, maxAttempts, retryAt } = {}) {
+    function setExecution(stage, { at = new Date().toISOString(), attempt, maxAttempts, retryAt, retryReason } = {}) {
       runtime.lastActivityAt = at;
       if (runtime.waitingForWrite && stage !== 'stopping') stage = 'waiting-workspace-write';
       const previous = runtime.execution;
       runtime.execution = stage ? {
         stage, since: previous?.stage === stage ? previous.since : at,
         updatedAt: at, ...(attempt !== undefined && { attempt, maxAttempts, retryAt }),
+        ...(stage === 'retrying-model' && { retryReason: retryReason ?? modelRequest?.retryReason ?? modelError?.diagnostic }),
         ...(modelRequest?.stage === stage && { requestStartedAt: modelRequest.startedAt }),
       } : undefined;
       publishWorker(task);
@@ -1692,8 +1702,13 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         return;
       }
       if (event.type === 'start') {
+        // A stream can fall back to a non-streaming request without an SDK api_retry event.
+        const retryReason = modelError?.diagnostic ?? runtime.execution?.retryReason;
         modelError = undefined;
-        modelRequest = { id: event.requestId, stage: 'waiting-model', startedAt: event.at };
+        modelRequest = {
+          id: event.requestId, stage: retryReason ? 'retrying-model' : 'waiting-model', startedAt: event.at,
+          retryReason, nonStreaming: event.nonStreaming,
+        };
       } else {
         if (event.requestId !== modelRequest?.id) return;
         if (event.type === 'output') {
@@ -1701,7 +1716,13 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           modelRequest.stage = stages[event.outputKind] ?? 'receiving-model';
         }
         if (event.type === 'end') {
+          // Some endpoints reject the SDK's non-streaming fallback. Keep the original interruption.
+          const fallbackRejected = modelRequest.nonStreaming && event.httpStatus === 400 && !modelError;
+          const diagnostic = event.diagnostic ?? (fallbackRejected ? modelRequest.retryReason : undefined);
           modelRequest = undefined;
+          if (Object.hasOwn(modelFailures, diagnostic)) {
+            modelError = { ...modelFailures[diagnostic], diagnostic };
+          }
           if (event.httpStatus === 402) modelError = {
             errorCode: 'QUOTA', error: '模型服务账户或额度不可用（HTTP 402）。请检查余额或切换模型后继续。',
           };
@@ -2389,6 +2410,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       await updateTask(task.id, { ...metrics, status: closed ? 'interrupted' : 'cancelled',
         progress: closed ? '应用关闭时任务中断。' : '任务已取消。', error: '' }, { delegatedOutcome });
     } else if (runError && !skillInstallReceipt) {
+      if (!modelError && runError.diagnosticCode === 'SDK_MAX_OUTPUT_TOKENS') modelError = modelFailures['output-limit'];
       await updateTask(task.id, { ...metrics,
         status: 'failed', progress: '任务执行失败。',
         error: modelError?.error ?? executionMessage(runError), errorCode: modelError?.errorCode,
@@ -3690,7 +3712,6 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         model: sessionWorker(worker, workerOverride(state, conversationId, workerId)).model };
       const focused = workerFocus(records);
       const task = taskView(focused);
-      if (focused.errorCode) task.errorCode = focused.errorCode;
       const session = workerSession(records, worker, conversationId, readOnly);
       const runtime = running.get(focused.id);
       const activeRequests = runtime?.sessionId && [...runtime.requestSamples.values()]

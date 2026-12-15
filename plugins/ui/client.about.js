@@ -177,6 +177,7 @@ window.__ModuleLoader__.load({
         downloading: text(`正在下载 ${latest} · ${percent}%${source}`, `Downloading ${latest} · ${percent}%${source}`),
         busy: text('任务或通话进行中，结束后可再次安装。', 'Finish active tasks or calls before installing.'),
         checkError: text('暂时无法获取正式版本，请稍后重试。', 'Release unavailable. Try again later.'),
+        spaceError: text('更新空间不足，请清理缓存盘和安装盘后重试。', 'Free up space on the download and installation drives, then retry.'),
         downloadError: text('下载或校验失败，请重试。', 'Download or verification failed. Try again.'),
         installError: text('更新未完成，请重试。', 'Update incomplete. Try again.'),
       }[phase];

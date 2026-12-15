@@ -35,7 +35,7 @@ import { adaptPreviewSettingsClient, createPreviewPreferences } from './preview-
 import { adaptModelProviderOrderClient, createModelProviderOrder } from './model-provider-order.mjs';
 import { createWechatBridge } from './wechat.mjs';
 import { createWorkerModels } from './worker/models.mjs';
-import { createNativeWorkerConversations, projectResumeProjection } from './worker/native-conversation.mjs';
+import { createNativeWorkerConversations, modelRetryProjection, projectResumeProjection } from './worker/native-conversation.mjs';
 import { resolveOfficePython } from './worker/native-skills.mjs';
 import { createProjectMemoryRunner } from './worker/memory-agent.mjs';
 import { createNativeTaskQuestions } from './worker/native-task-question.mjs';
@@ -272,6 +272,7 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
     await ctx.sessionProjections.register(workerPerformanceProjection);
     await ctx.sessionProjections.register(workerContextProjection);
     await ctx.sessionProjections.register(projectResumeProjection);
+    await ctx.sessionProjections.register(modelRetryProjection);
     await ctx.sessionProjections.register(workerSubagentProjection);
     await ctx.sessionProjections.register(workerTrajectoryTimingProjection);
     await ctx.sessionProjections.register(workerTodoProjection);

@@ -32,6 +32,8 @@ test('Claude records the SDK turn limit even when the error subtype is generic',
     assert.match(sdkExecutionError(undefined, result).message, /执行轮次上限/u);
   }
   assert.match(sdkExecutionError('rate_limit', {}).message, /当前繁忙/u);
+  assert.equal(sdkExecutionError('max_output_tokens', {}).diagnosticCode, 'SDK_MAX_OUTPUT_TOKENS');
+  assert.match(sdkExecutionError(undefined, { stop_reason: 'max_tokens' }).message, /输出长度上限/u);
 });
 
 test('only an explicit context rejection of the first unchanged prompt can restart a resumed SDK session', () => {
@@ -73,7 +75,7 @@ test('Claude execution status distinguishes a new model request, a retry, and it
   assert.deepEqual(sdkExecutionEvent(requesting, null), { type: 'execution', stage: 'waiting-model' });
   assert.equal(sdkExecutionEvent(requesting, 'waiting-model'), undefined);
   assert.deepEqual(sdkExecutionEvent(retry, 'waiting-model', now), {
-    type: 'execution', stage: 'retrying-model', attempt: 1, maxAttempts: 1, retryAt: '2026-12-01T05:14:55.500Z',
+    type: 'execution', stage: 'retrying-model', retryReason: 'headers-timeout', attempt: 1, maxAttempts: 1, retryAt: '2026-12-01T05:14:55.500Z',
   });
   assert.deepEqual(sdkExecutionEvent(requesting, 'retrying-model'), { type: 'execution', stage: 'waiting-model' });
   assert.deepEqual(sdkExecutionEvent(assistant, 'waiting-model'), { type: 'execution', stage: null });
@@ -81,7 +83,7 @@ test('Claude execution status distinguishes a new model request, a retry, and it
   assert.equal(sdkExecutionEvent({ ...assistant, error: 'overloaded' }, 'retrying-model'), undefined);
   assert.equal(sdkExecutionEvent({ ...assistant, parent_tool_use_id: 'child' }, 'retrying-model'), undefined);
   assert.deepEqual(sdkExecutionEvent({ ...retry, retry_delay_ms: Number.MAX_SAFE_INTEGER, attempt: 0, max_retries: '1' },
-    'waiting-model', now), { type: 'execution', stage: 'retrying-model' });
+    'waiting-model', now), { type: 'execution', stage: 'retrying-model', retryReason: 'headers-timeout' });
 });
 
 test('Claude compaction status can end without mistaking unrelated statuses for a model response', () => {

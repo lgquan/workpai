@@ -179,6 +179,7 @@ export function sdkExecutionEvent(message, currentStage, now = Date.now()) {
     const retryAt = Number.isSafeInteger(delay) && delay >= 0 ? new Date(now + delay) : undefined;
     return {
       type: 'execution', stage: 'retrying-model',
+      ...(Number.isFinite(message.no_response?.waited_ms) && { retryReason: 'headers-timeout' }),
       ...(Number.isSafeInteger(attempt) && attempt > 0 && { attempt }),
       ...(Number.isSafeInteger(maxAttempts) && maxAttempts > 0 && { maxAttempts }),
       ...(retryAt && Number.isFinite(retryAt.getTime()) && { retryAt: retryAt.toISOString() }),
@@ -594,6 +595,8 @@ async function nativeClaudeExecutable(cacheRoot) {
   }
 }
 
+export const outputLimitMessage = '模型已达到单次输出长度上限。请点击继续，或将任务拆成几步。';
+
 export function sdkExecutionError(reason, result) {
   const error = new ClaudeWorkerError('任务执行失败，请检查模型、账户或连接后重试。');
   const subtype = typeof result?.subtype === 'string' && /^[a-z0-9_]{1,48}$/u.test(result.subtype) ? result.subtype : undefined;
@@ -607,6 +610,11 @@ export function sdkExecutionError(reason, result) {
       || result?.errors?.includes('max_turns_reached')) {
     error.message = '已达到本次任务的执行轮次上限。';
     error.diagnosticCode = 'SDK_MAX_TURNS';
+    return error;
+  }
+  if (failure === 'max_output_tokens' || result?.stop_reason === 'max_tokens') {
+    error.message = outputLimitMessage;
+    error.diagnosticCode = 'SDK_MAX_OUTPUT_TOKENS';
     return error;
   }
   switch (reason) {

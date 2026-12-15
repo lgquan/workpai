@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
+import { Agent, Dispatcher1Wrapper } from 'undici';
 import { listenFetchCompatiblePort } from '../fetch-port.mjs';
 import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
@@ -12,6 +13,13 @@ import {
 import { measureRequestContext } from './context-usage.mjs';
 import { workerMessageId, sdkTurnUsage } from './usage.mjs';
 
+// Node 24 fetch uses the legacy dispatcher interface. Scope these limits to model HTTP only.
+const modelDispatcher = new Dispatcher1Wrapper(new Agent({
+  headersTimeout: 10 * 60_000,
+  bodyTimeout: 10 * 60_000, // Inactivity between reads, not the duration of a generation.
+  allowH2: false,
+}));
+const sdkIdleMs = 5 * 60_000;
 const host = '127.0.0.1';
 const maxRequestBytes = 16 * 1024 * 1024;
 const maxErrorBytes = 16 * 1024;
@@ -178,6 +186,8 @@ function beginModelActivity(onModelActivity, onRequest, body, upstreamBody = bod
   const requestId = randomUUID();
   const start = performance.now();
   const startedAt = Date.now();
+  let headersAt;
+  let diagnostic;
   let firstOutput;
   let lastOutput;
   let assistantId;
@@ -193,8 +203,27 @@ function beginModelActivity(onModelActivity, onRequest, body, upstreamBody = bod
     type, requestId, at: timestamp(time), ...details,
     ...(type === 'start' && toolResultIds.length && { toolResultIds }),
   });
-  emit('start', start);
+  emit('start', start, body.stream === false ? { nonStreaming: true } : undefined);
   return {
+    headers(status) {
+      headersAt = performance.now();
+      if (status === 408 || status === 504) diagnostic = 'headers-timeout';
+    },
+    stopReason(reason) {
+      if (reason === 'max_tokens') diagnostic = 'output-limit';
+    },
+    failure(error, disconnected) {
+      const code = error?.cause?.code ?? error?.code;
+      if (code === 'UND_ERR_HEADERS_TIMEOUT') diagnostic = 'headers-timeout';
+      else if (code === 'UND_ERR_BODY_TIMEOUT') diagnostic = 'idle-timeout';
+      else if (disconnected) {
+        // The SDK can close a silent stream before the transport timeout fires.
+        if (performance.now() - (lastOutput ?? headersAt ?? start) >= sdkIdleMs) {
+          diagnostic = headersAt === undefined ? 'headers-timeout' : 'idle-timeout';
+        } else if (code === 'UND_ERR_SOCKET') diagnostic = 'stream-interrupted';
+      } else if (headersAt === undefined) diagnostic = 'connection-failed';
+      else diagnostic = 'stream-interrupted';
+    },
     assistant(id) { assistantId ??= workerMessageId(id); },
     toolCall(block) {
       const toolUseId = block?.type === 'tool_use' && workerMessageId(block.id);
@@ -227,7 +256,12 @@ function beginModelActivity(onModelActivity, onRequest, body, upstreamBody = bod
         usage: { ...usage, complete: complete && usage.inputTokens !== undefined && usage.outputTokens !== undefined },
       });
     },
-    end: httpStatus => emit('end', performance.now(), httpStatus >= 400 ? { httpStatus } : undefined),
+    end(httpStatus) {
+      emit('end', performance.now(), {
+        ...(httpStatus >= 400 && { httpStatus }),
+        ...(diagnostic && { diagnostic }),
+      });
+    },
   };
 }
 
@@ -302,17 +336,22 @@ async function forwardChat(request, response, {
     activity = beginModelActivity(onModelActivity, onRequest, input, body);
     const hasInlineSystem = body.messages.some((message, index) => index > 0 && message.role === 'system');
     const singleSystem = hasInlineSystem && chatFormat.singleSystem;
-    const sendChat = () => fetch(upstream, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: body.stream ? 'text/event-stream' : 'application/json',
-        ...(apiKey && { Authorization: `Bearer ${apiKey}` }),
-      },
-      body: JSON.stringify(body),
-      redirect: 'error',
-      signal,
-    });
+    const sendChat = async () => {
+      const remote = await fetch(upstream, {
+        dispatcher: modelDispatcher,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: body.stream ? 'text/event-stream' : 'application/json',
+          ...(apiKey && { Authorization: `Bearer ${apiKey}` }),
+        },
+        body: JSON.stringify(body),
+        redirect: 'error',
+        signal,
+      });
+      activity?.headers(remote.status);
+      return remote;
+    };
 
     if (singleSystem) body.messages = mergeSystemMessages(body.messages);
     let remote = await sendChat();
@@ -341,6 +380,7 @@ async function forwardChat(request, response, {
       await thinking?.complete(answer.id, answer.content.filter(block => block.type === 'tool_use').map(block => block.id));
       completed = true;
       activity?.assistant(answer.id);
+      activity?.stopReason(answer.stop_reason);
       for (const block of answer.content) activity?.toolCall(block);
       activity?.report(usage, completed);
       json(response, 200, answer);
@@ -350,6 +390,7 @@ async function forwardChat(request, response, {
     const send = async (type, fields) => {
       signal.throwIfAborted();
       if (type === 'message_start') activity?.assistant(fields.message.id);
+      if (type === 'message_delta') activity?.stopReason(fields.delta.stop_reason);
       if (type === 'content_block_start') activity?.toolCall(fields.content_block);
       // Record the matching sample before the SDK can finish this turn.
       if (type === 'message_stop') activity?.report(usage, completed);
@@ -371,6 +412,7 @@ async function forwardChat(request, response, {
     response.end();
   } catch (error) {
     completed = false;
+    if (!scope.aborted) activity?.failure(error, disconnect.signal.aborted);
     if (signal.aborted || response.destroyed) return;
     if (error instanceof GatewayInputError) {
       if (error instanceof MissingXiaomiReasoningHistory) safelyNotify(onReasoningRejection, error.message);
@@ -495,7 +537,10 @@ async function forwardMessages(request, response, {
       attempted = true;
       activity = beginModelActivity(onModelActivity, onRequest, body);
     }
-    const remote = await fetch(target, { method: 'POST', headers, body: JSON.stringify(body), signal, redirect: 'manual' });
+    const remote = await fetch(target, {
+      dispatcher: modelDispatcher, method: 'POST', headers, body: JSON.stringify(body), signal, redirect: 'manual',
+    });
+    activity?.headers(remote.status);
     if (remote.status >= 300 && remote.status < 400) {
       await remote.body?.cancel();
       json(response, 400, apiError('invalid_request_error', '模型地址返回了重定向，请在模型页填写最终地址。'));
@@ -517,8 +562,10 @@ async function forwardMessages(request, response, {
       const source = Readable.fromWeb(remote.body);
       if ((activity || observeUsage) && (/^text\/event-stream(?:\s*;|$)/iu.test(contentType ?? '') || !contentType && body.stream === true)) {
         let terminalUsage = false;
+        let messageOpen = false;
         await pipeline(source, bytes => observeMessagesStream(bytes, (event, arrivedAt) => {
           if (event.type === 'message_start') {
+            messageOpen = true;
             activity?.assistant(event.message?.id);
             usage = event.message?.usage ?? {};
             const price = providerReportedPrice(event.message?.usage, event.message);
@@ -526,21 +573,25 @@ async function forwardMessages(request, response, {
           } else if (event.type === 'content_block_start') {
             activity?.toolCall(event.content_block);
           } else if (event.type === 'message_delta') {
+            activity?.stopReason(event.delta?.stop_reason);
             if (Number.isSafeInteger(event.usage?.output_tokens) && event.usage.output_tokens >= 0) terminalUsage = true;
             const details = { ...usage.output_tokens_details, ...event.usage?.output_tokens_details };
             usage = { ...usage, ...event.usage, output_tokens_details: details };
             const price = providerReportedPrice(event.usage, event, event.message);
             if (price) usage.reportedPrice = price;
           } else if (event.type === 'message_stop') {
+            messageOpen = false;
             completed = terminalUsage;
             activity?.report(sdkTurnUsage(usage, terminalUsage), terminalUsage);
           }
           const kind = messageOutputKind(event);
           if (kind) activity?.output(arrivedAt, kind);
         }), response, { signal });
+        if (messageOpen) activity?.failure();
       } else if (activity || observeUsage) {
         await pipeline(source, bytes => observeMessagesJson(bytes, message => {
           activity?.assistant(message.id);
+          activity?.stopReason(message.stop_reason);
           for (const block of Array.isArray(message.content) ? message.content : []) activity?.toolCall(block);
           usage = message.usage ?? {};
           const price = providerReportedPrice(message.usage, message);
@@ -553,6 +604,7 @@ async function forwardMessages(request, response, {
       }
     } else response.end();
   } catch (error) {
+    if (!scope.aborted) activity?.failure(error, disconnect.signal.aborted);
     if (signal.aborted || response.destroyed) return;
     if (response.headersSent) response.destroy();
     else if (error instanceof GatewayInputError) {

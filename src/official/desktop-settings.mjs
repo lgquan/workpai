@@ -1,11 +1,10 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { cleanDownloads, unpackApplication } from './application-update.mjs';
+import { checkUpdateSpace, cleanDownloads, prepareRuntime, unpackApplication } from './application-update.mjs';
 import { join } from 'node:path';
 import { checkRelease, downloadRelease, sha256, sourceOrder, sources } from './updates.mjs';
 
 const defaults = { quiet: true, tray: true };
-const loginOptions = { name: 'WorkPai', path: process.execPath, args: ['--workpai-login'] };
 
 function validOption(name, value) {
   if (typeof name !== 'string') return false;
@@ -13,8 +12,10 @@ function validOption(name, value) {
 }
 
 export function desktopSettings({ app, dataRoot, key, onUpdateChange, confirmInstall, install, open, request,
-  version = app.getVersion(), runtime, metered = async () => false, restart, windows = process.platform === 'win32' }) {
+  version = app.getVersion(), runtime, installRoot, metered = async () => false, restart, prepare = prepareRuntime, windows = process.platform === 'win32' }) {
   const directory = join(dataRoot, 'updates');
+  const loginOptions = { name: 'WorkPai', path: installRoot ? join(installRoot, 'WorkPai.exe') : process.execPath,
+    args: ['--workpai-login'] };
   const packaged = windows && app.isPackaged;
   const file = join(dataRoot, 'desktop-settings.json');
   const preferences = { ...defaults };
@@ -92,7 +93,8 @@ export function desktopSettings({ app, dataRoot, key, onUpdateChange, confirmIns
       if (action === 'check') {
         phase = 'checking';
         const next = await checkRelease({ order: order(), version, key: canDownload ? key : undefined, request, signal });
-        if (downloaded && next?.hash === release.hash && next.update?.hash === release.update?.hash) {
+        if (downloaded && next?.hash === release.hash && next.update?.hash === release.update?.hash &&
+            next.bundle?.hash === release.bundle?.hash) {
           phase = 'ready';
           return;
         }
@@ -107,7 +109,10 @@ export function desktopSettings({ app, dataRoot, key, onUpdateChange, confirmIns
           badge(true);
           return;
         }
-        if (restart && runtime && release.update?.runtime === runtime) application = release.update;
+        if (restart && runtime) {
+          if (release.update?.runtime === runtime) application = release.update;
+          else if (installRoot && release.bundle) application = release.bundle;
+        }
         if (automatic && (pausedVersion === release.version || await metered())) {
           phase = pausedVersion === release.version ? 'available' : 'metered';
           badge(true);
@@ -139,11 +144,15 @@ export function desktopSettings({ app, dataRoot, key, onUpdateChange, confirmIns
       downloaded = undefined;
       if (application) {
         try {
+          if (installRoot) await checkUpdateSpace(directory, installRoot, application);
           const compressed = await download({ ...application, application: true, mirrors: release.mirrors }, signal);
           phase = 'preparing';
-          downloaded = await unpackApplication(compressed, application, signal);
-        } catch {
+          const archive = await unpackApplication(compressed, application, signal);
+          if (application.kind === 'runtime') await prepare(installRoot, archive, application, signal);
+          downloaded = archive;
+        } catch (error) {
           signal.throwIfAborted();
+          if (error.code === 'ENOSPC') throw error;
           application = undefined;
         }
       }
@@ -151,12 +160,12 @@ export function desktopSettings({ app, dataRoot, key, onUpdateChange, confirmIns
       signal.throwIfAborted();
       phase = 'ready';
       badge(true, true);
-    } catch {
+    } catch (error) {
       if (signal.aborted) phase = release ? 'available' : 'idle';
       else if (phase === 'checking') phase = downloaded ? 'ready' : 'checkError';
       else {
         downloaded = undefined;
-        phase = 'downloadError';
+        phase = error.code === 'ENOSPC' ? 'spaceError' : 'downloadError';
       }
       if (release) badge(true);
     } finally { active = undefined; }

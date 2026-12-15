@@ -1,6 +1,6 @@
 {
   "name": "workpai",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -69,6 +69,7 @@
     "react-dom": "19.2.8",
     "read-excel-file": "6.0.3",
     "silk-wasm": "3.7.1",
+    "undici": "8.11.2",
     "voice": "file:plugins/voice",
     "yaml": "2.9.1",
     "zustand": "4.5.7",

@@ -9,7 +9,7 @@
 
 ## Windows 应用更新
 
-离线版把 Electron、独立 Node.js 和依赖保留在安装目录，应用文件按版本放在 `resources/app/v/` 目录。[桌面更新](../src/official/desktop-settings.mjs)核对两类签名和运行环境指纹，匹配时提前下载并解压应用包。用户点击重启后，[独立更新器](../scripts/installer/update/)复验内容、写入独立版本并试启动。桌面界面就绪才原子提交版本。启动失败则重开旧版。新旧版本共用同一份用户资料，数据迁移需兼容回退。运行环境发生变化时使用完整安装器。
+离线版根目录的 WorkPai.exe 读取 current，启动 r/<运行版本> 下的 Electron。应用代码位于该目录内的 resources/app/v/<应用版本>。[桌面更新](../src/official/desktop-settings.mjs)验证签名并按运行指纹选择轻量包或完整包。完整包在可写目录预展开，受保护目录在授权后完成写入。[独立更新器](../scripts/installer/update/)复验内容，以原用户身份试启。主界面就绪后原子提交应用版本或运行版本。启动失败则重开旧版。新旧版本共用用户资料，数据迁移需兼容回退。
 
 ## 长期上下文
 

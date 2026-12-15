@@ -241,10 +241,11 @@ await mkdir(cache, { recursive: true });
 const temporary = await mkdtemp(join(cache, 'stage-'));
 try {
   const prepackaged = join(temporary, 'win-unpacked');
-  const resources = join(prepackaged, 'resources');
+  const runtimeDirectory = thin ? prepackaged : join(prepackaged, 'r', version);
+  const resources = join(runtimeDirectory, 'resources');
   let executable;
   if (!upstream) {
-    executable = await stageElectron(prepackaged);
+    executable = await stageElectron(runtimeDirectory);
     await stageNode(join(resources, 'node'), temporary);
   }
   await stageApp(join(resources, 'app'));

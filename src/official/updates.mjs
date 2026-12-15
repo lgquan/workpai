@@ -1,5 +1,5 @@
 import { createHash, verify } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
+import { createReadStream, createWriteStream, readFileSync, readdirSync } from 'node:fs';
 import { mkdir, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -13,6 +13,7 @@ export const sources = {
 export const manifestName = 'workpai-win-x64.json';
 export const installerName = version => `WorkPai-Setup-${version}-x64.exe`;
 export const updateName = version => 'WorkPai-Update-' + version + '-x64.tar.gz';
+export const runtimeName = version => 'WorkPai-Runtime-' + version + '-x64.tar.gz';
 const stable = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 
 export function sourceOrder(language) {
@@ -35,20 +36,44 @@ export async function sha256(file) {
   return hash.digest('hex');
 }
 
+// Run only in the build process or the standalone installation helper, never on the UI thread.
+export function runtimeDigest(directory) {
+  const hash = createHash('sha256');
+  function walk(relative) {
+    const entries = readdirSync(join(directory, relative), { withFileTypes: true });
+    entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    for (const entry of entries) {
+      const path = join(relative, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.isFile()) {
+        const data = readFileSync(join(directory, path));
+        hash.update(path).update('\0').update(String(data.length)).update('\0').update(data);
+      } else throw new Error('Unexpected runtime file type');
+    }
+  }
+  walk('');
+  return hash.digest('hex');
+}
+
 export function signedContent({ version, size, hash }) {
   return Buffer.from(JSON.stringify({ file: installerName(version), version, size, hash }));
 }
 
 // The installer signature stays readable by 0.1.4 and earlier clients.
-export function updateContent({ version, runtime, size, hash, rawSize, rawHash }) {
-  return Buffer.from(JSON.stringify({ file: updateName(version), version, runtime, size, hash, rawSize, rawHash }));
+export function updateContent({ version, runtime, size, hash, rawSize, rawHash, kind, treeHash }) {
+  const file = kind === 'runtime' ? runtimeName(version) : updateName(version);
+  return Buffer.from(JSON.stringify({ file, version, runtime, size, hash, rawSize, rawHash, treeHash }));
 }
 
-export function verifyUpdate(update, key, version, runtime) {
-  if (!update || update.version !== version || !stable.test(version) || update.runtime !== runtime ||
+export function verifyUpdate(update, key, version, runtime, kind = undefined) {
+  const complete = kind === 'runtime';
+  const limit = complete ? 8 * 1024 ** 3 : 256 * 1024 ** 2;
+  if (!update || (complete && (typeof update.treeHash !== 'string' || !/^[a-f0-9]{64}$/.test(update.treeHash))) ||
+      update.kind !== kind || update.version !== version || !stable.test(version) || update.runtime !== runtime ||
       ![runtime, update.hash, update.rawHash].every(v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)) ||
-      ![update.size, update.rawSize].every(n => Number.isSafeInteger(n) && n > 0 && n <= 256 * 1024 ** 2) ||
-      typeof update.signature !== 'string' || !verify(null, updateContent(update), key, Buffer.from(update.signature, 'base64'))) {
+      ![update.size, update.rawSize].every(n => Number.isSafeInteger(n) && n > 0 && n <= limit) ||
+      update.size >= 2 ** 31 || typeof update.signature !== 'string' ||
+      !verify(null, updateContent(update), key, Buffer.from(update.signature, 'base64'))) {
     throw new Error('Invalid signed application update');
   }
 }
@@ -89,11 +114,16 @@ function verified(manifest, key, expected) {
       typeof signature !== 'string' || !verify(null, signedContent(manifest), key, Buffer.from(signature, 'base64'))) {
     throw new Error('Invalid signed release');
   }
+  const result = { version, size, hash };
   if (manifest.update) {
     verifyUpdate(manifest.update, key, version, manifest.update.runtime);
-    return { version, size, hash, update: manifest.update };
+    result.update = manifest.update;
   }
-  return { version, size, hash };
+  if (manifest.bundle) {
+    verifyUpdate(manifest.bundle, key, version, result.update?.runtime ?? manifest.bundle.runtime, 'runtime');
+    result.bundle = manifest.bundle;
+  }
+  return result;
 }
 
 async function latest(source, request, signal) {
@@ -143,7 +173,8 @@ async function platformManifests(candidates, key, request, signal) {
   const valid = results.filter(r => r.status === 'fulfilled').map(r => r.value);
   if (!valid.length) throw new AggregateError(results.map(r => r.reason), 'Release unavailable');
   const [best] = valid;
-  if (valid.some(r => r.hash !== best.hash || r.size !== best.size || r.update?.hash !== best.update?.hash)) throw new Error('Release mismatch');
+  if (valid.some(r => r.hash !== best.hash || r.size !== best.size ||
+    r.update?.hash !== best.update?.hash || r.bundle?.hash !== best.bundle?.hash)) throw new Error('Release mismatch');
   return valid;
 }
 
@@ -222,7 +253,8 @@ async function transfer(url, part, release, signal, progress, request, hasFallba
 
 export async function downloadRelease({ release, directory, signal, request = fetch, progress }) {
   await mkdir(directory, { recursive: true });
-  const name = release.application ? updateName(release.version) : installerName(release.version);
+  const name = release.kind === 'runtime' ? runtimeName(release.version)
+    : release.application ? updateName(release.version) : installerName(release.version);
   const file = join(directory, name);
   const part = `${file}.part`;
   if (await fileSize(file) === release.size && await sha256(file) === release.hash) return file;

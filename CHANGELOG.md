@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.1.6 Windows release
+
+- After the one-time installer upgrade from 0.1.5 or earlier, both application and runtime updates support Restart now. WorkPai verifies the new version before making it the default. Windows may ask for administrator approval.
+- Improved long reasoning and streamed tool calls with OpenAI-compatible models. Retry and output-limit messages now give more detail.
+
+### 简体中文
+
+- 从 0.1.5 或更早版本升级时需完成一次安装向导。之后应用和运行组件更新都支持「立即重启」。新版通过启动检查后才切换。Windows 可能请求管理员授权。
+- 改善 OpenAI 兼容模型长时间推理、工具参数分片期间的连接稳定性，补充重试和输出上限提示。
+
 ## 0.1.5 Windows release
 
 - **Get updates ready while you work.** The installed app checks for updates automatically. On an unmetered connection it downloads and verifies them in the background. On a metered connection, start the download in Settings → About.

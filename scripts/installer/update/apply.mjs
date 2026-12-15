@@ -1,23 +1,30 @@
-// Runs from the installed application, with elevation only for protected locations.
-import { spawnSync } from 'node:child_process';
+// Runs inside the active installation. The caller supplies a pipe ID, never a target path.
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { connect, createServer } from 'node:net';
 import { once } from 'node:events';
-import { join } from 'node:path';
-import { compareVersions, verifyUpdate } from './updates.mjs';
+import { createWriteStream } from 'node:fs';
+import { access, lstat, mkdtemp, readFile, readdir, rename, rm, statfs, writeFile } from 'node:fs/promises';
+import { connect, createServer } from 'node:net';
+import { basename, join, resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { promisify } from 'node:util';
+import { compareVersions, runtimeDigest, verifyUpdate } from './updates.mjs';
 
 const root = import.meta.dirname;
-const versions = join(root, 'v');
-const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-const pointer = join(root, 'package.json');
+const slot = resolve(root, '../..');
+const install = resolve(slot, '../..');
+const slots = join(install, 'r');
+const pointer = join(install, 'current');
+const entry = join(root, 'package.json');
 const readJson = async file => JSON.parse(await readFile(file, 'utf8'));
+const readSlot = async () => (await readFile(pointer, 'utf8')).trim();
+const numericSlot = /^\d{1,9}\.\d{1,9}\.\d{1,9}$/;
 
 function packetReader(socket) {
   const stream = socket[Symbol.asyncIterator]();
   let pending = Buffer.alloc(0);
   return async size => {
-    const bytes = Buffer.alloc(size);
+    const bytes = Buffer.allocUnsafe(size);
     let offset = 0;
     while (offset < size) {
       if (!pending.length) {
@@ -33,9 +40,64 @@ function packetReader(socket) {
   };
 }
 
-async function apply(socket, staging) {
+// Keep the verified archive inside the private staging directory. The unprivileged
+// cache may change between the user's click and approval of the Windows prompt.
+async function extract(receive, update, staging) {
+  const disk = await statfs(staging);
+  if (disk.bavail * disk.bsize < 2 * update.rawSize + 128 * 1024 ** 2) throw new Error('Insufficient installation space');
+  const archive = join(staging, '.payload.tar');
+  const hash = createHash('sha256');
+  async function* packets() {
+    let remaining = update.rawSize;
+    while (remaining) {
+      const chunk = await receive(Math.min(remaining, 1024 ** 2));
+      remaining -= chunk.length;
+      hash.update(chunk);
+      yield chunk;
+    }
+  }
+  await pipeline(packets(), createWriteStream(archive, { flags: 'wx' }));
+  if (hash.digest('hex') !== update.rawHash) throw new Error('Invalid payload');
+  const tar = join(process.env.SystemRoot, 'System32', 'tar.exe');
+  await promisify(execFile)(tar, ['-xf', archive, '-C', staging], { windowsHide: true, timeout: 300000 });
+  await rm(archive);
+}
+
+async function validate(staging, update, current, key) {
+  let payload = staging;
+  if (update.kind === 'runtime') {
+    await access(join(staging, 'WorkPai.exe'));
+    await access(join(staging, 'resources/node/node.exe'));
+    const app = join(staging, 'resources/app');
+    const pkg = await readJson(join(app, 'package.json'));
+    if (pkg.version !== update.version || pkg.name !== current.name || pkg.runtime !== update.runtime ||
+        pkg.launcher !== 1 || !(await readFile(join(app, 'update-public.pem'))).equals(key)) {
+      throw new Error('Wrong runtime');
+    }
+    payload = join(app, 'v', update.version);
+  }
+  const pkg = await readJson(join(payload, 'package.json'));
+  if (pkg.version !== update.version || pkg.name !== current.name) throw new Error('Wrong application');
+  await access(join(payload, 'src/main.mjs'));
+}
+
+async function usePrepared(work, update) {
+  const ready = join(slots, '.ready-' + update.version);
+  const info = await lstat(ready).catch(() => null);
+  if (!info?.isDirectory()) return false;
+  // Claim the prepared directory under the installation lock, then verify the
+  // signed paths and bytes again. A partial or modified tree must never launch.
+  await rm(work, { recursive: true });
+  await rename(ready, work);
+  if (runtimeDigest(work) !== update.treeHash) throw new Error('Invalid prepared runtime');
+  return true;
+}
+
+async function apply(socket, work) {
   const receive = packetReader(socket);
-  const current = await readJson(pointer);
+  const current = await readJson(entry);
+  const active = basename(slot);
+  if (current.launcher !== 1 || !numericSlot.test(active) || await readSlot() !== active) throw new Error('Inactive installation');
   const length = (await receive(4)).readUInt32BE();
   if (!length || length > 4096) throw new Error('Invalid metadata');
   const update = JSON.parse(await receive(length));
@@ -43,63 +105,95 @@ async function apply(socket, staging) {
   if (typeof update.version !== 'string' || compareVersions(update.version, current.version) <= 0) {
     throw new Error('Expected newer version');
   }
-  verifyUpdate(update, key, update.version, current.runtime);
-  // Verify the exact bytes passed to tar, never trust a writable staging directory.
-  const bytes = await receive(update.rawSize);
-  if (digest(bytes) !== update.rawHash) throw new Error('Invalid payload');
-  const tar = join(process.env.SystemRoot, 'System32', 'tar.exe');
-  const extraction = spawnSync(tar, ['-xf', '-', '-C', staging], { input: bytes, windowsHide: true, timeout: 90000 });
-  if (extraction.status !== 0) throw new Error('Extraction failed');
-  const pkg = await readJson(join(staging, 'package.json'));
-  if (pkg.version !== update.version || pkg.name !== current.name) throw new Error('Wrong application');
-  const target = join(versions, update.version);
-  // Only an interrupted, uncommitted trial can already occupy this newer slot.
-  await rm(target, { recursive: true, force: true });
-  await rename(staging, target);
-  socket.write('staged\n');
+  const complete = update.kind === 'runtime';
+  if (complete) verifyUpdate(update, key, update.version, update.runtime, 'runtime');
+  else verifyUpdate(update, key, update.version, current.runtime);
+
+  const target = join(complete ? slots : join(root, 'v'), update.version);
+  if (!complete || !await usePrepared(work, update)) {
+    socket.write('send\n');
+    await extract(receive, update, work);
+  }
+  await validate(work, update, current, key);
+  if (socket.destroyed) throw new Error('Trial canceled');
+  // The version is signed, strictly newer, and the installation-wide lock is held.
+  await rm(target, { recursive: true, force: true, maxRetries: 2 });
+  await rename(work, target);
+  const destination = complete ? pointer : entry;
+  const temporary = destination + '.next';
   try {
+    socket.write('staged\n');
     if ((await receive(1))[0] !== 1) throw new Error('Trial canceled');
+    if (await readSlot() !== active || (await readJson(entry)).version !== current.version) throw new Error('Installation changed');
+    const next = complete ? update.version : JSON.stringify({ ...current, version: update.version });
+    await writeFile(temporary, next + '\n', { flush: true });
+    await rename(temporary, destination);
   } catch (error) {
-    await rm(target, { recursive: true, force: true, maxRetries: 2 });
+    await rm(target, { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
     throw error;
   }
-  if ((await readJson(pointer)).version !== current.version) throw new Error('Installation changed');
-  const next = { ...current, version: update.version };
-  const temporary = pointer + '.next';
-  await writeFile(temporary, JSON.stringify(next) + '\n', { flush: true });
-  await rename(temporary, pointer);
   socket.end('committed\n');
-  // Only version slots created by this updater are eligible for cleanup.
-  const previous = join(versions, current.version);
-  await rm(previous, { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
+  if (complete) {
+    // Run from the committed slot so the old helper and its supervisor can exit
+    // before Windows releases the old binaries. Only fixed installation paths.
+    const cleanup = spawn(join(target, 'resources/node/node.exe'), ['--no-addons', 'apply.mjs', 'cleanup'], {
+      cwd: join(target, 'resources/app'), windowsHide: true, stdio: 'ignore', detached: true,
+    });
+    cleanup.on('error', () => {});
+    cleanup.unref();
+  } else {
+    await rm(join(root, 'v', current.version), { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
+    await prune(active);
+  }
+}
+
+async function prune(active) {
+  if (!numericSlot.test(active) || await readSlot() !== active) return;
+  for (const name of await readdir(slots)) {
+    const pending = /^\.ready-(\d+\.\d+\.\d+)$/.exec(name);
+    const obsolete = numericSlot.test(name) && compareVersions(name, active) < 0;
+    if (obsolete || (pending && compareVersions(pending[1], active) <= 0)) {
+      await rm(join(slots, name), { recursive: true, force: true, maxRetries: 6, retryDelay: 500 }).catch(() => {});
+    }
+  }
 }
 
 async function main() {
   const id = process.argv[2];
-  if (!/^[a-f0-9]{32}$/.test(id)) return 2;
-  let staging;
-  try {
-    await mkdir(versions, { recursive: true });
-    staging = await mkdtemp(join(versions, '.prepare-'));
-  } catch (error) {
-    return ['EACCES', 'EPERM'].includes(error.code) ? 5 : 2;
+  if (id === 'cleanup') {
+    await prune(basename(slot));
+    return 0;
   }
+  if (!/^[a-f0-9]{32}$/.test(id)) return 2;
   const channel = '\\\\.\\pipe\\workpai-';
   const lock = createServer(client => client.destroy());
   let socket;
+  let work;
   try {
-    lock.listen(channel + 'installer-' + digest(root.toLowerCase()));
+    lock.listen(channel + 'installer-' + createHash('sha256').update(install.toLowerCase()).digest('hex'));
     await once(lock, 'listening');
+    try {
+      work = await mkdtemp(join(slots, '.prepare-'));
+    } catch (error) {
+      return ['EACCES', 'EPERM'].includes(error.code) ? 5 : 2;
+    }
+    for (const name of await readdir(slots)) {
+      const abandoned = /^\.expand-[a-zA-Z0-9]{6}$/.test(name) &&
+        Date.now() - (await lstat(join(slots, name)).catch(() => null))?.mtimeMs > 86400000;
+      if (abandoned || /^\.prepare-[a-zA-Z0-9]{6}$/.test(name) && name !== basename(work)) {
+        await rm(join(slots, name), { recursive: true, force: true }).catch(() => {});
+      }
+    }
     socket = connect(channel + id);
-    socket.setTimeout(150000, () => socket.destroy());
+    socket.setTimeout(420000, () => socket.destroy());
     socket.on('error', () => socket.destroy());
     await once(socket, 'connect');
-    await apply(socket, staging);
+    await apply(socket, work);
     return 0;
   } finally {
     socket?.end();
+    if (work) await rm(work, { recursive: true, force: true, maxRetries: 2 });
     lock.close();
-    await rm(staging, { recursive: true, force: true });
   }
 }
 

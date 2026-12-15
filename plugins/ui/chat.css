@@ -41,6 +41,7 @@
 }
 
 .workpai-processing-label {
+  white-space: normal;
   font-size: var(--dsh-content-font-size-secondary, 13px);
   font-weight: 500;
 }

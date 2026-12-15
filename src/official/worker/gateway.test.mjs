@@ -5,7 +5,7 @@ import test from 'node:test';
 import { reasoningRejectionMessage, startWorkerGateway } from './gateway.mjs';
 import { measureRequestContext } from './context-usage.mjs';
 import { listenFetchCompatiblePort } from '../fetch-port.mjs';
-import { chatUsage, providerReportedPrice, toChatRequest } from './gateway-chat.mjs';
+import { chatUsage, providerReportedPrice, streamChatResponse, toChatRequest } from './gateway-chat.mjs';
 
 async function fixture(t, reply, options = {}) {
   const requests = [];
@@ -864,6 +864,39 @@ test('Chat activity starts before output and sees reasoning-only streaming witho
   assert.doesNotMatch(JSON.stringify(telemetry), /内部推理|交付结果/u);
 });
 
+test('Chat pings the SDK only for ongoing buffered output and emits each tool once', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const events = [];
+  async function* chunks() {
+    yield Buffer.from(frame(chatChunk({ reasoning_content: 'private reasoning' })));
+    for (now = 5_000; now <= 315_000; now += 5_000) {
+      yield Buffer.from(frame(chatChunk({ reasoning_content: 'more' })));
+    }
+    assert.equal(events.filter(event => event.type === 'ping').length, 21);
+    now = 330_000;
+    yield Buffer.from(frame(chatChunk({ content: 'Writing' })));
+    now += 1_000;
+    yield Buffer.from(frame(chatChunk({ tool_calls: [
+      { index: 0, id: 'call_write', function: { name: 'Write', arguments: '{"content":"' } },
+    ] })));
+    now += 14_000;
+    yield Buffer.from(frame(chatChunk({ tool_calls: [{ index: 0, function: { arguments: 'page"}' } }] })));
+    assert.deepEqual(events.at(-1), { type: 'ping', at: 345_000 });
+    now += 30_000;
+    yield Buffer.from(': keep-alive\n\n' + frame(chatChunk({})) + frame(chatChunk({}, 'tool_calls')) + frame('[DONE]'));
+  }
+  await streamChatResponse(chunks(), 'test-model', (type, fields) => {
+    events.push({ type, at: now, ...fields });
+  }, () => {});
+  assert.equal(events.filter(event => event.type === 'ping').length, 22);
+  assert.doesNotMatch(JSON.stringify(events), /private reasoning/u);
+  const tools = events.filter(event => event.content_block?.type === 'tool_use');
+  assert.deepEqual(tools.map(event => event.content_block.id), ['call_write']);
+  assert.equal(events.map(event => event.delta?.partial_json).join(''), '{"content":"page"}');
+  assert.equal(events.at(-1).type, 'message_stop');
+});
+
 test('native Messages observes streamed tool arguments while relaying bytes unchanged and ignoring token counts', { timeout: 5000 }, async t => {
   const { promise: firstArguments, resolve: releaseArguments } = Promise.withResolvers();
   const { promise: lastEvent, resolve: releaseLastEvent } = Promise.withResolvers();
@@ -1141,6 +1174,7 @@ test('closing a task cancels the upstream stream and keeps reported partial usag
   task.abort();
   await gateway.close();
   await upstreamClosed;
+  assert.equal(activity.at(-1).diagnostic, undefined);
   assert.deepEqual(usages, [{ inputTokens: 10, complete: false }]);
   assert.equal(telemetry.length, 1);
   assert.deepEqual(telemetry[0].usage, usages[0]);
@@ -1148,6 +1182,72 @@ test('closing a task cancels the upstream stream and keeps reported partial usag
   assert.deepEqual(activity.map(event => event.type), ['start', 'output', 'end']);
   assert.equal(activity[0].requestId, activity[2].requestId);
   await assert.rejects(() => send(gateway));
+});
+
+test('classifies transport failures without exposing provider data', async t => {
+  const fetchGateway = globalThis.fetch;
+  let failure;
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    if (url.hostname !== 'model.invalid') return fetchGateway(url, options);
+    assert.ok(options.dispatcher);
+    const cause = Object.assign(new Error('private detail'), { code: failure });
+    if (failure === 'UND_ERR_BODY_TIMEOUT') {
+      return new Response(new ReadableStream({ start(controller) { controller.error(cause); } }));
+    }
+    throw new TypeError('private detail', { cause });
+  });
+  for (const protocol of ['openai-completions', 'anthropic-messages']) {
+    const activity = [];
+    const gateway = await startWorkerGateway({ baseUrl: 'https://model.invalid', model: 'mock', apiKey: 'private',
+      protocol, onModelActivity: event => activity.push(event) });
+    t.after(gateway.close);
+    for (const [code, diagnostic] of [['UND_ERR_HEADERS_TIMEOUT', 'headers-timeout'], ['ECONNREFUSED', 'connection-failed'],
+      ['UND_ERR_BODY_TIMEOUT', 'idle-timeout']]) {
+      failure = code;
+      try {
+        const response = await send(gateway);
+        assert.doesNotMatch(await response.text(), /private/u);
+      } catch (error) {
+        // A native response pipeline closes the downstream socket on a body read failure.
+        assert.equal(protocol, 'anthropic-messages');
+        assert.equal(code, 'UND_ERR_BODY_TIMEOUT');
+        assert.equal(error.cause?.code, 'UND_ERR_SOCKET');
+      }
+      assert.equal(activity.at(-1).diagnostic, diagnostic);
+      assert.doesNotMatch(JSON.stringify(activity), /private/u);
+    }
+  }
+});
+
+test('both protocols distinguish length limits from a successful follow-up', async t => {
+  for (const protocol of ['openai-completions', 'anthropic-messages']) {
+    const activity = [];
+    let limited = true;
+    const { gateway } = await fixture(t, (response, { body }) => {
+      const native = protocol === 'anthropic-messages';
+      const stop = limited ? 'max_tokens' : 'end_turn';
+      const finish = limited ? 'length' : 'stop';
+      if (!body.stream) {
+        const message = { type: 'message', id: 'example', content: [], stop_reason: stop };
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify(native ? message : { choices: [{ message: { content: 'ok' }, finish_reason: finish }] }));
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.end(native ? frame({ type: 'message_delta', delta: { stop_reason: stop } }) + frame({ type: 'message_stop' })
+        : frame(chatChunk({ content: 'ok' }, finish)) + frame('[DONE]'));
+    }, { protocol, onModelActivity: event => activity.push(event) });
+    for (const stream of [true, false]) {
+      for (limited of [true, false]) {
+        const body = JSON.stringify({ stream, messages: [{ role: 'user', content: 'hello' }], max_tokens: 100 });
+        const response = await send(gateway, { body });
+        assert.equal(response.status, 200);
+        await response.text();
+        assert.equal(activity.at(-1).type, 'end');
+        assert.equal(activity.at(-1).diagnostic, limited ? 'output-limit' : undefined);
+      }
+    }
+  }
 });
 
 test('returns sanitized errors and refuses remote redirects', async t => {
@@ -1179,18 +1279,19 @@ test('returns sanitized errors and refuses remote redirects', async t => {
 });
 
 test('ends a truncated SSE stream with an Anthropic error event', async t => {
+  const activity = [];
   const { gateway, usages } = await fixture(t, response => {
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
     response.end(frame(chatChunk({ content: 'First fragment' })));
-  });
+  }, { onModelActivity: event => activity.push(event) });
   const response = await send(gateway);
   assert.equal(response.status, 200);
   const events = messageEvents(await response.text());
   assert.equal(events.at(-1).type, 'error');
   assert.equal(events.at(-1).error.type, 'api_error');
+  assert.equal(activity.at(-1).diagnostic, 'stream-interrupted');
   assert.deepEqual(usages, [{ complete: false }]);
 });
-
 
 test('local gateway port allocation skips ports blocked by Fetch', async () => {
   const { EventEmitter } = await import('node:events');

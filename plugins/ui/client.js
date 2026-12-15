@@ -1591,7 +1591,30 @@ window.__ModuleLoader__.load({
       return step < 0 ? undefined : `${step * 150}ms`;
     });
 
-    function ProcessingStatus({ startTime, paused, holding, waitingForWrite }) {
+    function modelRetryLabel(reason) {
+      switch (reason) {
+        case 'headers-timeout': return uiText('等待响应超时，正在重试', 'Response timed out. Retrying');
+        case 'idle-timeout': return uiText('模型长时间无输出，正在重试', 'Model stopped responding. Retrying');
+        case 'connection-failed': return uiText('连接失败，正在重试', 'Connection failed. Retrying');
+        case 'stream-interrupted': return uiText('回复中断，正在重试', 'Response interrupted. Retrying');
+        case 'output-limit': return uiText('达到输出上限，正在续写', 'Output limit reached. Continuing');
+        default: return uiText('正在自动重试', 'Retrying automatically');
+      }
+    }
+
+    const modelFailureEnglish = {
+      MODEL_HEADERS_TIMEOUT: 'Timed out waiting for the model service to respond. Try again later or switch models.',
+      MODEL_IDLE_TIMEOUT: 'The model stopped sending new content and the connection timed out. Select Resume to continue.',
+      MODEL_CONNECTION_FAILED: 'Could not connect to the model service. Check your network and the model endpoint, then try again.',
+      MODEL_STREAM_INTERRUPTED: 'The model response was interrupted or invalid. Check your connection and resume.',
+      MAX_OUTPUT_TOKENS: 'The model reached its output limit. Resume or split the task into smaller steps.',
+    };
+
+    function modelFailureText(code, message) {
+      return Object.hasOwn(modelFailureEnglish, code) ? uiText(message, modelFailureEnglish[code]) : message;
+    }
+
+    function ProcessingStatus({ startTime, paused, holding, waitingForWrite, modelRetry }) {
       useUiLocale();
       const [now, setNow] = useState(Date.now);
       const mountedAt = useRef(now);
@@ -1609,7 +1632,8 @@ window.__ModuleLoader__.load({
         h('span', { className: 'workpai-processing-grid', 'aria-hidden': true },
           processingCellDelays.map((animationDelay, index) => h('span', { key: index, style: { animationDelay } }))),
         h('span', { className: 'workpai-processing-label', role: holding ? undefined : 'status' },
-          waitingForWrite ? uiText('等待工作区写入', 'Waiting for workspace write access') : 'Processing'),
+          waitingForWrite ? uiText('等待工作区写入', 'Waiting for workspace write access')
+            : modelRetry ? modelRetryLabel(modelRetry) : 'Processing'),
         h('span', { className: 'workpai-processing-elapsed' }, elapsed));
     }
 
@@ -1632,11 +1656,13 @@ window.__ModuleLoader__.load({
           const mainSession = useContext(MainChatSessionContext);
           const project = useContext(DirectProjectContext);
           const waitingForWrite = props.useProjection('workPaiWorkspaceWriteWait');
+          const modelRetry = props.useProjection('workPaiModelRetry');
           const nativeRows = useNativeRows(props);
           const rows = nativeRows.flatMap(row => {
             if (row.key !== 'running') return [row];
             if (project && !row.props.holding && !hasCurrentTurn(nativeRows, row.props.startTime)) return [];
-            return [h(ProcessingStatus, { ...row.props, waitingForWrite: Boolean(project && waitingForWrite), key: row.key })];
+            return [h(ProcessingStatus, { ...row.props, waitingForWrite: Boolean(project && waitingForWrite),
+              modelRetry: project && modelRetry, key: row.key })];
           });
           return project || (mainSession && mainSession === props.sessionId) ? groupRouterTurnRows(rows, Boolean(project),
             turn => props.renderFactorySlot('workPai.voice.liveReplyActions', { sessionId: props.sessionId, turn, useChat: props.useChat })) : rows;
@@ -1644,10 +1670,17 @@ window.__ModuleLoader__.load({
       });
     }
 
-    function installWorkerSubagentCounts(slots) {
+    function installWorkerChatNodes(slots) {
       const processLabels = new Set(['message.turnProcess.worked', 'message.turnProcess.took',
         'message.turnProcess.failed', 'message.stopped']);
       return wrapSlotEntries(slots, 'conversation.chat.node', (options, original) => {
+        if (options.key === 'turn-error') return function WorkerTurnError(props) {
+          useUiLocale();
+          const { node } = props;
+          const message = modelFailureText(node.data.code, node.data.message);
+          if (message === node.data.message) return h(original, props);
+          return h(original, { ...props, node: { ...node, data: { ...node.data, message } } });
+        };
         if (options.key !== 'turn-process') return;
         return function WorkerTurnProcess(props) {
           const worker = useContext(WorkerControlsContext);
@@ -1994,7 +2027,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'workpai-worker-task-body' },
           (task.prompt || prompt) && h('div', { className: 'workpai-worker-task-request' }, h('p', null, task.prompt || prompt)),
           !active && phase !== 'completed' && task.progress && h('p', { className: 'workpai-worker-muted' }, task.progress),
-          phase === 'failed' && h(ErrorMessage, null, task.error),
+          phase === 'failed' && h(ErrorMessage, null, modelFailureText(task.errorCode, task.error)),
           lookupError && h(ErrorMessage, null, lookupError),
           h(ErrorMessage, null, error),
           h('div', { className: 'workpai-worker-task-controls' },
@@ -2807,7 +2840,7 @@ window.__ModuleLoader__.load({
           ctx.slots.inject('workpai.memory.tab-status', () => ctx.slots.register({
             name: 'workpai.memory.tab-status', id: memoryView,
           }, WorkspaceMemoryTabStatus)),
-          installWorkerSubagentCounts(ctx.slots),
+          installWorkerChatNodes(ctx.slots),
           installChatFlow(ctx.slots),
           ctx.uiConversation.events.register(workerTaskDefinition),
           ctx.uiConversation.events.register(taskReferenceDefinition),

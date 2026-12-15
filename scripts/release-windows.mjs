@@ -3,7 +3,7 @@ import { openAsBlob } from 'node:fs';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compareVersions, installerName, manifestName, sha256, signedContent, sources, updateContent, updateName, verifyUpdate } from '../src/official/updates.mjs';
+import { compareVersions, installerName, manifestName, runtimeName, sha256, signedContent, sources, updateContent, updateName, verifyUpdate } from '../src/official/updates.mjs';
 
 export async function publicKeyPem(path) {
   const pem = await readFile(path, 'utf8');
@@ -31,7 +31,7 @@ export async function prepareRelease({ directory, version, publicKey, privateKey
     if (requireUpdate || error.code !== 'ENOENT') throw error;
   });
   if (sidecar) {
-    const { installerHash, update } = JSON.parse(sidecar);
+    const { installerHash, update, bundle } = JSON.parse(sidecar);
     if (installerHash !== hash || (await stat(updatePath)).size !== update.size || await sha256(updatePath) !== update.hash) {
       throw new Error('Build the Windows installer and application update together');
     }
@@ -39,6 +39,17 @@ export async function prepareRelease({ directory, version, publicKey, privateKey
     verifyUpdate(update, createPublicKey(key), version, update.runtime);
     metadata.update = update;
     assets.push({ name: updateName(version), path: updatePath, size: update.size, hash: update.hash });
+    if (bundle || requireUpdate) {
+      const name = runtimeName(version);
+      const path = join(directory, name);
+      if (!bundle || (await stat(path)).size !== bundle.size || await sha256(path) !== bundle.hash) {
+        throw new Error('Build the Windows runtime update with the installer');
+      }
+      bundle.signature = sign(null, updateContent(bundle), key).toString('base64');
+      verifyUpdate(bundle, createPublicKey(key), version, update.runtime, 'runtime');
+      metadata.bundle = bundle;
+      assets.push({ name, path, size: bundle.size, hash: bundle.hash });
+    }
   }
   const manifest = join(directory, manifestName);
   await writeFile(manifest, JSON.stringify({ ...metadata, signature }, null, 2) + '\n');

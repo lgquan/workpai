@@ -13,6 +13,7 @@ const hasText = value => typeof value === 'string' && value.length > 0;
 const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 const currencyCode = value => typeof value === 'string' && /^[A-Za-z]{3}$/u.test(value) ? value.toUpperCase() : undefined;
 const maxEventLength = 8 * 1024 * 1024;
+const sdkPingIntervalMs = 15_000;
 const imageTypes = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
 const arkModel = 'deepseek-v4-1-flash-economy-261017';
 const arkThinkingEfforts = new Set(['low', 'high', 'max']);
@@ -355,9 +356,11 @@ export async function streamChatResponse(stream, model, send, reportUsage, onOut
   let usage = {};
   const tools = new Map();
   let argumentLength = 0;
+  let lastSentAt;
 
-  const start = async () => {
+  const start = async arrivedAt => {
     if (id) return;
+    lastSentAt = arrivedAt;
     const entry = message(model, [], null, anthropicUsage(usage));
     id = entry.id;
     await send('message_start', { message: entry });
@@ -379,7 +382,7 @@ export async function streamChatResponse(stream, model, send, reportUsage, onOut
     const choice = event?.choices?.find(candidate => candidate?.index === 0 || candidate?.index === undefined);
     if (!choice) continue;
     sawChoice = true;
-    await start();
+    await start(arrivedAt);
     const delta = choice.delta ?? {};
     finish = choice.finish_reason || finish;
     if ((delta.content != null && typeof delta.content !== 'string') ||
@@ -400,6 +403,12 @@ export async function streamChatResponse(stream, model, send, reportUsage, onOut
         await send('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
       }
       await send('content_block_delta', { index: 0, delta: { type: 'text_delta', text: fragment } });
+      lastSentAt = arrivedAt;
+    } else if (outputKind && arrivedAt - lastSentAt >= sdkPingIntervalMs) {
+      // Reasoning goes to the UI and interleaved tool arguments are buffered.
+      // Signal real progress to the SDK without keeping a stalled upstream alive.
+      await send('ping');
+      lastSentAt = arrivedAt;
     }
     for (const call of delta.tool_calls ?? []) {
       const index = call.index;

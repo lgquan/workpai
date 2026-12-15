@@ -226,17 +226,66 @@ test('live task snapshots show model waits, output and retries after file activi
     assert.equal(service.getTask(task.id).execution?.stage, 'compacting');
     await sdkEvent({ type: 'execution', stage: null });
     assert.equal(service.getTask(task.id).execution?.stage, 'receiving-model');
-    modelEvent({ type: 'end', requestId: 'second', at: time });
+    modelEvent({ type: 'end', requestId: 'second', diagnostic: 'idle-timeout', at: time });
+    modelEvent({ type: 'start', requestId: 'fallback', nonStreaming: true, at: time });
+    assert.equal(service.getTask(task.id).execution.stage, 'retrying-model');
+    assert.equal(service.getTask(task.id).execution.retryReason, 'idle-timeout');
+    modelEvent({ type: 'end', requestId: 'fallback', diagnostic: 'output-limit', at: time });
+    modelEvent({ type: 'start', requestId: 'continue', at: time });
+    assert.equal(service.getTask(task.id).execution.retryReason, 'output-limit');
+    modelEvent({ type: 'output', requestId: 'continue', outputKind: 'text', at: time });
+    assert.equal(service.getTask(task.id).execution.stage, 'receiving-text');
+    assert.equal(service.getTask(task.id).execution.retryReason, undefined);
+    modelEvent({ type: 'end', requestId: 'continue', at: time });
     assert.equal(service.getTask(task.id).execution, undefined);
     assert.equal(service.getTask(task.id).lastActivityAt, time);
     finish.resolve();
     const done = await waitForTask(service, task.id, 'completed');
     assert.equal(done.execution, undefined);
+    assert.equal(done.errorCode, undefined);
+    assert.equal(done.error, '');
     assert.equal(done.lastActivityAt, undefined);
   } finally {
     finish.resolve();
     await service?.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a rejected non-streaming fallback preserves the timeout unless the provider reports a billing failure', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-model-fallback-')));
+  const workspace = join(root, 'work');
+  await mkdir(workspace);
+  const route = { provider: 'example', model: 'fixture', protocol: 'openai-completions', baseUrl: 'http://127.0.0.1' };
+  let report;
+  let status;
+  const service = await createWorkerService({
+    dataRoot: join(root, 'data'), workspaceRegistry: { list: () => [{ id: 'current', path: workspace }] },
+    models: { async select() { return route; }, async resolve() { return route; } },
+    async startGateway({ onModelActivity }) {
+      report = onModelActivity;
+      return { close: async () => {} };
+    },
+    async run() {
+      const at = new Date().toISOString();
+      report({ type: 'start', requestId: 'stream', at });
+      report({ type: 'end', requestId: 'stream', diagnostic: 'idle-timeout', at });
+      report({ type: 'start', requestId: 'fallback', nonStreaming: true, at });
+      report({ type: 'end', requestId: 'fallback', httpStatus: status, at });
+      throw new Error('private detail');
+    },
+  });
+  t.after(async () => {
+    await service.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  for (const [httpStatus, code] of [[400, 'MODEL_IDLE_TIMEOUT'], [402, 'QUOTA']]) {
+    status = httpStatus;
+    const task = await service.dispatch({ workerName: '开发专家', workspace, prompt: 'Write a page',
+      conversationId: 'session-fallback-' + code, submissionId: code, modelSelection: route, turn: 1 });
+    const failed = await waitForTask(service, task.id, 'failed');
+    assert.equal(failed.errorCode, code);
+    assert.doesNotMatch(failed.error, /private/u);
   }
 });
 

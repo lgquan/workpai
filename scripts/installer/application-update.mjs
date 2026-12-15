@@ -5,15 +5,19 @@ import { copyFile, mkdir, readFile, readdir, rename, stat, writeFile } from 'nod
 import { basename, join, relative } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
-import { sha256, updateName } from '../../src/official/updates.mjs';
+import { runtimeDigest, runtimeName, sha256, updateName } from '../../src/official/updates.mjs';
 
 const engine = join(import.meta.dirname, 'update');
 
-export function buildUpdater(root, icon) {
+function compile(root, icon, name, source, extra = []) {
   const compiler = join(process.env.WINDIR, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe');
   execFileSync(compiler, ['/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/codepage:65001',
-    '/win32icon:' + icon, '/out:' + join(root, 'WorkPaiUpdater.exe'), join(engine, 'Updater.cs')],
+    '/win32icon:' + icon, '/out:' + join(root, name), join(engine, source), ...extra],
     { windowsHide: true, stdio: 'inherit' });
+}
+
+export function buildUpdater(root, icon) {
+  compile(root, icon, 'WorkPaiUpdater.exe', 'Updater.cs');
 }
 
 async function fingerprint(assets) {
@@ -47,24 +51,40 @@ export async function stageApplicationUpdate({ resources, temporary, version, ic
   delete lock.packages[''].version;
   const components = await fingerprint([
     join(root, 'node_modules/voice'), ...modules.map(file => join(root, file)), join(root, 'updates.mjs'),
-    join(engine, 'Updater.cs'), icon, ...(office ? [join(resources, 'primary-runtime')] : []),
+    join(engine, 'Updater.cs'), join(engine, 'Launcher.cs'), icon, ...(office ? [join(resources, 'primary-runtime')] : []),
   ]);
   const runtime = createHash('sha256').update(JSON.stringify({ lock, nodeArchiveHash, components })).digest('hex');
-  const entry = { name: pkg.name, productName: pkg.productName, version, type: 'module', main: 'boot.mjs', runtime };
+  const entry = { name: pkg.name, productName: pkg.productName, version, type: 'module', main: 'boot.mjs', runtime, launcher: 1 };
   await writeFile(join(root, 'package.json'), JSON.stringify(entry) + '\n');
-  const raw = join(temporary, 'application.tar');
-  const archive = join(temporary, updateName(version));
-  execFileSync('tar.exe', ['-cf', raw, '-C', payload, '.'], { windowsHide: true });
-  const rawSize = (await stat(raw)).size;
-  if (rawSize > 256 * 1024 ** 2) throw new Error('Application update exceeds the supported size');
-  await pipeline(createReadStream(raw), createGzip({ level: 9 }), createWriteStream(archive));
-  return { version, runtime, size: (await stat(archive)).size, hash: await sha256(archive), rawSize, rawHash: await sha256(raw) };
+  const update = await archivePayload(payload, temporary, updateName(version), version, runtime);
+  const slot = join(resources, '..');
+  const install = join(slot, '../..');
+  const attributes = join(temporary, 'LauncherVersion.cs');
+  await writeFile(attributes, '[assembly: System.Reflection.AssemblyVersion("' + version + '.0")]\n');
+  compile(install, icon, 'WorkPai.exe', 'Launcher.cs', [attributes]);
+  await writeFile(join(install, 'current'), version + '\n');
+  const bundle = await archivePayload(slot, temporary, runtimeName(version), version, runtime, 'runtime');
+  bundle.treeHash = runtimeDigest(slot);
+  return { update, bundle };
 }
 
-export async function publishBuildFiles(output, temporary, setup, update) {
-  const file = updateName(update.version);
-  await copyFile(join(temporary, file), join(output, file));
+async function archivePayload(payload, temporary, file, version, runtime, kind) {
+  const raw = join(temporary, file.slice(0, -3));
+  const archive = join(temporary, file);
+  execFileSync('tar.exe', ['-cf', raw, '-C', payload, '.'], { windowsHide: true });
+  const rawSize = (await stat(raw)).size;
+  const limit = kind === 'runtime' ? 8 * 1024 ** 3 : 256 * 1024 ** 2;
+  if (rawSize > limit) throw new Error('Update exceeds the supported size');
+  await pipeline(createReadStream(raw), createGzip({ level: kind === 'runtime' ? 6 : 9 }), createWriteStream(archive));
+  return { kind, version, runtime, size: (await stat(archive)).size, hash: await sha256(archive), rawSize, rawHash: await sha256(raw) };
+}
+
+export async function publishBuildFiles(output, temporary, setup, { update, bundle }) {
+  for (const item of [update, bundle]) {
+    const file = item.kind === 'runtime' ? runtimeName(item.version) : updateName(item.version);
+    await copyFile(join(temporary, file), join(output, file));
+    console.log(file + ' (' + (item.size / 1024 ** 2).toFixed(1) + ' MiB)');
+  }
   const installerHash = await sha256(setup);
-  await writeFile(join(output, file + '.json'), JSON.stringify({ installerHash, update }));
-  console.log(file + ' (' + (update.size / 1024 ** 2).toFixed(1) + ' MiB)');
+  await writeFile(join(output, updateName(update.version) + '.json'), JSON.stringify({ installerHash, update, bundle }));
 }
