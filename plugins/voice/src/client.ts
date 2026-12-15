@@ -1395,7 +1395,17 @@ window.__ModuleLoader__.load({
       }, [wordEdit !== null, wordEdit?.index]);
       React.useEffect(() => {
         const dialog = dictionaryRef.current;
-        return () => { if (dialog?.open) dialog.close(); };
+        const onEscape = (event: KeyboardEvent) => {
+          if (!dialog?.open || event.key !== 'Escape' || event.isComposing) return;
+          event.stopPropagation();
+          event.preventDefault();
+          dialog.close();
+        };
+        window.addEventListener('keydown', onEscape, true);
+        return () => {
+          window.removeEventListener('keydown', onEscape, true);
+          if (dialog?.open) dialog.close();
+        };
       }, []);
 
       const applySaved = ({ websocketUrl, voice, ttsVoice, rateMultiplier, hotwords, autoReadReplies, voices, ttsVoices }: SettingsResponse) => {

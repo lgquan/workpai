@@ -67,6 +67,14 @@ test('voice tags preserve unknown text and code examples across streamed fragmen
   assert.deepEqual(parseSpeechTags('真好笑。[giggles]'), { text: '真好笑。', speech: '真好笑。[giggles]' });
 });
 
+test('laughs maps to laughing but quoted tags and links stay literal even across fragments', () => {
+  const literal = '“[sad]” 「[laughs]」 `[laughing]` [laughs](url) [voice:gasp](url) \\[laughs]';
+  const parser = new SpeechTagParser();
+  const parts = [...('[laughs]' + literal + '[voice:laughs]')].map(char => parser.push(char)).concat(parser.finish());
+  assert.equal(parts.map(part => part.text).join(''), literal);
+  assert.equal(parts.map(part => part.speech).join(''), '[laughing]' + literal + '[laughing]');
+});
+
 test('the observed giggling typo stays literal across stream boundaries', () => {
   const input = '[h giggling]这下满意了吧。[h giggling]';
   const parser = new SpeechTagParser();

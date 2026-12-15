@@ -684,6 +684,10 @@ export async function createHost({ dataRoot, credentialCrypto, checkBrowser, con
         const { sessionId, messageId } = payload;
         const text = isGlobalRouter(sessionId) ? globalReplyText(ctx.sessions.get(readAloudConversation(sessionId)), messageId, signal)
           : nativeWorkers.readAloudMessage(sessionId, messageId);
+        if (!text && isGlobalRouter(sessionId)) {
+          return globalRouter.previousReply(sessionId, messageId, signal)
+            .then(previous => ctx.screenVoice.readAloud.playMessage(sessionId, previous, signal));
+        }
         return ctx.screenVoice.readAloud.playMessage(sessionId, text, signal);
       }
       if (endpoint === 'screen-voice/read-aloud') {

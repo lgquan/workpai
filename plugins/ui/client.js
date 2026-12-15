@@ -509,7 +509,6 @@ window.__ModuleLoader__.load({
       return ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
         name: 'settings.section.icon', id,
       }, ({ size }) => h('svg', {
-        className: id === 'workpai-about' ? 'workpai-about-icon' : undefined,
         width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
         strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
       }, h('path', { d: settingsGlyphs[id] }))));
@@ -2164,6 +2163,38 @@ window.__ModuleLoader__.load({
       render() { return this.state.failed ? null : this.props.children; }
     }
 
+    async function retainRegisteredSession(sessions, target, signal) {
+      const retain = () => sessions.retain(target, { source: 'sidebarChat', signal });
+      try {
+        return retain();
+      } catch (error) {
+        if (typeof target !== 'string' || error.message !== `sessions.retain: unknown session ${target}`) throw error;
+      }
+      // The HTTP response can arrive before the session announcement on the event stream.
+      const registered = () => sessions.list.getSnapshot().byId[target];
+      if (!registered()) await new Promise((resolve, reject) => {
+        let finished = false;
+        const changed = () => { if (registered()) finish(); };
+        const abort = () => finish(signal.reason);
+        const unsubscribe = sessions.list.subscribe(changed);
+        const timeout = setTimeout(() => finish(new Error(uiText('会话未登记。', 'Chat not registered.'))), 5000);
+        function finish(error) {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timeout);
+          unsubscribe();
+          signal.removeEventListener('abort', abort);
+          if (error) reject(error);
+          else resolve();
+        }
+        signal.addEventListener('abort', abort, { once: true });
+        if (signal.aborted) abort();
+        else void sessions.refresh().then(changed, finish);
+      });
+      signal.throwIfAborted();
+      return retain();
+    }
+
     function useNativeChildChat(sessions, sessionId, path, onFailure, projectRecord) {
       const [reference, setReference] = useState(null);
 
@@ -2178,7 +2209,8 @@ window.__ModuleLoader__.load({
             if (typeof result?.sessionId !== 'string' || !result.sessionId) throw new Error(uiText('会话未登记。', 'Chat not registered.'));
             const target = projectRecord ? result.sessionId
               : { parentSessionId: sessionId, childSessionId: result.sessionId, mode: 'continuable' };
-            retained = sessions.retain(target, { source: 'sidebarChat', signal });
+            retained = await retainRegisteredSession(sessions, target, signal);
+            if (signal.aborted) return retained.release();
             const { session } = await retained.ready;
             signal.throwIfAborted();
             const { openState, openError } = session.getSnapshot();
@@ -2214,12 +2246,19 @@ window.__ModuleLoader__.load({
         if (historicalMemorySource.getSnapshot()?.conversationId === sessionId) historicalMemorySource.set(null);
       }, [sessionId]);
       useEffect(() => {
-        const retained = sessions.retain(sessionId, { source: 'sidebarChat' });
-        let mounted = true;
-        void retained.ready.then(() => { if (mounted) setOwner(retained); }, error => { if (mounted) setError(error); });
+        const controller = new AbortController();
+        const { signal } = controller;
+        let retained;
+        async function openOwner() {
+          retained = await retainRegisteredSession(sessions, sessionId, signal);
+          if (signal.aborted) return retained.release();
+          await retained.ready;
+          if (!signal.aborted) setOwner(retained);
+        }
+        void openOwner().catch(error => { if (!signal.aborted) setError(error); });
         return () => {
-          mounted = false;
-          retained.release();
+          controller.abort();
+          retained?.release();
         };
       }, [sessions, sessionId, setError]);
       const useSession = useMemo(() => {

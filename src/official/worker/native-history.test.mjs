@@ -14,6 +14,29 @@ const assistant = { id: 'assistant:msg-a:claude-a', type: 'assistant', text: 'It
 const model = { provider: 'fixture', model: 'test-model' };
 const entriesFor = session => session.snapshotEvents().filter(event => event.type !== 'session/end-seed');
 
+test('voice markers disappear from both project chat streams and replay without changing the original text', () => {
+  const text = '[laughs]你好[laughing]！`[sad]` [giggles](link) 「[laughs]」';
+  const expected = '你好！`[sad]` [giggles](link) 「[laughs]」';
+  const reply = { ...assistant, text };
+  for (const live of [true, false]) {
+    const session = Session.create(`voice-tags-${live}`);
+    const frames = [];
+    const history = createNativeWorkerHistory({ session, model, publishAssistantStream: frame => frames.push(frame) });
+    const prompt = { ...user, text: '[laughs]' };
+    if (live) {
+      for (let i = 1; i < text.length; i++) {
+        history.sync({ session: { status: 'running' }, entries: [prompt, { ...reply, text: text.slice(0, i), partial: true }] });
+      }
+    }
+    history.sync({ session: { status: 'completed' }, entries: [prompt, reply] });
+    if (live) assert.equal(frames.filter(frame => frame.chunk?.type === 'text-delta').map(frame => frame.chunk.text).join(''), expected);
+    const events = entriesFor(session);
+    assert.equal(events.find(event => event.type === 'assistant/message').data.message.content[0].text, expected);
+    assert.equal(events.find(event => event.type === 'user/message').data.content[0].text, prompt.text);
+    assert.equal(reply.text, text);
+  }
+});
+
 test('projects all screenshots for a live tool step and a cold replay', () => {
   const attachment = { attachmentId: 'a'.repeat(64), mediaType: 'image/png', bytes: 4200, width: 660, height: 440, name: '项目窗口.png' };
   const detail = { ...attachment, attachmentId: 'b'.repeat(64), width: 240, height: 180, name: '局部截图.png' };

@@ -14,10 +14,10 @@ const SPEECH_PARALANGUAGE_TAGS = {
 
 const describeTags = (tags: Record<string, string>) => Object.entries(tags)
   .map(([name, effect]) => `[${name}]（${effect}）`).join('、');
-const SPEECH_MARKERS = [...Object.keys(SPEECH_CONTROL_TAGS), ...Object.keys(SPEECH_PARALANGUAGE_TAGS)]
+const SPEECH_MARKERS = [...Object.keys(SPEECH_CONTROL_TAGS), ...Object.keys(SPEECH_PARALANGUAGE_TAGS), 'laughs']
   .flatMap(name => {
-    const tag = `[${name}]`;
-    return [{ marker: tag, tag, mayBeLinkLabel: true }, { marker: `[voice:${name}]`, tag, mayBeLinkLabel: false }];
+    const tag = name === 'laughs' ? '[laughing]' : `[${name}]`;
+    return [{ marker: `[${name}]`, tag }, { marker: `[voice:${name}]`, tag }];
   });
 
 export const SPEECH_TAG_GUIDANCE = [
@@ -36,6 +36,7 @@ interface SpeechText {
 export class SpeechTagParser {
   private pending = '';
   private codeTicks = 0;
+  private previous = '';
 
   push(chunk: string): SpeechText {
     const source = this.pending + chunk;
@@ -44,6 +45,7 @@ export class SpeechTagParser {
     const append = (text: string) => {
       result.text += text;
       result.speech += text;
+      if (text) this.previous = text.slice(-1);
     };
     const tokens = /\x60+|\[/g;
     let cursor = 0;
@@ -57,16 +59,16 @@ export class SpeechTagParser {
         const count = token[0].length;
         if (!this.codeTicks) this.codeTicks = count;
         else if (count === this.codeTicks) this.codeTicks = 0;
-      } else if (!this.codeTicks) {
+      } else if (!this.codeTicks && !/[\\"'“‘「『]/u.test(this.previous)) {
         const marker = SPEECH_MARKERS.find(({ marker }) => source.startsWith(marker, token.index));
         if (marker) {
           const end = token.index + marker.marker.length;
-          // A bare tag can also be the label of an inline Markdown link.
-          if (marker.mayBeLinkLabel && end === source.length) {
+          // Wait for a possible Markdown destination before hiding a label.
+          if (end === source.length) {
             this.pending = marker.marker;
             return result;
           }
-          if (marker.mayBeLinkLabel && source[end] === '(') append(marker.marker);
+          if (source[end] === '(') append(marker.marker);
           else result.speech += marker.tag;
           cursor = tokens.lastIndex = end;
           continue;
@@ -87,7 +89,7 @@ export class SpeechTagParser {
   finish(): SpeechText {
     const text = this.pending;
     this.pending = '';
-    const marker = SPEECH_MARKERS.find(entry => entry.mayBeLinkLabel && entry.marker === text);
+    const marker = SPEECH_MARKERS.find(entry => entry.marker === text);
     if (marker) return { text: '', speech: marker.tag };
     return { text, speech: text };
   }

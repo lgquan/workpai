@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { chromium } from 'playwright-core';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
@@ -64,3 +65,63 @@ test('project controls and views follow language changes in the same session', a
     }
   }
 });
+
+test('a ready update prompts once per window and leaves the entire Settings button clickable',
+  { skip: process.env.WORKPAI_TEST_EDGE !== '1', timeout: 15_000 }, async t => {
+    const browser = await chromium.launch({ channel: 'msedge' });
+    t.after(() => browser.close());
+    const context = await browser.newContext();
+    const script = await readFile(new URL('./client.about.js', import.meta.url), 'utf8');
+    const css = await readFile(new URL('./settings.css', import.meta.url), 'utf8');
+    await context.route('https://workpai.test/', route => route.fulfill({
+      contentType: 'text/html',
+      body: `<div data-slot="sidebar" style="position: fixed; bottom: 8px"><div data-slot="settings.launcher">
+        <button><span data-slot="settings.trigger"><svg width="20" height="20"></svg></span></button>
+      </div></div>`,
+    }));
+    async function openWindow() {
+      const page = await context.newPage();
+      await page.goto('https://workpai.test/');
+      await page.addStyleTag({ content: css });
+      await page.evaluate(() => {
+        window.officialDesktop = { settings: async action => {
+          if (action === 'read') return { phase: 'ready', latest: '1.2.3', quick: true };
+          if (action === 'idle') return true;
+        } };
+        window.__ModuleLoader__ = { load({ factory }) {
+          factory(() => ({})).registerUpdatePrompt({
+            locale: { getSnapshot: () => ({ active: 'en' }), subscribe: () => () => {} },
+          });
+        } };
+      });
+      await page.addScriptTag({ content: script });
+      await page.getByRole('button', { name: 'Restart now' }).waitFor();
+      return page;
+    }
+    const page = await openWindow();
+    await page.getByRole('button', { name: 'Later' }).click();
+    await page.evaluate(() => {
+      // Exercise both former badge selectors even if an older host sets its availability flag.
+      document.documentElement.setAttribute('data-workpai-update-available', '');
+      document.body.insertAdjacentHTML('beforeend',
+        '<div data-shortcut-modal="settings"><nav><button><svg class="workpai-about-icon"></svg></button></nav></div>');
+    });
+    const about = page.locator('nav button');
+    assert.equal(await about.evaluate(button => getComputedStyle(button, '::after').content), 'none');
+    await page.locator('[data-shortcut-modal]').evaluate(modal => modal.remove());
+    const clicked = await page.locator('[data-slot="sidebar"] button').evaluate(button => {
+      const gear = button.querySelector('svg').getBoundingClientRect();
+      if (getComputedStyle(button, '::after').content !== 'none') return false;
+      return button.dispatchEvent(new MouseEvent('click', {
+        bubbles: true, cancelable: true, clientX: gear.right, clientY: gear.top,
+      }));
+    });
+    assert.equal(clicked, true);
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('workpai-update-changed'));
+      return new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.equal(await page.locator('.wp-update-card').count(), 0);
+    await page.close();
+    await openWindow();
+  });

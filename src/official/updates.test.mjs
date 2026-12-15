@@ -220,7 +220,7 @@ test('Windows checks after 30s and every 6h, defers metered downloads and ignore
   assert.equal(await settle(settings, 'download'), 'ready');
 });
 
-test('Manual update checks retain the badge across retries until the current version is confirmed', async t => {
+test('Manual update checks retain availability across retries until the current version is confirmed', async t => {
   const directory = await temporary(t);
   const changes = [];
   let request = response;

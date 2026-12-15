@@ -159,12 +159,8 @@ async function apply(socket, work) {
 
 // 0.1.6 already starts cleanup from the new slot after committing current.
 // Keep the fixed entry usable even when Windows temporarily locks the old EXE.
-async function refreshLauncher(active) {
-  const target = join(install, 'WorkPai.exe');
-  const pkg = await readJson(entry);
-  if (!(await lstat(target)).isFile() || await sha256(target) === pkg.launcherHash) return;
-  const bytes = await launcherBytes(root, pkg);
-  const temporary = join(install, '.launcher-' + randomUUID() + '.tmp');
+async function replaceFile(active, target, bytes) {
+  const temporary = join(install, '.update-' + randomUUID() + '.tmp');
   try {
     await writeFile(temporary, bytes, { flag: 'wx', flush: true });
     for (let attempt = 0; ; attempt++) {
@@ -180,13 +176,40 @@ async function refreshLauncher(active) {
   } finally {
     await rm(temporary, { force: true });
   }
-  await promisify(execFile)(join(root, 'WorkPaiUpdater.exe'), ['refresh-icons'], { windowsHide: true, timeout: 5000 });
+}
+
+async function refreshLauncher(active, pkg) {
+  const target = join(install, 'WorkPai.exe');
+  if (!(await lstat(target)).isFile() || await sha256(target) === pkg.launcherHash) return;
+  await replaceFile(active, target, await launcherBytes(root, pkg));
+}
+
+async function refreshUninstallerIcon(active, version) {
+  const target = join(install, 'uninstallerIcon.ico');
+  const source = join(root, 'v', version, 'assets/branding/workpai/WorkPai-App.ico');
+  if (!(await lstat(source)).isFile()) return;
+  const icon = await readFile(source);
+  const existing = await lstat(target).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (existing && (!existing.isFile() || icon.equals(await readFile(target)))) return;
+  await replaceFile(active, target, icon);
+}
+
+async function refreshInstallation(active) {
+  const pkg = await readJson(entry);
+  await refreshLauncher(active, pkg).catch(() => {});
+  // A lightweight update advances the application version within the same runtime.
+  if (!numericSlot.test(pkg.version)) return;
+  await refreshUninstallerIcon(active, pkg.version).catch(() => {});
+  if (await readSlot() !== active) return;
+  await promisify(execFile)(join(root, 'WorkPaiUpdater.exe'), ['sync-install'], { windowsHide: true, timeout: 120000 });
 }
 
 async function prune(active) {
   if (!numericSlot.test(active) || slot !== join(slots, active) || await readSlot() !== active) return;
   // A later update, including a lightweight one, retries any deferred replacement.
-  await refreshLauncher(active).catch(() => {});
+  await refreshInstallation(active).catch(() => {});
   for (const name of await readdir(slots)) {
     const pending = /^\.ready-(\d+\.\d+\.\d+)$/.exec(name);
     const obsolete = numericSlot.test(name) && compareVersions(name, active) < 0;

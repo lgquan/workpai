@@ -30,8 +30,60 @@ const sidebarChanges = [
     'return window.workPaiGlobalRouterId||darwinDesktop||!canStartSession?(0,react_jsx_runtime.jsx)(`span`,{className:clsx(SidebarRoot_module_css_default.brand,SidebarRoot_module_css_default.wide)'],
 ];
 
+// Archive positions exist only on the visible timeline. Never send them to a
+// DSH log cursor, projection, submission receipt or assistant stream.
+const historyChanges = [
+  ['async loadOlder(options){const request=this.prepareOlder();',
+    `async marinaPage(before) {
+      const response = await fetch('/api/global-router/history', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: this.sessionId, before }),
+      });
+      if (!response.ok) throw new Error('Marina history unavailable');
+      return response.json();
+    }
+    async loadOlder(options){const request=this.prepareOlder();`],
+  ['await events.prepend({beforeSeq:request.beforeSeq,...HISTORY_PAGE_OPTIONS});',
+    `if (request.beforeSeq <= 0 && window.isWorkPaiGlobalRouter?.(this.sessionId)) {
+      request.page = await this.marinaPage(request.beforeSeq);
+    } else {
+      await events.prepend({beforeSeq:request.beforeSeq,...HISTORY_PAGE_OPTIONS});
+      if (request.page && !request.page.hasMore && window.isWorkPaiGlobalRouter?.(this.sessionId)) {
+        request.page.hasMore = true;
+      }
+    }`],
+  ['this.baseSeq=entries[0]===void 0?this.baseSeq:SessionLogOffset(entries[0].event.seq);',
+    `if (entries.length) {
+      const first = entries[0].event.seq;
+      this.baseSeq = first < 0 && window.isWorkPaiGlobalRouter?.(this.sessionId) ? first : SessionLogOffset(first);
+    }`],
+  ['this.eventSource.replace(visible,hasMore);',
+    `this.eventSource.replace(visible,hasMore);
+    const revision = this.marinaWindow = {};
+    if (!hasMore && window.isWorkPaiGlobalRouter?.(this.sessionId)) {
+      const stream = this.events;
+      const current = () => this.events === stream && this.marinaWindow === revision;
+      this.marinaPage(0).then(page => {
+        if (!current() || !page.entries.length) return;
+        this.marinaHistory = true;
+        this.blankBit = false;
+        this.prependWindow(page.entries, page.hasMore);
+        this.notifier.markDirty();
+      }).catch(() => {
+        if (!current()) return;
+        this.historyLoadStatus = 'error';
+        this.hasMore = true;
+        this.eventSource.prepend([], true);
+        this.notifier.markDirty();
+      });
+    }`],
+  ['handleBlank(blank){blank=blank&&this.projections.values()',
+    'handleBlank(blank){blank=blank&&!this.marinaHistory&&this.projections.values()'],
+];
+
 export function globalRouterClientAdapter(bundle) {
   const changes = [];
+  if (bundle.includes('@deepseek-ai/dsh-api-session-controller/client.js')) changes.push(...historyChanges);
   if (bundle.includes('@deepseek-ai/dsh-client-ui-conversation/client.js')) changes.push(...conversationChanges);
   if (bundle.includes('@deepseek-ai/dsh-client-ui-sidebar/client.js')) changes.push(...sidebarChanges);
   if (!changes.length) return;

@@ -1,33 +1,5 @@
-:root[data-workpai-update-available] {
-  & [data-slot='sidebar'] [data-slot='settings.launcher'] > button,
-  & [data-shortcut-modal='settings'] > nav button:has(.workpai-about-icon) {
-    position: relative;
-    &::after {
-      content: '';
-      position: absolute;
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      corner-shape: round;
-      background: light-dark(#df4146, #ff625b);
-      pointer-events: none;
-    }
-  }
-  & [data-shortcut-modal='settings'] > nav button:has(.workpai-about-icon)::after {
-    top: 50%;
-    right: 14px;
-    translate: 0 -50%;
-  }
-  & [data-slot='sidebar'] [data-slot='settings.launcher'] > button {
-    & [data-slot='settings.trigger'] svg { anchor-name: --workpai-gear; }
-    &::after {
-      position-anchor: --workpai-gear;
-      top: anchor(top);
-      left: anchor(right);
-      translate: -35% -35%;
-      box-shadow: 0 0 0 1px light-dark(#f7f7f8, #202022);
-    }
-  }
+[data-slot='sidebar'] [data-slot='settings.launcher'] > button [data-slot='settings.trigger'] svg {
+  anchor-name: --workpai-gear;
 }
 
 .wp-update-card {

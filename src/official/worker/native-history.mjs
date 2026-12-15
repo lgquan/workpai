@@ -1,6 +1,7 @@
 import { AssistantStreamAccumulator, createToolResultMessage } from '@deepseek-ai/dsh-llm';
 import { appendPluginRecord } from '@deepseek-ai/dsh-session';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { parseSpeechTags, SpeechTagParser } from 'voice/call-text';
 import { anySearchTool } from './anysearch.mjs';
 import { aihotTool } from './aihot.mjs';
 import { workerSubagentEvent, workerSubagentTool } from './native-progress.mjs';
@@ -244,7 +245,13 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
         push({ type: 'block-start', index: block.index, blockType: type }, rowTime(row));
       }
       if (!text.startsWith(block.text) || text === block.text) continue;
-      push({ type: `${type}-delta`, index: block.index, text: text.slice(block.text.length) }, attempt.live ? Date.now() : rowTime(row));
+      let delta = text.slice(block.text.length);
+      if (type === 'text') {
+        block.parser ??= new SpeechTagParser();
+        delta = block.parser.push(delta).text;
+        if (!row.partial) delta += block.parser.finish().text;
+      }
+      if (delta) push({ type: `${type}-delta`, index: block.index, text: delta }, attempt.live ? Date.now() : rowTime(row));
       block.text = text;
     }
     attempt.row = next;
@@ -288,7 +295,7 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
     // A corrected or final snapshot can replace a rendered prefix at settlement.
     const content = [];
     for (const [type, { index }] of attempt.blocks) {
-      const block = { type, text: row[type] };
+      const block = { type, text: type === 'text' ? parseSpeechTags(row.text).text : row[type] };
       push({ type: 'block-end', index, block });
       content.push(block);
     }

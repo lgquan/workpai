@@ -123,7 +123,9 @@ test('global memory keeps only eligible chat text and survives restart, rotation
   await setup.restart();
   assert.equal(setup.memory.lookup({ query: '报名二维码' }).summaries.length, 1);
   assert.equal(setup.memory.lookup({ query: '二维码', from: Date.now() + 10_000 }).summaries.length, 0);
+  assert.deepEqual(setup.memory.sourceFor(id), { sessionId: source.id, sources });
   setup.rotate();
+  assert.equal(setup.memory.sourceFor(id), undefined);
   assert.equal((await request('list')).summaries[0].sourceDeleted, true);
   assert.equal((await request('original', { id, seq: sources[0].seq })).original, null);
   assert.deepEqual(await request('delete', { id }), {});
@@ -297,4 +299,19 @@ test('profile and timeline clear operations are independent and persist across r
   assert.deepEqual((await request('profile')).entries, []);
   assert.equal(setup.memory.lookup({ query: '中文' }).profile, undefined);
   assert.deepEqual((await request('list')).summaries, [before]);
+});
+
+test('Marina keeps unfinished memory batches and existing source quotes across normal segmentation', async t => {
+  const setup = await fixture(t);
+  const { memory, source, request } = setup;
+  memory.open(source);
+  source.addTurns(9, '旧段');
+  assert.equal(memory.canSegment(source), false);
+  source.turn('结束');
+  memory.turnEnded(source);
+  await until(() => memory.canSegment(source));
+  const [entry] = (await request('list')).summaries;
+  memory.open(conversation('new-segment'));
+  const result = await request('original', { id: entry.id, seq: entry.sources[0].seq });
+  assert.equal(result.original.text, '旧段 1');
 });

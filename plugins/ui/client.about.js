@@ -11,11 +11,8 @@ window.__ModuleLoader__.load({
       let timer;
       let card;
       let started = false;
-      let reopen = false;
-      let ready = false;
       let requesting = false;
       const launcher = '[data-slot="sidebar"] [data-slot="settings.launcher"] > button';
-      const badge = () => document.documentElement.hasAttribute('data-workpai-update-available');
       const text = (zh, en) => ctx.locale.getSnapshot().active.startsWith('zh') ? zh : en;
       const dismiss = () => { card?.remove(); card = undefined; };
       function schedule(delay = 0) {
@@ -61,11 +58,11 @@ window.__ModuleLoader__.load({
         notes.className = 'wp-update-notes';
         restart.className = 'wp-update-primary';
         document.body.append(panel);
-        localStorage.setItem('workpai.update.shown', state.latest);
+        sessionStorage.setItem('workpai.update.shown', state.latest);
       }
       async function check() {
-        if (closed || requesting) return;
-        if (!document.querySelector(launcher)) return schedule(500);
+        if (closed) return;
+        if (requesting || !document.querySelector(launcher)) return schedule(500);
         requesting = true;
         try {
           if (!started) {
@@ -73,28 +70,17 @@ window.__ModuleLoader__.load({
             started = true;
             if (session && session !== ctx.sidebarRight.mounted.getSnapshot()) ctx.uiWorkspace.openSession(session);
           }
-          if (!badge()) return dismiss();
           const state = await channel('read');
-          ready = ['ready', 'busy', 'installError'].includes(state.phase);
-          if (!ready) return dismiss();
-          if (!reopen && localStorage.getItem('workpai.update.shown') === state.latest) return;
+          if (!['ready', 'busy', 'installError'].includes(state.phase)) return dismiss();
+          if (!card && sessionStorage.getItem('workpai.update.shown') === state.latest) return;
+          const previousCard = card;
           if (document.hidden || document.querySelector('[data-shortcut-modal]') || !await channel('idle')) return schedule(4000);
-          if (!closed && badge()) show(state);
-          reopen = false;
+          if (!closed && card === previousCard) show(state);
         } catch { schedule(5000); }
         finally { requesting = false; }
       }
       function handleClick(event) {
         if (card && !card.contains(event.target)) dismiss();
-        const button = event.target.closest?.(launcher);
-        if (!button || !badge()) return;
-        const gear = button.querySelector('[data-slot="settings.trigger"] svg')?.getBoundingClientRect();
-        if (!gear || Math.hypot(event.clientX - gear.right, event.clientY - gear.top) > 7) return;
-        if (!ready) return;
-        event.preventDefault();
-        event.stopPropagation();
-        reopen = true;
-        schedule();
       }
       const refresh = () => schedule();
       const keydown = event => { if (event.key === 'Escape') dismiss(); };
@@ -102,7 +88,7 @@ window.__ModuleLoader__.load({
       document.addEventListener('click', handleClick, true);
       document.addEventListener('keydown', keydown);
       const unsubscribe = ctx.locale.subscribe(() => {
-        if (card) { reopen = true; schedule(); }
+        if (card) schedule();
       });
       schedule();
       return () => {

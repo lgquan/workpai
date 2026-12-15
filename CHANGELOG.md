@@ -1,5 +1,19 @@
 # 更新记录
 
+## 0.1.8 Windows release
+
+- Marina opens long conversations at the most recent messages. Scroll up to load older turns, or ask Marina to find a past message by date or keyword and check the original wording.
+- Clearing Marina’s memories keeps the chat searchable. Deleting all chat history clears archived conversations and their search index while keeping saved summaries.
+- A restart prompt appears when an update is ready. Settings and About no longer show red dots. Updates also refresh the version and icon in Windows Installed apps.
+- Fixed issues with interrupted first launches, newly created project conversations, voice transcripts and closing the vocabulary editor.
+
+### 简体中文
+
+- Marina 打开长会话时先显示近期消息，向上滚动可继续查看更早的记录。你也可以请她按日期和关键词找回旧聊天，核对当时的原话。
+- 清除 Marina 记忆后，保留的聊天仍可搜索。删除所有聊天记录会同时清除旧分段和聊天搜索索引，已保存的摘要会保留。
+- 更新就绪后会弹出重启提示，移除设置和关于页的红点。更新后会同步 Windows「已安装的应用」里的版本和图标。
+- 修复首次启动中断后恢复、新建项目会话登记、语音转写和退出词库编辑等问题。
+
 ## 0.1.7 Windows release
 
 - The sea otter is 10% larger on Windows desktop shortcuts, the taskbar and the system tray. Upgrading from 0.1.6 refreshes the launcher after the new version starts successfully. Existing shortcuts keep working.

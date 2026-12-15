@@ -72,7 +72,7 @@ export function desktopSettings({ app, dataRoot, key, onUpdateChange, confirmIns
     renameSync(file + '.tmp', file);
     Object.assign(preferences, next);
   }
-  function badge(value, refresh = false) {
+  function setUpdateAvailable(value, refresh = false) {
     if (updateAvailable === value && !refresh) return;
     updateAvailable = value;
     onUpdateChange?.(value);
@@ -101,12 +101,12 @@ export function desktopSettings({ app, dataRoot, key, onUpdateChange, confirmIns
         release = next;
         downloaded = application = mirror = undefined;
         if (!release || !canDownload) phase = release ? 'available' : 'current';
-        badge(Boolean(release && !canDownload));
+        setUpdateAvailable(Boolean(release && !canDownload));
         if (!release || !canDownload) return;
         const failed = await readFile(join(directory, 'failed-version'), 'utf8').catch(() => '');
         if (failed === release.version) {
           phase = 'rolledBack';
-          badge(true);
+          setUpdateAvailable(true);
           return;
         }
         if (restart && runtime) {
@@ -115,7 +115,7 @@ export function desktopSettings({ app, dataRoot, key, onUpdateChange, confirmIns
         }
         if (automatic && (pausedVersion === release.version || await metered())) {
           phase = pausedVersion === release.version ? 'available' : 'metered';
-          badge(true);
+          setUpdateAvailable(true);
           return;
         }
       }
@@ -159,7 +159,7 @@ export function desktopSettings({ app, dataRoot, key, onUpdateChange, confirmIns
       if (!downloaded) downloaded = await download(release, signal);
       signal.throwIfAborted();
       phase = 'ready';
-      badge(true, true);
+      setUpdateAvailable(true, true);
     } catch (error) {
       if (signal.aborted) phase = release ? 'available' : 'idle';
       else if (phase === 'checking') phase = downloaded ? 'ready' : 'checkError';
@@ -167,7 +167,7 @@ export function desktopSettings({ app, dataRoot, key, onUpdateChange, confirmIns
         downloaded = undefined;
         phase = error.code === 'ENOSPC' ? 'spaceError' : 'downloadError';
       }
-      if (release) badge(true);
+      if (release) setUpdateAvailable(true);
     } finally { active = undefined; }
   }
   if (canDownload) void cleanDownloads(directory, version).catch(() => {});

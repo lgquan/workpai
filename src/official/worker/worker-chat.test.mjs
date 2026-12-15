@@ -2482,6 +2482,37 @@ test('an older project follow-up with an uncertain SDK receipt is kept for revie
   assert.deepEqual(observed, ['原任务', text]);
 });
 
+test('project crash recovery closes abandoned activity and offers Continue without replaying the task', async t => {
+  let runs = 0;
+  const started = Promise.withResolvers();
+  const fixture = await workerFixture(t, async input => {
+    runs++;
+    await input.onEvent({ type: 'started', sessionId: sdkSession });
+    await input.onEvent({ type: 'chat-input', id: input.promptId });
+    await input.onEvent({ type: 'activity', id: 'pending', tool: 'Read', state: 'running' });
+    started.resolve();
+    await once(input.signal, 'abort');
+    throw input.signal.reason;
+  }, { workerOnly: true });
+  const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace };
+  const id = randomUUID();
+  await fixture.service.createWorkerSession({ ...scope, id, text: 'Check status', fromProjectComposer: true, resolveModel: () => selectedModel });
+  await started.promise;
+  const running = await inspectWorkerState(fixture.dataRoot);
+  assert.equal(running.tasks.find(task => task.id === id).status, 'running');
+  await fixture.restart(state => {
+    state.tasks = running.tasks;
+  });
+  const { session } = await fixture.service.readWorkerSession(scope);
+  assert.equal(session.status, 'interrupted');
+  assert.equal(session.resumeTaskId, id);
+  assert.equal(fixture.service.hasPendingTasks(), false);
+  await fixture.restart();
+  const saved = await inspectWorkerState(fixture.dataRoot);
+  assert.equal(saved.tasks.find(task => task.id === id).activity[0].state, 'interrupted');
+  assert.equal(runs, 1);
+});
+
 test('Worker chat restart keeps transcript and marks an unacknowledged message as undelivered', { timeout: 10_000 }, async t => {
   const started = Promise.withResolvers();
   const fixture = await workerFixture(t, async input => {

@@ -15,6 +15,7 @@
       "default": "./lib/desktop-entry.js"
     },
     "./client": "./lib/client.js",
+    "./call-text": "./lib/call-text.js",
     "./binaries": "./lib/binaries.js",
     "./capture": {
       "types": "./lib/capture.d.ts",

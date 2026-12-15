@@ -73,6 +73,7 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
   let revision = 0;
   let reviewRevision = 0;
   const reviewListeners = new Set();
+  const idleListeners = new Set();
   function notifyReviewChange() {
     reviewRevision += 1;
     for (const listener of reviewListeners) listener();
@@ -111,6 +112,7 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
         active = undefined;
         if (controller.signal.aborted) schedule();
         else if (next !== undefined) schedule(next);
+        else if (session && !closed) for (const listener of idleListeners) listener(session);
       });
       active = { controller, promise };
     }, Math.max(0, delay));
@@ -202,6 +204,11 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
     return status();
   }
 
+  function sourceFor(id) {
+    const entry = store.get(id);
+    if (entry && !entry.sourceDeleted) return { sessionId: entry.sessionId, sources: entry.sources };
+  }
+
   function lookup(input) {
     const { query, from = 0, to = Number.MAX_SAFE_INTEGER } = searchInput.parse(input);
     const periods = dream?.search(query, { project: false, from: localDay(from) ?? '0000-01-01', to: localDay(to) ?? '9999-12-31' });
@@ -213,6 +220,19 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
   }
 
   return {
+    onOrganized(listener) {
+      idleListeners.add(listener);
+      return () => idleListeners.delete(listener);
+    },
+    canSegment(source) {
+      const state = store.progress(source.id);
+      if (!store.enabled() || !state) return true;
+      if (state.batchEnd || state.failure || active && session?.id === source.id) return false;
+      const cut = store.projectCut(source.id);
+      // A short batch must remain in its original session until it reaches ten turns.
+      const pending = readGlobalTurns(source, state, batchSize, cut).turns.length;
+      return pending === 0 || (cut !== undefined && pending < batchSize);
+    },
     shouldResume: id => store.enabled() && store.progress(id)?.retired === 0,
     startReviews: () => dream?.start(),
     refreshReviews: () => dream?.changed(),
@@ -259,6 +279,7 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
       clearTimeout(timer);
     },
     lookup,
+    sourceFor,
     async remember(source, input, signal, isCurrent) {
       signal.throwIfAborted();
       if (closed || session !== source || !isCurrent()) return { status: 'unavailable' };
@@ -322,10 +343,10 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
           case 'settings':
             return respond(input.enabled === undefined ? status() : updateEnabled(input.enabled, await checkpoint()));
           case 'original': {
-            const entry = store.get(input.id);
-            if (!entry || entry.sourceDeleted || !entry.sources.some(source => source.seq === input.seq)) return respond({ original: null });
+            const entry = sourceFor(input.id);
+            if (!entry?.sources.some(source => source.seq === input.seq)) return respond({ original: null });
             const event = await readEvent(entry.sessionId, input.seq, request.signal);
-            return respond({ original: store.get(input.id)?.sourceDeleted === false && event ? globalMessage(event) ?? null : null });
+            return respond({ original: sourceFor(input.id) && event ? globalMessage(event) ?? null : null });
           }
           case 'delete':
             store.remove(input.id);
@@ -374,7 +395,7 @@ const toolOutput = {
 
 export const globalMemoryTool = {
   name: 'search_global_memory',
-  description: '搜索 Marina 已保存的聊天摘要。传入主题关键词，可用 from 和 to（Unix 毫秒）限定原对话日期。返回与问题相关的摘要、记录时间及来源会话。',
+  description: '搜索 Marina 已保存的聊天摘要。传入主题关键词，可用 from 和 to（Unix 毫秒）限定原对话日期。返回摘要、记录时间和来源会话。核实原话时将摘要 id 传给 read_global_memory_source。',
   parameters: z.toJSONSchema(searchInput, { io: 'input' }),
   output: toolOutput,
 };

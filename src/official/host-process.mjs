@@ -115,7 +115,7 @@ async function handle(message) {
     if (!result) return;
     cryptoOperations.delete(message.cryptoId);
     if (typeof message.value === 'string') result.resolve(message.value);
-    else result.reject(new Error(message.error ?? 'Electron credential operation failed.'));
+    else result.reject(Object.assign(new Error(message.error ?? 'Electron credential operation failed.'), { code: message.code }));
     return;
   }
   const { id, type } = message;

@@ -20,10 +20,41 @@ function projectChatViews() {
     },
   };
   runInNewContext(client.replace(registration,
-    `    window.views = { workerTaskDefinition, groupRouterTurnRows, hasCurrentTurn };\n${registration}`),
-  { window });
+    `    window.views = { workerTaskDefinition, groupRouterTurnRows, hasCurrentTurn, retainRegisteredSession };\n${registration}`),
+  { window, setTimeout, clearTimeout });
   return window.views;
 }
+
+test('project chat tolerates late registration and releases listeners on a fast switch', async () => {
+  const { retainRegisteredSession } = projectChatViews();
+  const listeners = new Set();
+  const byId = {};
+  const retained = [];
+  const sessions = {
+    list: {
+      getSnapshot: () => ({ byId }),
+      subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    },
+    async refresh() {},
+    retain(id) {
+      if (!byId[id]) throw new Error(`sessions.retain: unknown session ${id}`);
+      retained.push(id);
+      return { sessionId: id };
+    },
+  };
+  const previous = new AbortController();
+  const old = retainRegisteredSession(sessions, 'old', previous.signal);
+  previous.abort();
+  await assert.rejects(old, { name: 'AbortError' });
+  assert.equal(listeners.size, 0);
+  const current = retainRegisteredSession(sessions, 'new', new AbortController().signal);
+  await new Promise(resolve => setImmediate(resolve));
+  byId.new = {};
+  for (const notify of listeners) notify();
+  assert.equal((await current).sessionId, 'new');
+  assert.deepEqual(retained, ['new']);
+  assert.equal(listeners.size, 0);
+});
 
 test('project task cards are visible during a Worker turn and ignore old worker dispatches', () => {
   const { workerTaskDefinition } = projectChatViews();

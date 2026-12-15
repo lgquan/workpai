@@ -60,6 +60,7 @@ export function startHostProcess(dataRoot, credentialCrypto, execPath = process.
       response.value = await credentialCrypto[operation](value);
     } catch {
       response.error = '系统凭据存储未能处理此请求。';
+      if (operation === 'decrypt') response.code = 'STORAGE_DECRYPT_FAILED';
     }
     if (child.connected && !failure) send(response);
   }

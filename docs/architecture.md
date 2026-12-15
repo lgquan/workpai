@@ -13,7 +13,7 @@
 
 ## 长期上下文
 
-[记忆插件](../plugins/memory/)处理会话摘要和来源。项目助手服务于单个项目。[Marina](../plugins/global-router/)拥有独立会话，可以检索已保存的共享项目记忆。工作区中的直接开发保留在原项目会话。
+[记忆插件](../plugins/memory/)处理会话摘要和来源。项目助手服务于单个项目。[Marina](../plugins/global-router/)拥有独立会话，可以检索已保存的共享项目记忆。长会话在空闲时切换原生日志分段，按需从本地 SQLite 读取旧消息。记忆引用沿用原会话和事件序号，聊天搜索按需创建全文索引。工作区中的直接开发保留在原项目会话。
 
 [语音插件](../plugins/voice/)负责实时通话。微信消息经[桌面微信适配](../src/official/wechat.mjs)进入 Marina。桌面数据目录由[数据目录模块](../src/official/data-directory.mjs)确定。
 
