@@ -1,6 +1,6 @@
 {
   "name": "workpai",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -14,7 +14,8 @@
   },
   "scripts": {
     "build": "npm run build:plugins && node scripts/build.mjs",
-    "build:plugins": "npm run build:voice && npm run build:knowledge-editor",
+    "build:plugins": "npm run build:voice && npm run build:knowledge-editor && npm run build:brand-glass-tabs",
+    "build:brand-glass-tabs": "node scripts/build-brand-glass-tabs.mjs",
     "build:knowledge-editor": "node scripts/build-knowledge-editor.mjs",
     "build:voice": "npm run build --workspace voice",
     "release:win": "node scripts/release-windows.mjs",
@@ -84,6 +85,8 @@
     "@codemirror/view": "6.44.2",
     "@lezer/highlight": "1.2.5",
     "@lezer/markdown": "1.8.3",
+    "@ui-sdk/core": "0.1.0-beta.13",
+    "@ui-sdk/react": "0.1.0-beta.13",
     "electron": "45.5.0",
     "electron-builder": "26.18.0",
     "esbuild": "0.28.2"

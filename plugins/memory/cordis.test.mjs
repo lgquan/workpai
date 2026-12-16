@@ -70,8 +70,8 @@ test('Cordis mounts memory, forwards workspace events and cancels its organizer 
   await assert.rejects(memory.lookup('chat', dataRoot, { query: '360px' }), /工作区记忆不可用/u);
   archivedSessionIds.push('chat');
   await ctx.parallel('workspace/session-archived', { sessionId: 'chat' });
-  assert.equal((await request('status')).status, 404);
-  archivedSessionIds.pop();
+  assert.equal((await request('status')).status, 200);
+  assert.equal((await memory.lookup('peer', workspace.path, { query: '360px' })).messages.length, 10);
   assert.equal((await memory.lookup('chat', workspace.path, { query: 'PEER_PRIVATE_SIGNAL' })).messages.length, 1);
   assert.equal((await request('search', { query: 'PEER_PRIVATE_SIGNAL', scope: 'workspace' }).then(r => r.json())).messages.length, 1);
   assert.equal((await request('search', { query: 'PEER_PRIVATE_SIGNAL', scope: 'session' }).then(r => r.json())).messages.length, 0);
@@ -82,6 +82,7 @@ test('Cordis mounts memory, forwards workspace events and cancels its organizer 
   ctx.provide('workPaiDesktopReady', true);
   const signal = await Promise.race([started.promise, delay(2000, null, { signal: t.signal })]);
   assert.ok(signal);
+  archivedSessionIds.pop();
   await fiber.dispose();
   assert.ok(signal.aborted);
   assert.equal(ctx.get('workPaiMemory'), undefined);

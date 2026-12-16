@@ -3,9 +3,9 @@ const welcomeCopy = {
     title: '欢迎使用 WorkPai',
     intro: '使用 AI 前，请在「设置 → 模型」中添加模型提供商，填入自己的 API 密钥。',
     entries: [
-      ['临时会话', '点击「临时会话」右侧的新建按钮，直接发文件、提问题。'],
+      ['临时会话', '切到「临时会话」，点击右上角的新建按钮，直接发文件、提问题。'],
       ['项目', '添加本地文件夹，在项目里和 AI 一起写文档、改代码、跟进任务。'],
-      ['Marina', '点击左上角的海獭，请她跨项目查进度、跟进任务并汇报结果。'],
+      ['Marina', '点击首页或左上角的海獭，请她跨项目查进度、跟进任务并汇报结果。'],
     ],
     note: '内容由 AI 生成，请仔细甄别。',
     later: '稍后设置',
@@ -15,9 +15,9 @@ const welcomeCopy = {
     title: 'Welcome to WorkPai',
     intro: 'Add a model provider with your API key. You can change it later in Settings → Models.',
     entries: [
-      ['Temporary chats', 'Start a new chat from the sidebar to ask a question or share a file.'],
+      ['Temporary chats', 'Select Chats and click the new chat button at the top right to ask a question or share a file.'],
       ['Projects', 'Add a local folder to work with AI on documents, code and tasks.'],
-      ['Marina', 'Click the otter at the top left to check progress across projects and ask Marina to follow up on a task.'],
+      ['Marina', 'Click the otter on the home screen or at the top left to ask Marina to check project progress and follow up on tasks.'],
     ],
     note: 'Please review AI-generated content carefully.',
     later: 'Set up later',

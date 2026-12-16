@@ -37,12 +37,13 @@ async function fixture(t) {
     logger: { warn(...args) { warnings.push(args); } },
   };
   const history = new Set();
+  const chatsRoot = join(root, 'Chats');
   const open = () => createWorkspaceProjects(ctx, undefined, undefined, {
-    chatsRoot: join(root, 'Chats'), hasHistory: id => history.has(id),
+    chatsRoot, hasHistory: id => history.has(id),
   });
   let projects = await open();
   return {
-    paths, workspaces, records, table, registry, warnings, history, ctx,
+    paths, chatsRoot, workspaces, records, table, registry, warnings, history, ctx,
     get projects() { return projects; },
     async restart() {
       await projects.close();
@@ -75,7 +76,10 @@ async function fixture(t) {
 
 test('delegated temporary chats are isolated, serialized and recoverable after restart', async t => {
   const f = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 31, 23, 59, 59) });
   const draft = await f.projects.createStandalone();
+  assert.ok(draft.path.endsWith(join('Chats', '2026', '12', draft.title)));
+  t.mock.timers.tick(1000);
   const sessionId = 'session-' + randomUUID();
   const create = () => f.projects.createDelegatedChat(sessionId, () => {});
   let failedPath;
@@ -94,6 +98,8 @@ test('delegated temporary chats are isolated, serialized and recoverable after r
   const [first, retry] = await Promise.all([create(), create()]);
   assert.equal(first.id, retry.id);
   assert.notEqual(first.id, draft.id);
+  assert.ok(first.path.endsWith(join('Chats', '2027', '01', first.title)));
+  assert.ok(first.title.startsWith('2027-01-01_000000_'));
   assert.deepEqual(first.sessionIds, [sessionId]);
   await f.restart();
   assert.equal((await create()).path, first.path);
@@ -171,6 +177,19 @@ test('recovers pending note links and drops records left after an interrupted re
   assert.deepEqual([...f.records.values()], [{ path: saved.path, note: 'Pending', workspaceId: saved.workspaceId }]);
 });
 
+test('a registered chat in the old flat layout keeps its directory after restart', async t => {
+  const f = await fixture(t);
+  const path = join(f.chatsRoot, '2026-12-01_090000_0123abcd');
+  await mkdir(path, { recursive: true });
+  const legacy = await f.registry.create(await realpath(path), 'Older chat');
+  const key = createHash('sha256').update(legacy.path).digest('hex');
+  f.records.set(key, { kind: 'standalone', workspaceId: legacy.id, path: legacy.path });
+  await f.restart();
+  const result = await f.rpc('create', { kind: 'standalone', reusableIds: [legacy.id] });
+  assert.equal(result.value.created, false);
+  assert.equal(result.value.workspace.path, legacy.path);
+});
+
 test('standalone chats have independent folders, reuse only empty drafts and retain files after deletion', async t => {
   const f = await fixture(t);
   const createChat = async (...reusableIds) => (await f.rpc('create', { kind: 'standalone', reusableIds })).value.workspace;
@@ -178,7 +197,7 @@ test('standalone chats have independent folders, reuse only empty drafts and ret
   const first = await createChat(project.id);
   const id = first.workspaceId;
   assert.notEqual(id, project.id);
-  assert.match(first.path, /[\\/]Chats[\\/]\d{4}-\d{2}-\d{2}_\d{6}_[0-9a-f]{8}$/u);
+  assert.match(first.path, /[\\/]Chats[\\/](\d{4})[\\/](\d{2})[\\/]\1-\2-\d{2}_\d{6}_[0-9a-f]{8}$/u);
   const record = f.registry.get(id);
   const attach = sessionId => f.projects.createChatSession(record, { rpcId: sessionId, payload: { args: { request: {} } } }, async () => {
     await Promise.resolve();

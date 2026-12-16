@@ -1,7 +1,8 @@
 window.__ModuleLoader__.load({
   id: 'session-archive',
   factory: require => {
-    const { createElement: h, useCallback, useEffect, useMemo, useState, useSyncExternalStore } = require('react');
+    const { createElement: h, Fragment, useCallback, useEffect, useState, useSyncExternalStore } = require('react');
+    const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
     let uiLocale;
     const subscribeLanguage = notify => uiLocale.subscribe(notify);
     const currentLanguage = () => uiLocale.getSnapshot().active;
@@ -11,11 +12,8 @@ window.__ModuleLoader__.load({
       return values.length ? text.replace(/\{(\d+)\}/gu, (_, index) => String(values[Number(index)])) : text;
     }
     const {
-      Button, IconArchiveOutlineRegular, IconChevronDownOutlineRegular, IconFolderOpenOutlineRegular,
-      IconSearchOutlineRegular, Input, Menu, Modal,
+      Button, IconChevronDownOutlineRegular, IconTrashOutlineRegular, Menu, Modal,
     } = require('@deepseek-ai/dsh-client-ui-primitives');
-    const section = { id: 'session-archive', order: 70 };
-    const dateFormat = { zh: new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }), en: new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short' }) };
     const titleOrder = { zh: new Intl.Collator('zh-CN', { numeric: true }), en: new Intl.Collator('en-US', { numeric: true }) };
     const archiveApi = '/api/session-archive';
     const sorts = [
@@ -30,22 +28,23 @@ window.__ModuleLoader__.load({
       { id: '30', get label() { return uiText('近 30 天', 'Last 30 days'); } },
       { id: '90', get label() { return uiText('近 90 天', 'Last 90 days'); } },
       { id: '365', get label() { return uiText('近一年', 'Past year'); } },
+      { id: 'before30', get label() { return uiText('30 天以前', 'Over 30 days ago'); } },
+      { id: 'before90', get label() { return uiText('90 天以前', 'Over 90 days ago'); } },
+      { id: 'before365', get label() { return uiText('一年前', 'Over a year ago'); } },
       { id: 'custom', get label() { return uiText('自定义范围', 'Custom range'); } },
     ];
-    const ungrouped = 'ungrouped';
-    const projectId = workspace => workspace ? `project:${workspace.workspaceId}` : ungrouped;
 
-    function ArchiveMenu({ label, value, items, onChange, disabled }) {
+    function ArchiveMenu({ label, title, value, items, onChange, disabled }) {
       const [open, setOpen] = useState(false);
       return h(Menu, {
         open, items, selectedId: value, onClose: () => setOpen(false), portal: true, compact: true,
         className: 'workpai-session-archive-menu',
         onSelect: id => { setOpen(false); onChange(id); },
         anchor: h(Button, {
-          className: 'workpai-session-archive-filter', variant: 'outline', size: 'sm', disabled,
+          className: 'workpai-session-archive-filter', variant: 'outline', size: 'sm', disabled, title: title || label,
           'aria-haspopup': 'menu', 'aria-expanded': open,
           onClick: () => setOpen(previous => !previous),
-        }, label, h(IconChevronDownOutlineRegular, { size: 12, 'aria-hidden': true })),
+        }, h('span', null, label), h(IconChevronDownOutlineRegular, { size: 12, 'aria-hidden': true })),
       });
     }
 
@@ -55,7 +54,7 @@ window.__ModuleLoader__.load({
       return useSyncExternalStore(subscribe, getSnapshot);
     }
 
-    function useArchiveSearch(query, revision, archiveIds) {
+    function useArchiveSearch(query, revision) {
       const [result, setResult] = useState(null);
       useEffect(() => {
         if (!query) return;
@@ -66,14 +65,14 @@ window.__ModuleLoader__.load({
             const response = await fetch(`${archiveApi}/search?${new URLSearchParams({ q: query })}`, { signal });
             if (!response.ok) throw new Error();
             const { ids, partial } = await response.json();
-            if (!signal.aborted) setResult({ query, revision, archiveIds, ids: new Set(ids), partial });
+            if (!signal.aborted) setResult({ query, revision, ids: new Set(ids), partial });
           } catch {
-            if (!signal.aborted) setResult({ query, revision, archiveIds, error: true });
+            if (!signal.aborted) setResult({ query, revision, error: true });
           }
         }, 250);
         return () => { clearTimeout(timer); controller.abort(); };
-      }, [archiveIds, query, revision]);
-      return query && result?.query === query && result.revision === revision && result.archiveIds === archiveIds
+      }, [query, revision]);
+      return query && result?.query === query && result.revision === revision
         ? result : null;
     }
 
@@ -104,13 +103,15 @@ window.__ModuleLoader__.load({
         return [start?.getTime() ?? -Infinity, end?.getTime() ?? Infinity];
       }
       const now = new Date();
-      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - Number(range) + 1);
+      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - Number(range.replace('before', '')) + 1);
+      if (range.startsWith('before')) return [-Infinity, start.getTime()];
       const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
       return [start.getTime(), end.getTime()];
     }
 
-    async function deleteArchivedSession(id) {
+    async function deleteArchivedSession(uiWorkspace, id) {
       try {
+        uiWorkspace.closeArchivePreview(id);
         const response = await fetch(`${archiveApi}/${encodeURIComponent(id)}`, { method: 'DELETE' });
         if (response.status === 204) return '';
         const failure = await response.json().catch(() => null);
@@ -120,255 +121,15 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function ArchiveSection({ sessions, workspaces }) {
-      const language = useUiLocale();
-      const catalog = useStore(sessions.list);
-      const workspace = useStore(workspaces.list);
-      const [search, setSearch] = useState('');
-      const [searchRevision, setSearchRevision] = useState(0);
-      const [project, setProject] = useState('all');
-      const [sort, setSort] = useState('archived');
-      const [range, setRange] = useState('all');
-      const [startDate, setStartDate] = useState('');
-      const [endDate, setEndDate] = useState('');
-      const [checked, setChecked] = useState(() => new Set());
-      const [confirmation, setConfirmation] = useState(null);
-      const [progress, setProgress] = useState(0);
-      const [deleted, setDeleted] = useState(() => new Set());
-      const [error, setError] = useState('');
-      const [notice, setNotice] = useState('');
-      const [failures, setFailures] = useState([]);
-      const query = search.trim();
-      const bodySearch = useArchiveSearch(query, searchRevision, workspace.archivedSessionIds);
-      const searching = Boolean(query && !bodySearch);
-      const metadata = useCreationTimes(sort === 'created', workspace.archivedSessionIds);
+    function DeleteDialog({ confirmation, progress, error, closeConfirmation, deleteSessions }) {
       const deleting = progress > 0;
-      const loading = workspace.phase === 'pending' || catalog.phase === 'pending';
-      const [start, end] = dateBounds(range, startDate, endDate);
-      const invalidRange = !(start < end);
-
-      const [workspaceBySession, projectItems] = useMemo(() => {
-        const owners = new Map();
-        const items = [{ id: 'all', label: uiText('所有项目', 'All projects') }];
-        const chats = { workspaceId: 'standalone', title: uiText('临时会话', 'Temporary chats') };
-        const ids = window.workPaiWorkspacePins?.getSnapshot().standaloneIds;
-        if (ids?.size) items.push({ id: projectId(chats), label: chats.title });
-        for (const item of workspace.items) {
-          if (ids?.has(item.workspaceId)) {
-            for (const id of item.sessionIds) owners.set(id, chats);
-            continue;
-          }
-          for (const id of item.sessionIds) owners.set(id, item);
-          items.push({ id: projectId(item), label: item.title });
-        }
-        items.push({ id: ungrouped, label: uiText('未分组会话', 'Ungrouped chats') });
-        return [owners, items];
-      }, [workspace.items, language]);
-      const activeProject = projectItems.some(item => item.id === project) ? project : 'all';
-      const rows = useMemo(() => {
-        if (invalidRange) return [];
-        const matchesTitle = query.toLocaleLowerCase();
-        const visible = [];
-        for (const id of workspace.archivedSessionIds.toReversed()) {
-          if (window.isWorkPaiGlobalRouter?.(id)) continue;
-          if (deleted.has(id)) continue;
-          const owner = workspaceBySession.get(id);
-          if (activeProject !== 'all' && activeProject !== projectId(owner)) continue;
-          const entry = catalog.byId[id];
-          const title = entry?.displayTitle || id;
-          const updatedAt = entry?.updatedAt || 0;
-          if ((Number.isFinite(start) || Number.isFinite(end)) && (!updatedAt || updatedAt < start || updatedAt >= end)) continue;
-          if (query && !title.toLocaleLowerCase().includes(matchesTitle) && !bodySearch?.ids?.has(id)) continue;
-          visible.push({ id, title, entry, owner, updatedAt, createdAt: metadata?.createdAt?.[id] || 0 });
-        }
-        if (sort === 'updated') visible.sort((a, b) => b.updatedAt - a.updatedAt);
-        if (sort === 'created') visible.sort((a, b) => b.createdAt - a.createdAt);
-        if (sort === 'title') visible.sort((a, b) => titleOrder[uiText('zh', 'en')].compare(a.title, b.title));
-        return visible;
-      }, [activeProject, bodySearch, catalog.byId, deleted, end, invalidRange, metadata, query, sort, start, workspace.archivedSessionIds, workspaceBySession, language]);
-      const visibleIds = useMemo(() => new Set(rows.map(row => row.id)), [rows]);
-      useEffect(() => {
-        if (searching) return;
-        setChecked(previous => {
-          const visible = new Set([...previous].filter(id => visibleIds.has(id)));
-          return visible.size === previous.size ? previous : visible;
-        });
-      }, [searching, visibleIds]);
-      const selectedRows = rows.filter(row => checked.has(row.id));
-      const groups = new Map();
-      for (const row of rows) {
-        const key = projectId(row.owner);
-        if (!groups.has(key)) groups.set(key, { title: row.owner?.title ?? uiText('未分组会话', 'Ungrouped chats'), rows: [] });
-        groups.get(key).rows.push(row);
-      }
-
-      function updateSearch(value) {
-        if (value.trim() !== query) {
-          setSearchRevision(previous => previous + 1);
-          setChecked(new Set());
-        }
-        setSearch(value);
-      }
-
-      function changeFilter(update, value) {
-        if (searching) setChecked(new Set());
-        update(value);
-      }
-
-      function changeCheck(id, value) {
-        setChecked(previous => {
-          const next = new Set(previous);
-          if (value) next.add(id);
-          else next.delete(id);
-          return next;
-        });
-      }
-
-      function confirmRows(targets, batch = false) {
-        setNotice('');
-        setFailures([]);
-        setError('');
-        setConfirmation({ targets, batch });
-      }
-
-      function closeConfirmation() {
-        if (deleting) return;
-        setConfirmation(null);
-        setError('');
-      }
-
-      async function deleteSessions() {
-        if (!confirmation || deleting) return;
-        const { targets, batch } = confirmation;
-        const failed = [];
-        setError('');
-        try {
-          for (const [index, { id, title }] of targets.entries()) {
-            setProgress(index + 1);
-            const archived = workspaces.list.getSnapshot().archivedSessionIds.includes(id);
-            const reason = archived ? await deleteArchivedSession(id) : uiText('会话已从归档移出。', 'Chat restored from archive.');
-            if (reason) failed.push({ id, title, reason });
-            else setDeleted(previous => new Set([...previous, id]));
-          }
-          if (!batch && failed.length) {
-            setError(failed[0].reason);
-            return;
-          }
-          const count = targets.length - failed.length;
-          const summary = [];
-          if (count) summary.push(uiText('已永久删除 {0} 条会话', 'Permanently deleted chats: {0}', count));
-          if (failed.length) summary.push(uiText('{0} 条未能删除', 'Failed to delete: {0}', failed.length));
-          setFailures(failed);
-          setNotice(batch ? summary.join(uiText('，', ', ')) + uiText('。', '.') : uiText('已永久删除「{0}」。', 'Permanently deleted “{0}”.', targets[0].title));
-          setConfirmation(null);
-        } finally {
-          setProgress(0);
-        }
-      }
-
-      function renderRow(row) {
-        const { id, title, entry, updatedAt, createdAt } = row;
-        const timestamp = sort === 'created' ? createdAt : updatedAt;
-        const date = timestamp ? new Date(timestamp) : null;
-        return h('li', { key: id, className: 'workpai-session-archive-row' },
-          h('input', {
-            type: 'checkbox', className: 'workpai-session-archive-checkbox', 'aria-label': uiText('选择 {0}', 'Select {0}', title),
-            checked: checked.has(id), disabled: deleting || searching,
-            onChange: event => changeCheck(id, event.target.checked),
-          }),
-          h('div', { className: 'workpai-session-archive-details' },
-            h('span', { className: 'workpai-session-archive-name' }, title),
-            h('div', { className: 'workpai-session-archive-meta' },
-              date?.getTime() > 0 && h('time', { dateTime: date.toISOString() },
-                `${sort === 'created' ? uiText('创建于', 'Created') : uiText('更新于', 'Updated')} ${dateFormat[uiText('zh', 'en')].format(date)}`),
-              !entry && !loading && h('span', null, uiText('会话详情不可用', 'Chat details unavailable')),
-              entry && sort === 'created' && metadata && !createdAt && h('span', null, uiText('创建时间未知', 'Creation time unknown')))),
-          h(Button, {
-            variant: 'outline', size: 'sm', 'aria-label': uiText('永久删除 {0}', 'Permanently delete {0}', title), disabled: deleting,
-            onClick: () => confirmRows([row]),
-          }, uiText('永久删除', 'Delete permanently')));
-      }
-
-      const filtered = query || activeProject !== 'all' || range !== 'all';
-      const emptyMessage = loading ? uiText('正在加载归档会话…', 'Loading archived chats…') : filtered ? uiText('没有符合条件的会话。', 'No matching chats.') : uiText('暂无已归档的会话。', 'No archived chats yet.');
-      const allSelected = rows.length > 0 && selectedRows.length === rows.length;
-      const partiallySelected = selectedRows.length > 0 && !allSelected;
       const confirmationDescription = confirmation?.batch ? uiText('将永久删除选中的 {0} 条会话记录。', 'This permanently deletes the selected chats ({0}).', confirmation.targets.length)
         : confirmation && uiText('将永久删除「{0}」的会话记录。', 'This permanently deletes “{0}”.', confirmation.targets[0].title);
-      return h('section', { className: 'workpai-session-archive', 'aria-labelledby': 'workpai-session-archive-title' },
-        h('h2', { id: 'workpai-session-archive-title' }, uiText('归档', 'Archive')),
-        h('div', { className: 'workpai-session-archive-tools' },
-          h(Input, {
-            type: 'search', className: 'workpai-session-archive-search', placeholder: uiText('搜索标题或正文', 'Search titles or messages'),
-            'aria-label': uiText('搜索标题或正文', 'Search titles or messages'), disabled: deleting, value: search, maxLength: 200,
-            icon: h(IconSearchOutlineRegular, { size: 16, 'aria-hidden': true }),
-            onChange: event => updateSearch(event.target.value),
-          }),
-          h('div', { className: 'workpai-session-archive-filters' },
-            h(ArchiveMenu, {
-              label: sort === 'archived' ? uiText('全部聊天', 'All chats') : sorts.find(item => item.id === sort).label,
-              value: sort, items: sorts, onChange: setSort, disabled: deleting,
-            }),
-            h(ArchiveMenu, {
-              label: projectItems.find(item => item.id === activeProject).label,
-              value: activeProject, items: projectItems, onChange: id => changeFilter(setProject, id), disabled: deleting,
-            }),
-            h(ArchiveMenu, {
-              label: range === 'all' ? uiText('时间范围', 'Time range') : ranges.find(item => item.id === range).label,
-              value: range, items: ranges, onChange: id => changeFilter(setRange, id), disabled: deleting,
-            })),
-          range === 'custom' && h('div', { className: 'workpai-session-archive-dates' },
-            h('label', null, uiText('起始日期', 'Start date'), h('input', {
-              type: 'date', value: startDate, disabled: deleting, 'aria-invalid': invalidRange,
-              onChange: event => changeFilter(setStartDate, event.target.value),
-            })),
-            h('label', null, uiText('结束日期', 'End date'), h('input', {
-              type: 'date', value: endDate, disabled: deleting, 'aria-invalid': invalidRange,
-              onChange: event => changeFilter(setEndDate, event.target.value),
-            })))),
-        invalidRange && h('p', { className: 'workpai-session-archive-error', role: 'alert' }, uiText('结束日期应等于或晚于起始日期。', 'The end date must be on or after the start date.')),
-        h('div', { className: 'workpai-session-archive-selection' },
-          h('label', { className: 'workpai-session-archive-select-all' },
-            h('input', {
-              type: 'checkbox', className: 'workpai-session-archive-checkbox', checked: allSelected,
-              disabled: !rows.length || searching || deleting,
-              ref: input => { if (input) input.indeterminate = partiallySelected; },
-              onChange: event => setChecked(event.target.checked ? new Set(visibleIds) : new Set()),
-            }), uiText('全选当前结果', 'Select all results')),
-          h('span', { role: 'status' }, uiText('已选 {0} 条', '{0} selected', selectedRows.length)),
-          selectedRows.length > 0 && h(Button, {
-            size: 'sm', variant: 'primary', className: 'workpai-session-archive-bulk-delete workpai-session-archive-danger',
-            disabled: searching || deleting,
-            onClick: () => confirmRows(selectedRows, true),
-          }, uiText('批量永久删除', 'Permanently delete selected'))),
-        searching && h('p', { className: 'workpai-session-archive-empty', role: 'status' }, uiText('正在搜索会话正文…', 'Searching messages…')),
-        (bodySearch?.partial || bodySearch?.error) && h('p', { className: 'workpai-session-archive-empty', role: 'status' },
-          bodySearch.error ? uiText('正文搜索暂不可用，当前显示标题匹配。', 'Message search unavailable. Showing title matches.') : uiText('部分会话正文未能检索，仍显示标题匹配及已找到的正文匹配。',
-            'Some messages could not be searched. Showing available matches in titles and messages.')),
-        sort === 'created' && !metadata && h('p', { className: 'workpai-session-archive-empty', role: 'status' },
-          uiText('正在读取会话创建时间…', 'Loading chat creation dates…')),
-        sort === 'created' && metadata?.error && h('p', { className: 'workpai-session-archive-empty', role: 'status' },
-          uiText('创建时间暂不可用，当前按最近归档排序。', 'Creation dates unavailable. Showing recently archived chats first.')),
-        h('p', { className: 'workpai-session-archive-notice', role: 'status' }, notice),
-        failures.length > 0 && h('ul', { className: 'workpai-session-archive-failures', 'aria-label': uiText('未能删除的会话', 'Chats that could not be deleted') },
-          failures.map(({ id, title, reason }) => h('li', { key: id }, uiText('「{0}」{1}', '“{0}” {1}', title, reason)))),
-        workspace.state === 'error' && h('p', { className: 'workpai-session-archive-error', role: 'alert' },
-          uiText('无法更新归档列表。', 'Could not update the archive.')),
-        rows.length > 0 ? h('div', { className: 'workpai-session-archive-groups', role: 'group', 'aria-label': uiText('已归档会话', 'Archived chats') },
-          [...groups].map(([id, group]) => h('details', { key: id, open: true, className: 'workpai-session-archive-group' },
-            h('summary', null,
-              h(IconChevronDownOutlineRegular, { size: 14, className: 'workpai-session-archive-chevron', 'aria-hidden': true }),
-              h(IconFolderOpenOutlineRegular, { size: 16, className: 'workpai-session-archive-folder', 'aria-hidden': true }),
-              h('span', null, group.title),
-              h('small', null, uiText('{0} 条', '{0} chats', group.rows.length))),
-            h('ul', { className: 'workpai-session-archive-list', 'aria-label': group.title }, group.rows.map(renderRow)))))
-          : !searching && !invalidRange && workspace.state !== 'error'
-            && h('p', { className: 'workpai-session-archive-empty', role: 'status' }, emptyMessage),
-        h(Modal, {
+      return h(Modal, {
           open: confirmation !== null,
           tone: 'warning',
           title: confirmation?.batch ? uiText('批量永久删除会话？', 'Permanently delete selected chats?') : uiText('永久删除会话？', 'Permanently delete chat?'),
-          description: confirmationDescription ? uiText('{0}该会话的子会话及关联的执行记录会一并删除。此操作无法撤销。工作区文件和共享附件会保留。',
+          description: confirmationDescription ? uiText('{0}相关子会话和执行记录会一并删除。此操作无法撤销。工作区文件和共享附件会保留。',
             '{0} This also deletes related subchats and execution records. This cannot be undone. Workspace files and shared attachments are kept.', confirmationDescription) : '',
           closeLabel: uiText('关闭', 'Close'),
           onClose: closeConfirmation,
@@ -379,27 +140,194 @@ window.__ModuleLoader__.load({
               disabled: deleting, onClick: deleteSessions,
             }, uiText('永久删除', 'Delete permanently'))),
         }, deleting && h('p', { role: 'status' }, uiText('正在删除 {0} / {1}…', 'Deleting {0} of {1}…', progress, confirmation.targets.length)),
-        error && h('p', { className: 'workpai-session-archive-error', role: 'alert' }, error)));
+        error && h('p', { className: 'workpai-session-archive-error', role: 'alert' }, error));
+    }
+
+    function installArchiveMenu(ctx) {
+      const pending = createSnapshotStore(null);
+      const key = 'workpai.archive.delete';
+      const stopIcon = ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
+        name: 'contextMenu.icon', key,
+      }, IconTrashOutlineRegular));
+      const stopMenu = ctx.contextMenus.register({
+        id: key, target: 'session', order: 650,
+        observe: () => [ctx.workspaces.list, ctx.locale],
+        resolve({ sessionId, displayTitle }) {
+          if (!ctx.workspaces.list.getSnapshot().archivedSessionIds.includes(sessionId)) return [];
+          return [{
+            id: 'delete', label: uiText('永久删除', 'Delete permanently'),
+            icon: { key }, danger: true, afterContent: true,
+            run: () => pending.set({ id: sessionId, title: displayTitle || sessionId }),
+          }];
+        },
+      });
+      const stopDialog = ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+        name: 'shell.overlay', id: key,
+      }, function ArchiveMenuDialog() {
+        const target = useStore(pending);
+        useUiLocale();
+        if (!target) return null;
+        return h(DeleteDialog, {
+          confirmation: { targets: [target] }, progress: target.deleting ? 1 : 0, error: target.error,
+          closeConfirmation() { if (!pending.getSnapshot()?.deleting) pending.set(null); },
+          async deleteSessions() {
+            if (pending.getSnapshot() !== target || target.deleting) return;
+            pending.set({ ...target, deleting: true });
+            const error = await deleteArchivedSession(ctx.uiWorkspace, target.id);
+            pending.set(error ? { ...target, error } : null);
+          },
+        });
+      }));
+      return () => { stopDialog(); stopMenu(); stopIcon(); };
+    }
+
+    function ArchiveList({ groups, archiveIds, sort, query, ready, renderRows, workspaces, uiWorkspace }) {
+      useUiLocale();
+      const [project, setProject] = useState('all');
+      const [range, setRange] = useState('all');
+      const [startDate, setStartDate] = useState('');
+      const [endDate, setEndDate] = useState('');
+      const [expansion, setExpansion] = useState({});
+      const [checked, setChecked] = useState(null);
+      const [confirmation, setConfirmation] = useState(null);
+      const [progress, setProgress] = useState(0);
+      const [notice, setNotice] = useState('');
+      const [failures, setFailures] = useState([]);
+      const deleting = progress > 0;
+      const revision = query || sort === 'created' ? JSON.stringify(archiveIds) : '';
+      const bodySearch = useArchiveSearch(query, revision);
+      const searching = Boolean(query && !bodySearch);
+      const metadata = useCreationTimes(sort === 'created', revision);
+      const projects = [{ id: 'all', label: uiText('所有项目', 'All projects') },
+        ...groups.map(group => ({ id: group.key, label: group.title }))];
+      const activeProject = projects.find(item => item.id === project);
+      const projectMissing = ready && !activeProject;
+      const [start, end] = dateBounds(range, startDate, endDate);
+      const invalidRange = !(start < end);
+      const filtered = Boolean(query || project !== 'all' || range !== 'all');
+      const pending = !ready || searching || invalidRange;
+      const needle = query.toLocaleLowerCase();
+      const compareTitles = titleOrder[uiText('zh', 'en')].compare;
+      const created = metadata?.createdAt;
+      const visible = [];
+      for (const group of groups) {
+        if (project !== 'all' && project !== group.key) continue;
+        const projectMatches = group.workspaceId !== undefined && group.title.toLocaleLowerCase().includes(needle);
+        const nodes = group.nodes.filter(node => {
+          if (range !== 'all' && (!node.updatedAt || node.updatedAt < start || node.updatedAt >= end)) return false;
+          return !query || projectMatches || node.title.toLocaleLowerCase().includes(needle)
+            || node.id.toLowerCase().includes(needle) || bodySearch?.ids?.has(node.id);
+        });
+        if (!nodes.length || invalidRange) continue;
+        if (sort === 'updated') nodes.sort((a, b) => b.updatedAt - a.updatedAt);
+        if (sort === 'created' && created) nodes.sort((a, b) => (created[b.id] ?? 0) - (created[a.id] ?? 0));
+        if (sort === 'title') nodes.sort((a, b) => compareTitles(a.title, b.title));
+        visible.push({ ...group, nodes });
+      }
+      // Selection includes collapsed rows, and only rows matching the current filters.
+      const rows = visible.flatMap(group => group.nodes);
+      const selected = checked ? rows.filter(row => checked.has(row.id)) : [];
+      const allSelected = rows.length > 0 && selected.length === rows.length;
+      useEffect(() => {
+        setExpansion({});
+        setChecked(null);
+      }, [query, project, range, startDate, endDate]);
+      useEffect(() => {
+        if (projectMissing && !confirmation) setProject('all');
+      }, [projectMissing, confirmation]);
+
+      function selectRow(node) {
+        return h('label', { className: 'workpai-session-archive-row', key: node.id, 'data-row-key': 'session:' + node.id, title: node.title },
+          h('input', {
+            type: 'checkbox', checked: checked.has(node.id), disabled: pending || deleting,
+            onChange(event) {
+              const next = new Set(checked);
+              if (event.target.checked) next.add(node.id);
+              else next.delete(node.id);
+              setChecked(next);
+            },
+          }), h('span', null, node.title));
+      }
+
+      async function deleteSessions() {
+        if (!confirmation || deleting) return;
+        const failed = [];
+        const targets = confirmation.targets;
+        for (const [index, { id, title }] of targets.entries()) {
+          setProgress(index + 1);
+          const archived = workspaces.list.getSnapshot().archivedSessionIds.includes(id);
+          const reason = archived ? await deleteArchivedSession(uiWorkspace, id) : uiText('会话已从归档移出。', 'Chat restored from archive.');
+          if (reason) failed.push({ id, title, reason });
+        }
+        const count = targets.length - failed.length;
+        const summary = [];
+        if (count) summary.push(uiText('已永久删除 {0} 条会话', 'Permanently deleted chats: {0}', count));
+        if (failed.length) summary.push(uiText('{0} 条未能删除', 'Failed to delete: {0}', failed.length));
+        setFailures(failed);
+        setNotice(summary.join(uiText('，', ', ')) + uiText('。', '.'));
+        setChecked(failed.length ? new Set(failed.map(row => row.id)) : null);
+        setConfirmation(null);
+        setProgress(0);
+      }
+
+      const selection = checked && h('div', { className: 'workpai-session-archive-selection' },
+        h('label', { title: uiText('全选当前结果（含收起的分组）', 'Select all matches, including collapsed groups') },
+          h('input', {
+            type: 'checkbox', checked: allSelected, disabled: pending || !rows.length || deleting,
+            ref: input => { if (input) input.indeterminate = selected.length > 0 && !allSelected; },
+            onChange: event => setChecked(event.target.checked ? new Set(rows.map(row => row.id)) : new Set()),
+          }), uiText('全选', 'Select all')),
+        h(Button, { size: 'sm', variant: 'primary', className: 'workpai-session-archive-danger',
+          disabled: pending || !selected.length || deleting,
+          onClick: () => setConfirmation({ targets: selected, batch: true }),
+        }, uiText('永久删除（{0}）', 'Delete ({0})', selected.length)),
+        h(Button, { size: 'sm', variant: 'outline', disabled: deleting, onClick: () => setChecked(null) }, uiText('取消', 'Cancel')));
+      const filters = !checked && h('div', { className: 'workpai-session-archive-filters' },
+        h(ArchiveMenu, { label: (activeProject ?? projects[0]).label, items: projects, value: project, onChange: setProject }),
+        h(ArchiveMenu, { label: range === 'all' ? uiText('时间范围', 'Time range') : ranges.find(item => item.id === range).label,
+          title: uiText('按最后更新时间筛选', 'Filter by last update'), items: ranges, value: range, onChange: setRange }),
+        h(Button, { size: 'sm', variant: 'outline', disabled: pending || !rows.length,
+          onClick() { setChecked(new Set()); setNotice(''); setFailures([]); },
+        }, uiText('多选', 'Select')));
+      const dates = !checked && range === 'custom' && h('div', { className: 'workpai-session-archive-dates' },
+        h('label', null, uiText('开始日期', 'From'), h('input', { type: 'date', value: startDate, onChange: event => setStartDate(event.target.value) })),
+        h('label', null, uiText('结束日期', 'To'), h('input', { type: 'date', value: endDate, 'aria-invalid': invalidRange, onChange: event => setEndDate(event.target.value) })));
+      const status = text => text && h('p', { className: 'workpai-session-archive-notice', role: 'status' }, text);
+      return h(Fragment, null,
+        h('div', { className: 'workpai-session-archive-tools' }, selection || filters, dates),
+        invalidRange && h('p', { className: 'workpai-session-archive-error', role: 'alert' }, uiText('结束日期不能早于开始日期。', 'End date must be on or after start date.')),
+        searching && status(uiText('正在搜索会话正文…', 'Searching messages…')),
+        bodySearch?.error && status(uiText('正文搜索暂不可用。', 'Message search unavailable.')),
+        bodySearch?.partial && status(uiText('部分会话正文未能检索。', 'Some messages could not be searched.')),
+        sort === 'created' && metadata?.error && status(uiText('创建时间暂不可用，当前按最近归档排序。', 'Creation dates unavailable. Showing recently archived first.')),
+        status(notice),
+        failures.length > 0 && h('ul', { className: 'workpai-session-archive-failures' },
+          failures.map(({ id, title, reason }) => h('li', { key: id }, uiText('「{0}」{1}', '“{0}” {1}', title, reason)))),
+        renderRows({ groups: visible, selectRow: checked ? selectRow : undefined,
+          emptyLabel: pending ? '' : filtered ? uiText('没有符合条件的会话', 'No matching chats') : undefined,
+          expanded: (key, stored) => filtered ? expansion[key] ?? true : stored,
+          toggle(key, value, persist) {
+            if (filtered) setExpansion(previous => ({ ...previous, [key]: value }));
+            else persist(key, value);
+          },
+        }),
+        h(DeleteDialog, { confirmation, progress, closeConfirmation() { if (!deleting) setConfirmation(null); }, deleteSessions }));
     }
 
     return {
-      inject: ['locale', 'slots', 'sessions', 'workspaces'],
+      inject: ['locale', 'slots', 'workspaces', 'uiWorkspace', 'contextMenus'],
       apply(ctx) {
         uiLocale = ctx.locale;
-        const stopSection = ctx.slots.inject('settings.section', () => ctx.slots.register({
-          ...section,
-          name: 'settings.section',
-          label: () => uiText('归档', 'Archive'),
-          inject: () => ({ sessions: ctx.sessions, workspaces: ctx.workspaces }),
-        }, ArchiveSection));
-        const stopIcon = ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
-          ...section,
-          name: 'settings.section.icon',
-        }, ({ size }) => h(IconArchiveOutlineRegular, { size, 'aria-hidden': true })));
+        const stopMenu = installArchiveMenu(ctx);
+        const archive = {
+          sorts,
+          List: props => h(ArchiveList, { ...props, workspaces: ctx.workspaces, uiWorkspace: ctx.uiWorkspace }),
+        };
+        window.workPaiArchive = archive;
 
         return () => {
-          stopIcon();
-          stopSection();
+          if (window.workPaiArchive === archive) delete window.workPaiArchive;
+          stopMenu();
         };
       },
     };

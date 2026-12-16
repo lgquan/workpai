@@ -216,7 +216,7 @@ export async function handleWorkerRequest(workers, request, sessionQuery, prepar
         throw new WorkerError('任务标识无效。');
       }
       return reply(await prepareNative({ conversationId, workerId: projectWorkerId, cwd: shell.header.cwd,
-        taskId, signal: request.signal, direct: true }));
+        taskId, signal: request.signal, direct: true, preview: taskId === undefined }));
     }
     const sessionWorker = /^\/api\/worker\/conversations\/([\da-z-]+)\/([\da-z-]+)$/iu.exec(pathname);
     const projectPlan = /^\/api\/worker\/conversations\/([\da-z-]+)\/plan$/iu.exec(pathname);

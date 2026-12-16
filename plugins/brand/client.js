@@ -11,7 +11,7 @@ window.__ModuleLoader__.load({
       return values.length ? text.replace(/\{(\d+)\}/gu, (_, index) => String(values[Number(index)])) : text;
     }
     const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
-    const { Button, IconBranchOutlineRegular, IconCloseOutlineRegular, IconEditOutlineRegular, IconFolderOpenOutlineRegular, IconGlobeOutlineRegular, IconListPenOutlineRegular, IconNewChatOutlineRegular, IconPanelLeftOutlineRegular,
+    const { Switch, Button, IconBranchOutlineRegular, IconCloseOutlineRegular, IconEditOutlineRegular, IconFolderOpenOutlineRegular, IconGlobeOutlineRegular, IconListPenOutlineRegular, IconNewChatOutlineRegular, IconPanelLeftOutlineRegular,
       IconSearchOutlineRegular, IconTrashOutlineRegular, IconUploadOutlineRegular, IconUserOutlineRegular, LinkIconMedium, Modal, Tooltip } = require('@deepseek-ai/dsh-client-ui-primitives');
     const homePanel = 'workpai-home';
     const newChatIcon = 'workpai.chat.new';
@@ -484,19 +484,36 @@ window.__ModuleLoader__.load({
       } catch {
         // The local preference may be unavailable or unreadable.
       }
-      const ids = Array.isArray(saved?.ids) ? saved.ids.filter(id => typeof id === 'string') : [];
+      const columns = ['favorites', 'projects', 'chats', 'archive'];
+      const archiveVisible = saved?.archiveVisible !== false;
+      const savedColumn = columns.includes(saved?.activeColumn) ? saved.activeColumn : 'projects';
+      const readIds = values => new Set(Array.isArray(values) ? values.filter(id => typeof id === 'string') : []);
       function sectionLabels() {
         return {
-          label: ctx.locale.resolveText({ zh: '置顶', en: 'Pinned' }),
-          chatLabel: ctx.locale.resolveText({ zh: '临时会话', en: 'Temporary chat' }),
-          recentLabel: ctx.locale.resolveText({ zh: '临时会话', en: 'Temporary chats' }),
-          projectsLabel: ctx.locale.resolveText({ zh: '项目', en: 'Projects' }),
-          addProjectLabel: ctx.locale.resolveText({ zh: '添加项目', en: 'Add project' }),
+          favoritesLabel: uiText('收藏', 'Favorites'),
+          projectsLabel: uiText('项目', 'Projects'),
+          chatsLabel: uiText('聊天', 'Chats'),
+          archiveLabel: uiText('归档', 'Archive'),
+          ungroupedLabel: uiText('未分组会话', 'Ungrouped chats'),
+          columnsLabel: uiText('会话栏目', 'Workspace sections'),
+          emptyLabels: {
+            favorites: uiText('右键项目或会话，选择「添加到收藏」。', 'Right-click a project or chat to add it to favorites.'),
+            projects: uiText('还没有项目', 'No projects yet'),
+            chats: uiText('还没有聊天记录', 'No chats yet'),
+            archive: uiText('暂无已归档的会话', 'No archived chats yet'),
+          },
+          addProjectLabel: uiText('添加项目', 'Add project'),
         };
       }
       let snapshot = {
-        standaloneIds: new Set(window.workPaiStandaloneIds), recentExpanded: saved?.recentExpanded !== false,
-        ids: new Set(ids), expanded: saved?.expanded !== false, projectsExpanded: saved?.projectsExpanded !== false,
+        standaloneIds: new Set(window.workPaiStandaloneIds),
+        ids: readIds(saved?.ids),
+        favoriteProjects: readIds(saved?.favoriteProjects),
+        favoriteSessions: readIds(saved?.favoriteSessions),
+        favoriteProjectPins: readIds(saved?.favoriteProjectPins),
+        favoriteSessionPins: readIds(saved?.favoriteSessionPins),
+        archiveVisible,
+        activeColumn: !archiveVisible && savedColumn === 'archive' ? 'projects' : savedColumn,
         ...sectionLabels(),
       };
 
@@ -504,7 +521,9 @@ window.__ModuleLoader__.load({
         snapshot = next;
         try {
           window.localStorage.setItem(storageKey, JSON.stringify({
-            ids: [...next.ids], recentExpanded: next.recentExpanded, expanded: next.expanded, projectsExpanded: next.projectsExpanded,
+            ids: [...next.ids], activeColumn: next.activeColumn, archiveVisible: next.archiveVisible,
+            favoriteProjects: [...next.favoriteProjects], favoriteSessions: [...next.favoriteSessions],
+            favoriteProjectPins: [...next.favoriteProjectPins], favoriteSessionPins: [...next.favoriteSessionPins],
           }));
         } catch {
           // Keep the preference available for this window if storage is unavailable.
@@ -523,7 +542,7 @@ window.__ModuleLoader__.load({
         const row = await ctx.workspaces.create({ kind: 'standalone', reusableIds });
         pins.registerChat(row.workspaceId);
         if (navigation.aborted) return;
-        pins.setSectionExpanded('recent', true);
+        pins.setActiveColumn('chats');
         if (!options || beforeOpen) return ctx.uiWorkspace.openWorkspace(row.workspaceId, beforeOpen);
         ctx.uiWorkspace.startSession(row.workspaceId, options);
       }
@@ -549,55 +568,77 @@ window.__ModuleLoader__.load({
           listeners.add(listener);
           return () => listeners.delete(listener);
         },
-        setSectionExpanded(section, expanded) {
-          const field = section === 'pinned' ? 'expanded' : section + 'Expanded';
-          if (snapshot[field] !== expanded) update({ ...snapshot, [field]: expanded });
+        setActiveColumn(column) {
+          if (!columns.includes(column) || snapshot.activeColumn === column) return;
+          // The archive toast can navigate directly to a hidden column.
+          update({ ...snapshot, activeColumn: column, archiveVisible: column === 'archive' || snapshot.archiveVisible });
         },
-        toggle(workspaceId) {
-          const current = ctx.workspaces.list.getSnapshot();
-          if (current.phase === 'ready' && !current.items.some(row => row.workspaceId === workspaceId)) return;
-          const nextIds = new Set(snapshot.ids);
-          if (nextIds.delete(workspaceId)) {
-            update({ ...snapshot, ids: nextIds });
-          } else {
-            nextIds.add(workspaceId);
-            update({ ...snapshot, ids: nextIds, expanded: true });
-          }
+        setArchiveVisible(visible) {
+          if (snapshot.archiveVisible === visible) return;
+          const activeColumn = !visible && snapshot.activeColumn === 'archive' ? 'projects' : snapshot.activeColumn;
+          update({ ...snapshot, activeColumn, archiveVisible: visible });
+        },
+        pinFavorite(id, pinned) {
+          if (snapshot.activeColumn !== 'favorites') return false;
+          if (snapshot.favoriteSessionPins.has(id) !== pinned) pins.toggle('favoriteSessionPins', id);
+          return true;
+        },
+        toggle(field, id) {
+          const values = new Set(snapshot[field]);
+          if (!values.delete(id)) values.add(id);
+          update({ ...snapshot, [field]: values });
         },
       };
 
+      function favoriteAction(field, id) {
+        const favorite = snapshot[field].has(id);
+        return {
+          id: 'favorite',
+          label: favorite ? uiText('从收藏中移除', 'Remove from favorites') : uiText('添加到收藏', 'Add to favorites'),
+          icon: { key: 'workpai.favorite' },
+          run: () => pins.toggle(field, id),
+        };
+      }
+      const stopIcon = ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
+        name: 'contextMenu.icon', key: 'workpai.favorite',
+      }, function FavoriteIcon({ size = 16 }) {
+        return h('svg', { width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': true, fill: 'none',
+          stroke: 'currentColor', strokeWidth: 1.8, strokeLinejoin: 'round' },
+        h('path', { d: 'm12 3 2.9 5.9 6.5.95-4.7 4.58 1.1 6.47L12 17.84 6.2 20.9l1.1-6.47-4.7-4.58 6.5-.95Z' }));
+      }));
+      const observe = () => [pins, ctx.locale, ctx.workspaces.list];
       const stopMenu = ctx.contextMenus.register({
-        id: 'workpai.workspace.pin',
-        target: 'workspace',
-        order: 200,
-        observe: () => [pins, ctx.locale, ctx.workspaces.list],
+        id: 'workpai.workspace.pin', target: 'workspace', order: 200, observe,
         resolve({ workspaceId }) {
           if (!window.workPaiWorkspaceTreeReady) return [];
           const current = ctx.workspaces.list.getSnapshot();
           if (current.phase === 'ready' && !current.items.some(row => row.workspaceId === workspaceId)) return [];
-          const pinned = snapshot.ids.has(workspaceId);
+          const pinKey = snapshot.activeColumn === 'favorites' ? 'favoriteProjectPins' : 'ids';
+          const pinned = snapshot[pinKey].has(workspaceId);
           return [{
-            id: 'pin',
-            label: ctx.locale.resolveText(pinned
-              ? { zh: '取消置顶', en: 'Unpin workspace' }
-              : { zh: '置顶', en: 'Pin' }),
+            id: 'pin', label: pinned ? uiText('取消置顶', 'Unpin workspace') : uiText('置顶', 'Pin'),
             icon: { key: pinned ? 'workspace.unpin' : 'workspace.pin' },
-            run: () => pins.toggle(workspaceId),
-          }];
+            run: () => pins.toggle(pinKey, workspaceId),
+          }, favoriteAction('favoriteProjects', workspaceId)];
         },
       });
-
-      const stopLocale = ctx.locale.subscribe(() => {
-        const labels = sectionLabels();
-        if (labels.label === snapshot.label && labels.projectsLabel === snapshot.projectsLabel
-            && labels.addProjectLabel === snapshot.addProjectLabel) return;
-        update({ ...snapshot, ...labels });
+      const stopSessionMenu = ctx.contextMenus.register({
+        id: 'workpai.session.favorite', target: 'session', order: 150, observe,
+        resolve({ sessionId }) {
+          if (!window.workPaiWorkspaceTreeReady || window.isWorkPaiGlobalRouter?.(sessionId)) return [];
+          const session = ctx.sessions.list.getSnapshot().byId[sessionId];
+          if (!session || session.blank || ctx.workspaces.list.getSnapshot().archivedSessionIds.includes(sessionId)) return [];
+          return [favoriteAction('favoriteSessions', sessionId)];
+        },
       });
+      const stopLocale = ctx.locale.subscribe(() => update({ ...snapshot, ...sectionLabels() }));
       window.workPaiWorkspacePins = pins;
       window.dispatchEvent(new Event(readyEvent));
       return () => {
         stopLocale();
         stopMenu();
+        stopSessionMenu();
+        stopIcon();
         if (window.workPaiWorkspacePins === pins) {
           delete window.workPaiWorkspacePins;
           window.dispatchEvent(new Event(readyEvent));
@@ -609,16 +650,16 @@ window.__ModuleLoader__.load({
     function enhanceSidebar(wordmark, layout) {
       const sidebar = wordmark.closest(expandedSidebar);
       const frame = sidebar?.closest('.pI_x6G_frame');
-      if (!frame || document.documentElement.matches('[data-platform="darwin"], [data-windows-titlebar]')) return;
+      if (!frame || document.documentElement.matches('[data-platform="darwin"]')) return;
 
       function isExpanded() {
         return !frame.matches('[data-sidebar-collapsed], [data-sidebar-drawer]');
       }
 
       function setDefaultWidth() {
-        // The pinned DSH frame owns the resize handle and restores 280px on each reopen.
+        // The DSH frame owns the resize handle and restores 280px on each reopen.
         if (isExpanded() && frame.style.gridTemplateColumns.startsWith('280px ')) {
-          layout.panels?.setSidebar?.(328);
+          layout.panels?.setSidebar?.(360);
         }
       }
 
@@ -715,8 +756,12 @@ window.__ModuleLoader__.load({
         draggable: globalLabel ? false : undefined,
       });
       if (!wide || !globalLabel) return image;
-      return h(Tooltip, { label: globalLabel, side: 'bottom', delayMs: 500, portal: true },
-        h('button', { type: 'button', className: 'workpai-brand-action', 'aria-label': globalLabel, onClick: openGlobal }, image));
+      return h(MarinaButton, { openGlobal, globalLabel }, image);
+    }
+
+    function MarinaButton({ openGlobal, globalLabel, side = 'bottom', children }) {
+      return h(Tooltip, { label: globalLabel, side, delayMs: 500, portal: true },
+        h('button', { type: 'button', className: 'workpai-brand-action', 'aria-label': globalLabel, onClick: openGlobal }, children));
     }
 
     function BrandName({ layout, openHome, globalLabel }) {
@@ -735,15 +780,50 @@ window.__ModuleLoader__.load({
       }, 'WorkPai') : h('span', { className: 'workpai-brand-name', ref: wordmark }, 'WorkPai');
     }
 
-    function HomePanel({ error }) {
+    const heatmapPreference = 'workpai.home.usageHeatmap';
+    const heatmapVisible = createSnapshotStore(true);
+    try { heatmapVisible.set(window.localStorage.getItem(heatmapPreference) !== '0'); } catch { /* Storage unavailable. */ }
+    function HeatmapSetting() {
+      useUiLocale();
+      const visible = useSyncExternalStore(heatmapVisible.subscribe, heatmapVisible.getSnapshot);
+      const title = uiText('用量热力图统计', 'Usage heatmap');
+      function toggle(enabled) {
+        heatmapVisible.set(enabled);
+        try { window.localStorage.setItem(heatmapPreference, enabled ? '1' : '0'); } catch { /* Session only. */ }
+      }
+      return h('div', { className: 'wp-heat-setting' },
+        h('div', null, h('div', { className: 'wp-heat_title' }, title),
+          h('div', { className: 'wp-heat_desc' }, uiText('在首页显示每日 Token 用量和模型请求次数', 'Show daily token usage and model requests on the home page.'))),
+        h(Switch, { label: title, checked: visible, onChange: toggle }));
+    }
+
+    function HomeUsage() {
+      const language = useUiLocale();
+      const [chart, setChart] = useState();
+      useEffect(() => {
+        let active = true;
+        void require.async('./client.heatmap.js').then(module => {
+          if (active) setChart(() => module.UsageHeatmap);
+        }, () => { if (active) setChart(null); });
+        return () => { active = false; };
+      }, []);
+      if (!chart) return h('div', { className: 'wp-heat-status' }, chart === null && uiText('暂时无法读取用量', 'Usage unavailable'));
+      return h(chart, { language });
+    }
+
+    function HomePanel({ error, openGlobal, globalLabel }) {
+      const visible = useSyncExternalStore(heatmapVisible.subscribe, heatmapVisible.getSnapshot);
       const message = useSyncExternalStore(error.subscribe, error.getSnapshot);
       return h('section', { className: 'workpai-home', 'aria-labelledby': 'workpai-home-title' },
         h('div', { className: 'workpai-home-heading' },
-          h('h1', { id: 'workpai-home-title' },
-            h('img', { src: '/workpai-light.svg', alt: 'WorkPai', draggable: false }),
-            h('img', { src: '/workpai-dark.svg', alt: 'WorkPai', draggable: false })),
+          h('div', { className: 'workpai-home-logo' },
+            h('h1', { id: 'workpai-home-title' },
+              h('img', { src: '/workpai-light.svg', alt: 'WorkPai', draggable: false }),
+              h('img', { src: '/workpai-dark.svg', alt: 'WorkPai', draggable: false })),
+            globalLabel && h(MarinaButton, { openGlobal, globalLabel, side: 'top' })),
           h('p', { className: 'workpai-home-tagline', lang: 'en' }, 'Personal AI for Work.'),
-          message && h('p', { role: 'alert' }, message)));
+          message && h('p', { role: 'alert' }, message),
+          visible && h(HomeUsage)));
     }
 
     function ProfileAvatar({ url, large }) {
@@ -1055,7 +1135,7 @@ window.__ModuleLoader__.load({
           }, ({ layout, t }) => h(TitlebarToggle, { layout, label: t })))
           : undefined;
         const stopHome = ctx.slots.inject('main', function* () {
-          yield ctx.slots.register({ name: 'main', key: homePanel, inject: () => ({ error: homeError }) }, HomePanel);
+          yield ctx.slots.register({ name: 'main', key: homePanel, inject: () => ({ error: homeError, openGlobal, globalLabel }) }, HomePanel);
           if (ctx.layout.panelInfo.getSnapshot().activePanelId === null) ctx.layout.selectPanel(homePanel);
         });
         const stopBrandMark = ctx.slots.inject('sidebar.brand.mark', () => ctx.slots.register({
@@ -1067,6 +1147,9 @@ window.__ModuleLoader__.load({
         const stopDraftHero = ctx.slots.inject('conversation.hero.brand.mark', () => ctx.slots.register({
           name: 'conversation.hero.brand.mark', priority: -10,
         }, BlankDraftHeroMark));
+        const stopHeatmap = ctx.slots.inject('settings.general.item', () => ctx.slots.register({
+          name: 'settings.general.item', id: 'workpai-usage-heatmap', order: 30.5,
+        }, HeatmapSetting));
         const stopFeedback = ctx.slots.inject('settings.section', () => ctx.slots.register({
           ...feedbackSection, name: 'settings.section', label: feedbackTitle,
         }, FeedbackSection));
@@ -1084,6 +1167,7 @@ window.__ModuleLoader__.load({
           lifetime.abort();
           rootStyle.removeProperty('--workpai-user-avatar');
           rootStyle.removeProperty('--workpai-user-avatar-text');
+          stopHeatmap();
           stopProfileIcon?.();
           stopProfile?.();
           stopGlobalHistory?.();

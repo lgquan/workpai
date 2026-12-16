@@ -93,7 +93,6 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
     const progress = session && store.progress(session.id);
     return { enabled: store.enabled(), revision, reviewRevision, reviewFailures: dream?.failedCount() ?? 0,
       organizing: Boolean(active && !active.controller.signal.aborted),
-      projectContext: Boolean(session && store.projectCut(session.id) !== undefined),
       failed: Boolean(progress?.failure && progress.due === null),
       failure: progress?.failure ?? null,
       retryAt: progress?.due ?? null };
@@ -124,10 +123,7 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
     const id = source.id;
     const state = store.progress(id);
     if (!state || state.retired) return;
-    const projectCut = store.projectCut(id);
-    if (projectCut !== undefined && state.cursor >= projectCut) return;
-    // Replies later in this native session can still use project-derived context.
-    const { cut, turns } = readGlobalTurns(source, state, batchSize, projectCut);
+    const { cut, turns } = readGlobalTurns(source, state, batchSize);
     if (turns.length < batchSize) {
       // Release a short batch reserved by the former idle trigger. Keep its unprocessed turns.
       if (state.batchEnd) {
@@ -228,10 +224,9 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
       const state = store.progress(source.id);
       if (!store.enabled() || !state) return true;
       if (state.batchEnd || state.failure || active && session?.id === source.id) return false;
-      const cut = store.projectCut(source.id);
       // A short batch must remain in its original session until it reaches ten turns.
-      const pending = readGlobalTurns(source, state, batchSize, cut).turns.length;
-      return pending === 0 || (cut !== undefined && pending < batchSize);
+      const pending = readGlobalTurns(source, state, batchSize).turns.length;
+      return pending === 0;
     },
     shouldResume: id => store.enabled() && store.progress(id)?.retired === 0,
     startReviews: () => dream?.start(),
@@ -251,11 +246,10 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
     },
     projectUses: store.projectUses,
     recordProjectUses(source, records) {
-      const first = store.projectCut(source.id);
+      const first = !store.hasProjectUses(source.id);
       store.recordProjectUses(source.id, source.seq, records);
-      if (first === undefined) {
+      if (first) {
         revision += 1;
-        if (session === source) active?.controller.abort();
         schedule();
       }
     },

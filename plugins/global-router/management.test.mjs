@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createProjectDelegation } from '../../src/official/project-delegation.mjs';
 import { projectChatEvent } from '../../src/official/project-chat.mjs';
@@ -16,7 +16,7 @@ async function fixture(t, overrides = {}, workspace = { path: '/project', title:
   const ctx = {
     on(name, fn) { events.on(name, fn); return () => events.off(name, fn); },
     storageDomain: { open: async () => ({ table: () => ({ get() {}, async put() {} }) }) },
-    workspaceRegistry: { get: () => workspace }, logger: console,
+    workspaceRegistry: { get: () => workspace, archivedSessionIds: [] }, logger: console,
   };
   const delivered = [];
   const run = { status: 'running', phase: 'model', title: '首页', questions: [], ...target };
@@ -30,17 +30,156 @@ async function fixture(t, overrides = {}, workspace = { path: '/project', title:
   const claim = (text, turn = 1, rpcId = 'workpai-wechat-' + turn, attachments = []) => events.emit('agent/inbox/claimed', { agent, turn,
     message: { source: { kind: 'user', rpcId }, content: [{ type: 'text', text }, ...attachments] } });
   const execute = (name, input) => tools.get(name).execute(input, { signal: t.signal });
-  return { claim, execute, run, delivered, events, agent, management };
+  return { claim, execute, run, delivered, events, agent, management, archived: ctx.workspaceRegistry.archivedSessionIds };
 }
 
+test('Marina sends a selected local file only after an explicit request to send it to WeChat', async t => {
+  const root = join(process.cwd(), 'Marina Desktop');
+  const path = join(root, 'report.pdf');
+  const sent = [];
+  const delegation = {
+    async browse(input) { return { path: root, entries: [{ number: 1, name: 'report.pdf', path, type: 'file', sizeBytes: 7 }] }; },
+    async readFile(input, maxBytes, check) { check(); assert.equal(input, path); assert.equal(maxBytes, 24 * 1024 * 1024); return { name: 'report.pdf', bytes: Buffer.from('pdfdata') }; },
+  };
+  const followups = { destination: () => 'mobile', async sendFile(...args) { sent.push(args); return 'sent'; } };
+  const { claim, execute } = await fixture(t, { delegation, desktopPath: root, followups });
+  claim('把桌面的 report.pdf 文件发到我微信上', 1);
+  const page = await execute('browse_filesystem', { action: 'list', path: 'desktop' });
+  assert.equal(page.entries[0].path, path);
+  const result = await execute('send_local_file', { path });
+  assert.deepEqual(result, { sent: true, name: 'report.pdf', sizeBytes: 7 });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0][0], 'mobile');
+  assert.equal(sent[0][1].name, 'report.pdf');
+});
+
+test('Marina can locate and directly send a uniquely matched file from the system Downloads folder', async t => {
+  const root = join(process.cwd(), 'Marina Downloads');
+  const path = join(root, 'report.pdf');
+  const sent = [];
+  const delegation = {
+    async browse(input) {
+      assert.equal(input.path, root);
+      return { path: root, entries: [{ number: 1, name: 'report.pdf', path, type: 'file', sizeBytes: 7 }] };
+    },
+    async readFile(input, maxBytes, check) {
+      check();
+      assert.equal(input, path);
+      assert.equal(maxBytes, 24 * 1024 * 1024);
+      return { name: 'report.pdf', bytes: Buffer.from('pdfdata') };
+    },
+  };
+  const followups = { destination: () => 'mobile', async sendFile(...args) { sent.push(args); return 'sent'; } };
+  const { execute, claim } = await fixture(t, { delegation, systemPaths: { downloads: root }, followups });
+  claim('把下载目录里的 report.pdf 发到我微信上');
+  await execute('browse_filesystem', { action: 'search', path: 'downloads', type: 'file', query: 'report.pdf' });
+  const result = await execute('send_local_file', { path: '1' });
+  assert.deepEqual(result, { sent: true, name: 'report.pdf', sizeBytes: 7 });
+  assert.equal(sent.length, 1);
+});
+
+test('Marina asks which path to use when the current results contain duplicate file names', async t => {
+  const root = join(process.cwd(), 'Marina Downloads');
+  const firstPath = join(root, 'report.pdf');
+  const secondPath = join(root, 'Archive', 'report.pdf');
+  let sends = 0;
+  const delegation = {
+    async browse() {
+      return { path: root, entries: [
+        { number: 1, name: 'report.pdf', path: firstPath, type: 'file' },
+        { number: 2, name: 'report.pdf', path: secondPath, type: 'file' },
+      ] };
+    },
+    async readFile() { return { name: 'report.pdf', bytes: Buffer.from('file') }; },
+  };
+  const followups = { destination: () => 'mobile', async sendFile() { sends++; return 'sent'; } };
+  const { claim, execute } = await fixture(t, { delegation, systemPaths: { downloads: root }, followups });
+  claim('把下载目录里的 report.pdf 发到我微信上');
+  await execute('browse_filesystem', { action: 'search', path: 'downloads', type: 'file', query: 'report.pdf' });
+  await assert.rejects(execute('send_local_file', { path: '1' }), /多个同名文件/u);
+  assert.equal(sends, 0);
+});
+
+test('Marina can finish sending a selected file after the tool turn ends during media preparation', async t => {
+  const root = join(process.cwd(), 'Desktop');
+  const path = join(root, 'report.pdf');
+  let sent = false;
+  const delegation = {
+    async browse() { return { path: root, entries: [{ number: 1, name: 'report.pdf', path, type: 'file' }] }; },
+    async readFile(_path, _maxBytes, check) { check(); return { name: 'report.pdf', bytes: Buffer.from('file') }; },
+  };
+  let events;
+  const followups = { destination: () => 'mobile', async sendFile(_destination, _file, _key, check) {
+    events.emit('session/event', session, { type: 'turn/end', data: { turn: 1 } });
+    assert.equal(check(), true);
+    sent = true;
+    return 'sent';
+  } };
+  const { claim, execute, events: eventBus, agent } = await fixture(t, { desktopPath: root, delegation, followups });
+  events = eventBus;
+  const session = agent.session;
+  claim('把桌面的 report.pdf 文件发到我微信', 1);
+  await execute('browse_filesystem', { action: 'list', path: 'desktop' });
+  const result = await execute('send_local_file', { path: '1' });
+  assert.equal(result.sent, true);
+  assert.equal(sent, true);
+});
+
+test('Marina can refresh an indexed desktop file selection after an app restart', async t => {
+  const desktopPath = join(process.cwd(), 'Desktop');
+  const filePath = join(desktopPath, 'photo.jpg');
+  let browsedPath;
+  let sentPath;
+  const delegation = {
+    async browse(input) {
+      browsedPath = input.path;
+      return { path: desktopPath, entries: [{ number: 13, name: 'photo.jpg', path: filePath, type: 'file' }] };
+    },
+    async readFile(path) { return { name: 'photo.jpg', bytes: Buffer.from('image') }; },
+  };
+  const followups = { destination: () => 'mobile', async sendFile(_destination, file) { sentPath = file.name; return 'sent'; } };
+  const { claim, execute } = await fixture(t, { desktopPath, delegation, followups });
+  claim('把第 13 张图发到我的微信', 1);
+  const page = await execute('browse_filesystem', { action: 'list', path: 'desktop' });
+  assert.equal(browsedPath, desktopPath);
+  assert.equal(page.entries[0].number, 13);
+  const result = await execute('send_local_file', { path: '13' });
+  assert.equal(result.sent, true);
+  assert.equal(sentPath, 'photo.jpg');
+  const escapedPath = filePath.replaceAll('\\', '\\\\');
+  await execute('send_local_file', { path: escapedPath });
+  assert.equal(sentPath, 'photo.jpg');
+});
+
+test('Marina cannot send a file without an explicit user request or from outside the displayed page', async t => {
+  const root = join(process.cwd(), 'Marina Desktop');
+  const path = join(root, 'report.pdf');
+  let sends = 0;
+  const delegation = {
+    async browse() { return { path: root, entries: [{ number: 1, name: 'report.pdf', path, type: 'file' }] }; },
+    async readFile() { return { name: 'report.pdf', bytes: Buffer.from('file') }; },
+  };
+  const { claim, execute } = await fixture(t, { desktopPath: root, delegation, followups: { destination: () => 'mobile', async sendFile() { sends++; return 'sent'; } } });
+  claim('我桌面上有哪些文件', 1);
+  await execute('browse_filesystem', { action: 'list', path: 'desktop' });
+  await assert.rejects(execute('send_local_file', { path }), /明确说明/u);
+  claim('把桌面的 other.pdf 文件发到我微信上', 2);
+  await execute('browse_filesystem', { action: 'list', path: 'desktop' });
+  await assert.rejects(execute('send_local_file', { path: join(root, 'other.pdf') }), /browse_filesystem/u);
+  assert.equal(sends, 0);
+});
+
 test('only a claimed Marina request can subscribe, then the original channel receives the actual result', async t => {
-  const { claim, execute, run, delivered, events, agent } = await fixture(t);
+  const { claim, execute, run, delivered, events, agent, archived } = await fixture(t, { delegation: {} });
   const follow = () => execute('follow_project_run', { ...target, action: 'follow' });
   await assert.rejects(follow, /本次项目指令/u);
   claim('帮我跟进这个任务');
   assert.equal((await follow()).following, true);
   events.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 1 } });
   await assert.rejects(follow, /本次项目指令/u);
+  archived.push(target.conversationId);
+  claim('继续执行', 2);
+  await assert.rejects(execute('control_project_run', { ...target, action: 'resume' }), /请先恢复归档会话/u);
   Object.assign(run, { phase: 'completed', status: 'completed', reply: '已写入首页，待验收' });
   events.emit('workpai/project-worker-changed', 'chat');
   await delay(220);
@@ -81,7 +220,7 @@ test('a delegated temporary chat passes the brief once and reports the result to
   const attachment = { attachmentId: 'invoice' };
   const text = '开一个临时会话，用 chosen 核对发票';
   claim(text, 1, undefined, [{ type: 'file', attachment }]);
-  const submit = input => execute('delegate_project_task', { temporary: true, title: '核对发票', model, ...input });
+  const submit = input => execute('delegate_project_task', { temporary: true, title: '核对发票', task: '帮我核对这份发票', model, ...input });
   await assert.rejects(submit({ directory: '/project' }), /省略/u);
   await assert.rejects(submit({ access: 'full-access' }), /明确/u);
   assert.equal(workspace.sessionIds.length, 0);
@@ -90,7 +229,8 @@ test('a delegated temporary chat passes the brief once and reports the result to
   assert.equal(result.modelSaved, true);
   assert.equal(duplicate.duplicate, true);
   assert.equal(submitted.length, 1);
-  assert.equal(submitted[0].text, text);
+  assert.equal(submitted[0].text, '帮我核对这份发票');
+  assert.equal(submitted[0].text.includes('开一个临时会话'), false);
   assert.equal(submitted[0].access, undefined);
   assert.deepEqual(submitted[0].fileAttachments, [attachment]);
   assert.deepEqual(submitted[0].model, model);
@@ -102,7 +242,7 @@ test('a delegated temporary chat passes the brief once and reports the result to
   assert.equal(delivered[0][0], 'mobile');
   assert.match(delivered[0][1], /临时会话 · 核对发票[\s\S]*核对完成/u);
   claim('继续核对发票，权限设为完全访问', 2);
-  const next = await execute('delegate_project_task', { title: '续办', workspaceId: result.workspaceId,
+  const next = await execute('delegate_project_task', { task: '继续核对发票', title: '续办', workspaceId: result.workspaceId,
     conversationId: result.conversationId, access: 'full-access' });
   assert.equal(next.temporary, true);
   assert.equal(next.projectPermissionChanged, false);
@@ -116,7 +256,7 @@ test('a directory clarification carries the original task only to the next turn 
     submitted.push(request.text);
     return { ...target, directory: '/project' };
   } } });
-  const delegate = () => execute('delegate_project_task', { directory: '/work/Site', title: '首页', note: '网站', usePreviousRequest: true });
+  const delegate = () => execute('delegate_project_task', { task: '帮我制作网站首页', directory: '/work/Site', title: '首页', note: '网站', usePreviousRequest: true });
   claim('创建 Site 项目，做首页');
   await execute('hold_project_request', {});
   claim('/work', 2);
@@ -172,7 +312,7 @@ test('Marina keeps the original brief and attachment while choosing a parent acr
   await execute('browse_filesystem', { action: 'list', path: join(root, 'QUAN') });
   assert.equal(workspace, undefined);
   claim('选里面的 DevCode，就放这里', 4);
-  const task = { usePreviousRequest: true, directory: join(parent, 'AI-Reader'), title: '阅读器', note: '项目' };
+  const task = { task: '帮我开发一个阅读器', usePreviousRequest: true, directory: join(parent, 'AI-Reader'), title: '阅读器', note: '项目' };
   await assert.rejects(execute('delegate_project_task', { ...task, directory: join(root, 'AI-Reader') }), /父目录/u);
   await assert.rejects(execute('delegate_project_task', { ...task, access: 'full-access' }), /权限/u);
   assert.equal(workspace, undefined);
@@ -181,9 +321,45 @@ test('Marina keeps the original brief and attachment while choosing a parent acr
   assert.ok((await stat(task.directory)).isDirectory());
   assert.equal(submitted.length, 1);
   assert.equal(submitted[0].cwd, task.directory);
-  assert.equal(submitted[0].text, '帮我创建 AI-Reader 项目，做阅读器\n选里面的 DevCode，就放这里');
+  assert.equal(submitted[0].text, '帮我开发一个阅读器');
   assert.deepEqual(submitted[0].fileAttachments, [attachment]);
   await assert.rejects(execute('delegate_project_task', task), /该来源/u);
+});
+
+test('Marina resolves the personal desktop for file listings and keeps the actual path for follow-up choices', async t => {
+  const root = await mkdtemp(join(process.cwd(), 'marina-desktop-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const desktopPath = join(root, 'Moved Desktop');
+  const folder = join(desktopPath, 'Notes');
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(desktopPath, 'report.txt'), 'private content');
+  const delegation = createProjectDelegation({}, { dataRoot: join(root, 'data') });
+  const { claim, execute } = await fixture(t, { desktopPath, delegation });
+  const list = input => execute('browse_filesystem', { action: 'list', ...input });
+  claim('你能看到我桌面有哪些文件吗', 1, 'desktop-1');
+  const page = await list({ path: desktopPath });
+  assert.equal(page.path, desktopPath);
+  assert.deepEqual(page.entries.map(entry => entry.name), ['Notes', 'report.txt']);
+  assert.deepEqual(await list({ path: 'desktop' }), page);
+  await assert.rejects(list({ path: root }), /编号/u);
+  await assert.rejects(list({ path: folder }), /编号/u);
+  claim('第一个里面呢', 2, 'desktop-2');
+  assert.equal((await list({ path: folder })).path, folder);
+  claim('List files on my Desktop', 3);
+  const files = await list({ path: 'desktop', type: 'file' });
+  assert.deepEqual(files.entries.map(entry => entry.name), ['report.txt']);
+  assert.doesNotMatch(JSON.stringify(files), /private content/u);
+});
+
+test('the desktop alias requires a matching user request or a previously selected path', async t => {
+  const desktopPath = join(process.cwd(), 'Desktop');
+  const delegation = { browse() { assert.fail('unexpected filesystem access'); } };
+  const { claim, execute } = await fixture(t, { desktopPath, delegation });
+  for (const [index, text] of ['查看其他目录', '桌面端版本是多少', '不要查看我的桌面', 'Open the desktop app'].entries()) {
+    claim(text, index + 1);
+    await assert.rejects(execute('browse_filesystem', { action: 'list', path: 'desktop' }), /路径/u);
+    await assert.rejects(execute('browse_filesystem', { action: 'list', path: desktopPath }), /路径/u);
+  }
 });
 
 test('a selection is scoped to its displayed page, channel, binding and timeout', async t => {
@@ -191,7 +367,7 @@ test('a selection is scoped to its displayed page, channel, binding and timeout'
   const root = process.cwd();
   const delegation = { browse: () => ({ path: root, entries: [] }), delegate() { assert.fail('stale request'); } };
   const { claim, execute } = await fixture(t, { delegation, followups: { destination: () => identity } });
-  const task = { directory: join(root, 'Site'), title: '首页', note: '网站', usePreviousRequest: true };
+  const task = { task: '帮我制作网站首页', directory: join(root, 'Site'), title: '首页', note: '网站', usePreviousRequest: true };
   const delegate = () => execute('delegate_project_task', task);
   let turn = 0;
   async function start() {
@@ -236,7 +412,7 @@ test('matching names and questions cannot select an unintended project location'
     claim('在 ' + root + ' 找 DevCode', ++turn);
     await execute('browse_filesystem', { action: 'search', path: root, query: 'DevCode' });
     claim(reply, ++turn);
-    await execute('delegate_project_task', { directory: join(root, 'App'), note: '网站', title: '首页' });
+    await execute('delegate_project_task', { task: '帮我制作网站首页', directory: join(root, 'App'), note: '网站', title: '首页' });
   }
   assert.deepEqual(selection, [undefined, undefined, undefined, entries[1].path, root]);
 });

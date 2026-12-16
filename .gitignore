@@ -1,4 +1,5 @@
 node_modules/
 dist/
 /plugins/ui/generated/
+/plugins/brand/glass-tabs.bundle.js
 /workpai-site/.taste-skill/

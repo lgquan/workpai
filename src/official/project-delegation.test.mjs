@@ -17,6 +17,6 @@ test('project escalation requires a direct instruction and named target in this 
     { workers: { projectWorkerWorkspace: () => workspace } });
   const input = { access: 'full-access', workspaceId: workspace.id };
   for (const text of ['官网不要给完全访问权限', '官网能设为完全访问吗？', '帮我继续做官网', '权限设为完全访问']) {
-    await assert.rejects(delegation.delegate(input, { text, check() {} }), /请明确|请在授权/u);
+    await assert.rejects(delegation.delegate(input, { text, task: '继续开发官网', check() {} }), /请明确|请在授权/u);
   }
 });

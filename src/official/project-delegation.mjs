@@ -67,7 +67,7 @@ export function createProjectDelegation(ctx, { dataRoot, workspaceProjects, work
     const { access, model, title } = input;
     const confirmation = request.confirmation ?? request.text;
     explicitAccess(confirmation, access);
-    if (!request.text.trim() || request.text.length > 16000) throw new Error('请提供不超过 16000 字的交办原话。');
+    if (!request.task?.trim() || request.task.length > 16000) throw new Error('请提供不超过 16000 字的 Worker 任务。');
     if (model) await models.select(model);
     request.check();
     const sessionId = input.conversationId ?? 'session-' + requestUuid(request.requestId, 'session');
@@ -108,7 +108,7 @@ export function createProjectDelegation(ctx, { dataRoot, workspaceProjects, work
     if (!previous && !input.conversationId) await ctx.sessionController.rename({ sessionId, title });
     request.check();
     const submitted = await workers.delegateProjectMessage({ workspaceId, conversationId: sessionId, cwd: workspace.path,
-      id, text: request.text, ...projectAttachments(request.content), access, model, resolveModel, signal: request.signal });
+      id, text: request.task, ...projectAttachments(request.content), access, model, resolveModel, signal: request.signal });
     let modelSaved = true;
     if (model && !submitted.duplicate) {
       try {
@@ -153,5 +153,6 @@ export function createProjectDelegation(ctx, { dataRoot, workspaceProjects, work
   async function listModels() {
     return (await models.list()).map(({ provider, model, providerLabel, label }) => ({ provider, model, providerLabel, label }));
   }
-  return { delegate, control, models: listModels, browse: createLocalBrowser(dataRoot) };
+  const browse = createLocalBrowser(dataRoot);
+  return { delegate, control, models: listModels, browse, readFile: browse.readFile };
 }

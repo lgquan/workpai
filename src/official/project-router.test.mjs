@@ -99,14 +99,15 @@ test('a physical Router process shares scoped public context between project cha
   const evidenceText = calls[0].messages[0].content[0].text;
   const evidence = JSON.parse(evidenceText);
   assert.equal(evidence.question, '查进度');
-  assert.deepEqual(evidence.conversations.map(({ id }) => id), ['session-a', 'session-b']);
+  assert.deepEqual(evidence.conversations.map(({ id }) => id), ['session-a', 'session-b', 'session-archived']);
   assert.match(evidenceText, /Use the approved design/);
   assert.match(evidenceText, /Approved color is blue/);
   assert.match(evidenceText, /It was confirmed/);
   assert.match(evidenceText, /Inspecting layout/);
-  assert.doesNotMatch(evidenceText, /Hidden|private|Foreign task|Archived session|Internal context|Mismatched workspace/u);
+  assert.match(evidenceText, /Archived session text/u);
+  assert.doesNotMatch(evidenceText, /Hidden|private|Foreign task|Internal context|Mismatched workspace/u);
   assert.deepEqual(calls[0].tools.map(tool => tool.name), ['read_project_history']);
-  assert.deepEqual(searchRequests[0].sessionFilters[0].values, ['session-a', 'session-b', 'session-subagent', 'session-forged']);
+  assert.deepEqual(searchRequests[0].sessionFilters[0].values, alpha.sessionIds);
   assert.doesNotMatch(calls.at(-1).messages[0].content[0].text, /Approved color is blue/);
   await assert.rejects(ask('session-other', alpha.path), /未归档的项目会话/);
   await assert.rejects(ask('session-archived', alpha.path), /未归档的项目会话/);
@@ -190,7 +191,6 @@ test('the Router can search old public text and page through original messages i
   sessions['session-old'] = { cwd: alpha.path, events: [userEvent(original), ...Array.from({ length: 15 }, () => workerEvent('近期回复'))] };
   sessions['session-forged'].events.push(userEvent(marker));
   sessions['session-subagent'].events.push(userEvent(marker));
-  sessions['session-archived'].events.push(userEvent(marker));
   assert.equal(await ask('session-a', alpha.path), marker);
 });
 
@@ -200,8 +200,8 @@ test('the Router lists project chats by page and refuses direct reads outside th
     const results = tools.map(message => JSON.parse(message.content[0].text));
     if (results.length === 5) {
       assert.equal(tools[3].isError, true);
-      assert.deepEqual(results[4].conversations.map(entry => entry.conversationId), ['session-project-4', 'session-project-5']);
-      assert.equal(results[4].total, 8);
+      assert.deepEqual(results[4].conversations.map(entry => entry.conversationId), ['session-project-3', 'session-project-4', 'session-project-5']);
+      assert.equal(results[4].total, 9);
       assert.equal(results[4].nextOffset, null);
       yield { type: 'text-delta', index: 0, text: '范围正确' };
       return;
@@ -210,11 +210,12 @@ test('the Router lists project chats by page and refuses direct reads outside th
       : [{ conversationId: 'session-subagent' }, { offset: results[0].nextOffset }];
     if (results.length) {
       assert.equal(results[0].nextOffset, 6);
-      assert.equal(results[0].total, 8);
+      assert.equal(results[0].total, 9);
       assert.equal(results[0].conversations[0].title, '主页设计');
       assert.deepEqual(results[0].conversations.map(entry => entry.conversationId),
-        ['session-a', 'session-b', 'session-project-0', 'session-project-1', 'session-project-2', 'session-project-3']);
-      assert.ok(tools[1].isError && tools[2].isError);
+        ['session-a', 'session-b', 'session-archived', 'session-project-0', 'session-project-1', 'session-project-2']);
+      assert.ok(tools[1].isError);
+      assert.match(JSON.stringify(results[2]), /Archived session text/u);
     }
     for (const [index, args] of inputs.entries()) {
       yield { type: 'block-end', index, block: { type: 'tool-call', id: `call-${results.length}-${index}`,
@@ -286,7 +287,7 @@ test('the workspace and chat assistants can check the current board independentl
   assert.equal(reads.length, 2);
   assert.equal(reads[0].workspaceId, alpha.id);
   assert.deepEqual(reads[0].input, { overview: true });
-  assert.ok(!reads[0].ids.has('session-archived') && !reads[0].ids.has('session-other'));
+  assert.ok(reads[0].ids.has('session-archived') && !reads[0].ids.has('session-other'));
   assert.deepEqual([...reads[1].ids], ['session-a']);
   assert.match(JSON.stringify(calls[1].messages), /in_review/u);
   assert.ok(activity.some(event => event.name === 'read_project_ledger' && event.state === 'completed'));

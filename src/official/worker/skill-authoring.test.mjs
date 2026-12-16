@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { zipSync } from 'fflate';
 import { forwardedSkillRequest, publishPersonalSkill, requestedSkillActions } from './skill-authoring.mjs';
 import { installedSkillInfo, rankWorkerSkills } from './skill-market.mjs';
+import { stageSkillResources } from './skill-files.mjs';
 import { createWorkerService } from './service.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -139,10 +140,25 @@ test('market catalog keeps categorized skills after uninstall and excludes perso
     writeFile(join(localFolder, 'SKILL.md'), '---\nname: my-skill\ndescription: Created locally\n---\n'),
   ]);
   const view = await service.marketSkills();
-  assert.equal(view.filter(skill => skill.marketplace).length, 41);
+  assert.equal(view.filter(skill => skill.marketplace).length, 42);
   assert.equal(view.filter(skill => skill.id === 'prototype').length, 1);
   assert.ok(view.some(skill => skill.id === 'prototype' && skill.marketplace && skill.installed && skill.category === '开发与架构'));
   assert.ok(view.some(skill => skill.id === 'my-skill' && skill.installed && !skill.marketplace));
+  const glass = view.find(skill => skill.id === 'liquid-glass');
+  assert.ok(glass.marketplace && !glass.installed && glass.category === '开发与架构');
+  const installed = await service.setMarketSkill(true, glass.id);
+  const entry = installed.find(skill => skill.id === glass.id);
+  assert.ok(entry.marketplace && entry.enabled && entry.installed && entry.category === glass.category);
+  const staging = join(dataRoot, 'staged');
+  await stageSkillResources(await realpath(join(config, glass.id)), staging);
+  assert.match(await readFile(join(staging, 'references', 'components.md'), 'utf8'), /^# GlassTabs$/m);
+  assert.match(await readFile(join(staging, 'references', 'layout.md'), 'utf8'), /^# Building a screen$/m);
+  const removed = await service.removeMarketSkill(glass.id);
+  assert.deepEqual(removed.find(skill => skill.id === glass.id), glass);
+  await assert.rejects(stat(join(config, glass.id)), { code: 'ENOENT' });
+  await service.setMarketSkill(true, glass.id);
+  assert.match((await service.marketSkillDetails(glass.id)).markdown, /^# Liquid Glass UI$/m);
+
   const after = await service.removeMarketSkill('prototype');
   assert.ok(after.some(skill => skill.id === 'prototype' && skill.marketplace && !skill.installed));
   assert.ok(after.some(skill => skill.id === 'my-skill' && skill.installed));

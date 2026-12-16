@@ -233,7 +233,8 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
       if (wasRunning !== view.running) ctx.emit('agent/status', { agent: view.agent, status: view.agent.status });
       view.history.sync(snapshot);
       if (view.direct) {
-        synchronizePlanReview(view, snapshot.planReview);
+        const archived = ctx.workspaceRegistry?.archivedSessionIds?.includes(view.scope.conversationId);
+        synchronizePlanReview(view, archived ? undefined : snapshot.planReview);
         const resumeTaskId = snapshot.session?.resumeTaskId;
         if (resumeTaskId !== view.resumeTaskId) {
           view.resumeTaskId = resumeTaskId;
@@ -298,6 +299,12 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
   function getView(id) {
     const view = views.get(id);
     if (!view) throw new WorkerError('此会话入口已失效，请重新打开。', 404);
+    return view;
+  }
+
+  function requireActiveView(id) {
+    const view = getView(id);
+    if (ctx.workspaceRegistry?.archivedSessionIds?.includes(view.scope.conversationId)) throw new WorkerError('请先恢复归档会话。', 409);
     return view;
   }
 
@@ -376,12 +383,14 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
         view.dispose();
       }
     },
-    async prepare({ conversationId, workerId, cwd, taskId, messageId, signal, direct = false }) {
+    async prepare({ conversationId, workerId, cwd, taskId, messageId, signal, direct = false, preview = false }) {
       if (isWorker(conversationId)) throw new WorkerError('请从侧栏重新打开原会话。', 404);
-      const requireUnarchived = () => {
+      // History and verified memory links can open the archived main chat for reading.
+      const checkAccess = () => {
+        if (preview && direct && taskId === undefined) return;
         if (ctx.workspaceRegistry?.archivedSessionIds?.includes(conversationId)) throw new WorkerError('请先恢复归档会话。', 409);
       };
-      requireUnarchived();
+      checkAccess();
       const scope = { conversationId, workerId, cwd };
       const sessionId = nativeId(scope, direct);
       let view = views.get(sessionId);
@@ -389,7 +398,7 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
         const metadata = await workers.readWorkerSession({ ...scope, id: taskId, signal, metadataOnly: true });
         const fallbackModel = metadata.model ?? await resolveModel(conversationId);
         signal?.throwIfAborted();
-        requireUnarchived();
+        checkAccess();
         view = views.get(sessionId);
         if (!view) {
           const worktree = direct && worktrees?.location(conversationId, cwd);
@@ -440,7 +449,7 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
         }
       }
       const snapshot = await synchronize(view, taskId, signal);
-      requireUnarchived();
+      checkAccess();
       const assignment = taskId && snapshot.entries.find(row => row.type === 'user' && row.taskId === taskId);
       const anchor = messageId ? view.history.turnForMessage(messageId)
         : taskId && (view.history.turnForTask(taskId) ?? (assignment && { messageId: assignment.id }));
@@ -533,8 +542,7 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
       const accepted = value => rpcReply(envelope.rpcId, { ok: true, value });
       try {
         if (request.headers.get('sec-fetch-site')?.toLowerCase() === 'cross-site') throw new WorkerError('请求来源无效。', 403);
-        const view = getView(id);
-        if (ctx.workspaceRegistry?.archivedSessionIds?.includes(view.scope.conversationId)) throw new WorkerError('请先恢复归档会话。', 409);
+        const view = requireActiveView(id);
         if (method === listCommandsMethod) {
           schedule(view);
           const commands = ctx.commands.list(view.agent).filter(command => command.name !== projectPlanCommand.name);
@@ -589,7 +597,7 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
       }
     },
     async submitVoice(id, { captureSignal, ...input }) {
-      const view = getView(id);
+      const view = requireActiveView(id);
       if (view.direct && captureSignal && !captureSignal.aborted) {
         try {
           const png = await captureScreen(resolveFfmpeg().path, { maxWidth: null });
@@ -605,7 +613,7 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
       return workers.sendWorkerVoice({ ...view.scope, ...input, resolveModel });
     },
     verifyVoice(id) {
-      if (isWorker(id)) getView(id);
+      if (isWorker(id)) requireActiveView(id);
     },
     async close() {
       controller.abort();

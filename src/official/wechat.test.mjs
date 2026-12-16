@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createCipheriv } from 'node:crypto';
+import { createCipheriv, createDecipheriv } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -38,6 +38,55 @@ test('encodes the WeChat login and message protocol without following external r
   assert.equal(JSON.parse(calls[2].options.body).msg.context_token, 'context');
   assert.throws(() => trustedWechatOrigin('https://weixin.qq.com.example.test'));
   assert.throws(() => trustedWechatOrigin('http://ilinkai.weixin.qq.com'));
+});
+
+test('uploads encrypted WeChat media and sends image, video, and file message items', async () => {
+  const calls = [];
+  const uploads = [];
+  let expectedData;
+  const api = createWechatApi(async (url, options) => {
+    const target = new URL(url);
+    calls.push({ target, options });
+    if (target.pathname.endsWith('/getuploadurl')) {
+      const body = JSON.parse(options.body);
+      uploads.push(body);
+      return Response.json({ upload_param: 'upload-param' });
+    }
+    if (target.pathname.endsWith('/c2c/upload')) {
+      const request = uploads.at(-1);
+      assert.equal(target.searchParams.get('encrypted_query_param'), 'upload-param');
+      assert.equal(target.searchParams.get('filekey'), request.filekey);
+      const decipher = createDecipheriv('aes-128-ecb', Buffer.from(request.aeskey, 'hex'), null);
+      assert.equal(Buffer.concat([decipher.update(options.body), decipher.final()]).toString(), expectedData.toString());
+      return new Response(null, { headers: { 'x-encrypted-param': 'download-param' } });
+    }
+    return new Response(null);
+  });
+  const binding = { origin: 'https://ilinkai.weixin.qq.com', token: 'token', userId: 'owner' };
+  for (const [name, expectedType, mediaType, mediaKey] of [
+    ['photo.PNG', 2, 1, 'image_item'], ['clip.mp4', 5, 2, 'video_item'], ['notes.pdf', 4, 3, 'file_item'],
+  ]) {
+    const data = Buffer.from('fixture ' + name);
+    uploads.length = 0;
+    expectedData = data;
+    const stages = [];
+    await api.sendMedia(binding, { clientId: 'send-' + name, name, data, contextToken: 'context-token',
+      onStage: stage => stages.push(stage) });
+    assert.deepEqual(stages, ['get-upload-url', 'cdn-upload', 'send-message']);
+    const upload = uploads[0];
+    assert.equal(upload.media_type, mediaType);
+    assert.equal(upload.rawsize, data.length);
+    assert.equal(upload.filesize, Math.ceil((data.length + 1) / 16) * 16);
+    const message = JSON.parse(calls.at(-1).options.body).msg;
+    assert.equal(message.context_token, 'context-token');
+    assert.equal(message.item_list[0].type, expectedType);
+    assert.ok(message.item_list[0][mediaKey]);
+    assert.equal(message.item_list[0][mediaKey].media.encrypt_query_param, 'download-param');
+    if (mediaKey === 'file_item') assert.equal(message.item_list[0].file_item.file_name, name);
+  }
+  const callCount = calls.length;
+  await assert.rejects(api.sendMedia(binding, { clientId: 'too-large', name: 'large.zip', data: Buffer.alloc(24 * 1024 * 1024 + 1) }), /too-large/u);
+  assert.equal(calls.length, callCount, 'oversize files are rejected before requesting upload');
 });
 
 function opusVoice() {
@@ -109,6 +158,8 @@ test('only replies to accepted WeChat turns and restores the binding without sto
   const batches = [];
   const cursors = [];
   const mediaRequests = [];
+  const diagnosticEvents = [];
+  let failMediaSend = false;
   let transcriptionConfigured = false;
   let downloads = 0;
   let transcriptions = 0;
@@ -148,8 +199,15 @@ test('only replies to accepted WeChat turns and restores the binding without sto
       return size ? Buffer.alloc(size) : Buffer.from(fixture);
     },
     async send(binding, message) { sent.push({ user: binding.userId, text: message.text, contextToken: message.contextToken }); },
+    async sendMedia(binding, media) {
+      media.onStage?.('cdn-upload');
+      if (failMediaSend) throw Object.assign(new Error('media upload failed'), { code: 'ECONNRESET' });
+      sent.push({ user: binding.userId, name: media.name, bytes: media.data.length, contextToken: media.contextToken });
+    },
   };
-  const settings = { dataRoot, crypto, router, api, sleep: (_, value, options) => wait(5, value, options),
+  const settings = { dataRoot, crypto, router, api,
+    diagnostics: { async write(...event) { diagnosticEvents.push(event); } },
+    sleep: (_, value, options) => wait(5, value, options),
     async prepareTranscription() {
       if (!transcriptionConfigured) return;
       return async pcm => {
@@ -203,6 +261,14 @@ test('only replies to accepted WeChat turns and restores the binding without sto
     await until(async () => (await action('status')).state === 'connected');
     assert.equal(await bridge.sendFollowup(target, '后台结果', 'test', () => true), 'sent');
     assert.deepEqual(sent.pop(), { user: 'owner', text: '后台结果', contextToken: 'ctx-2' });
+    assert.equal(await bridge.sendFileFollowup('desktop', { name: '报告.pdf', bytes: Buffer.from('file bytes') }, 'send-file', () => true), 'sent');
+    assert.deepEqual(sent.pop(), { user: 'owner', name: '报告.pdf', bytes: 10, contextToken: 'ctx-2' });
+    failMediaSend = true;
+    assert.equal(await bridge.sendFileFollowup('desktop', { name: '失败.pdf', bytes: Buffer.from('file bytes') },
+      'send-file-failed', () => true), 'retry');
+    assert.deepEqual(diagnosticEvents.at(-1), ['error', 'wechat.file-send-failed', { category: 'feature',
+      outcome: 'failed', stage: 'cdn-upload', errorName: 'Error', errorCode: 'ECONNRESET', httpStatus: undefined }]);
+    failMediaSend = false;
     assert.equal(await bridge.sendFollowup('old', '后台结果', 'test', () => true), 'expired');
     active = second;
     batches.push({ msgs: [message('2'), message('3')] });

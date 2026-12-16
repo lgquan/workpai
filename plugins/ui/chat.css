@@ -243,6 +243,10 @@ body[data-ds-dark-theme] :is([data-workpai-main-chat], .workpai-session-coordina
 }
 
 [data-workpai-main-chat] > [data-conversation-scroll] :not([data-native-worker-session] *) {
+  & [data-turn-trigger] {
+    margin-inline: var(--workpai-chat-indent);
+  }
+
   & [data-message-bubble] {
     background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 16%, var(--dsw-alias-bg-layer-2));
   }

@@ -1,5 +1,6 @@
-import { createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import QRCode from 'qrcode';
+import { maxFileBytes } from './attachment-constraints.mjs';
 
 // iLink wire protocol reference: LobsterAI weixin.mjs, commit 129c2f0e (MIT).
 export const wechatOrigin = 'https://ilinkai.weixin.qq.com';
@@ -41,8 +42,10 @@ export function trustedWechatOrigin(value) {
 }
 
 export class WechatApiError extends Error {
-  constructor(status) {
+  constructor(status, { http = false } = {}) {
     super('wechat-api-error');
+    this.code = `ilink_${Math.abs(status)}`;
+    if (http) this.httpStatus = status;
     this.expired = status === -14 || status === 401 || status === 403;
   }
 }
@@ -63,7 +66,7 @@ export function createWechatApi(fetcher = fetch) {
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       });
-      if (!response.ok) throw new WechatApiError(response.status);
+      if (!response.ok) throw new WechatApiError(response.status, { http: true });
       const raw = await response.text();
       if (!raw.trim() && allowEmpty) return {};
       const data = JSON.parse(raw, (key, value, context) =>
@@ -103,6 +106,59 @@ export function createWechatApi(fetcher = fetch) {
     return decoded;
   }
 
+  async function uploadMedia(binding, data, mediaType, signal, onStage) {
+    const filekey = randomBytes(16).toString('hex');
+    const key = randomBytes(16);
+    const rawfilemd5 = createHash('md5').update(data).digest('hex');
+    const encryptedSize = Math.ceil((data.length + 1) / 16) * 16;
+    onStage('get-upload-url');
+    const upload = await request(binding.origin, 'getuploadurl', { token: binding.token, signal, timeout: 20_000,
+      body: { base_info, filekey, media_type: mediaType, to_user_id: binding.userId, rawsize: data.length,
+        rawfilemd5, filesize: encryptedSize, no_need_thumb: true, aeskey: key.toString('hex') } });
+    const destination = upload.upload_full_url?.trim() || (() => {
+      if (!upload.upload_param) throw new Error('wechat-upload-url-missing');
+      const url = new URL('/c2c/upload', mediaOrigin);
+      url.searchParams.set('encrypted_query_param', upload.upload_param);
+      url.searchParams.set('filekey', filekey);
+      return url.href;
+    })();
+    const uploadUrl = new URL(destination);
+    if (uploadUrl.protocol !== 'https:' || uploadUrl.port || uploadUrl.username || uploadUrl.password
+      || !uploadUrl.hostname.endsWith('.cdn.weixin.qq.com') || !uploadUrl.pathname.endsWith('/upload')) {
+      throw new Error('invalid-wechat-upload-url');
+    }
+    const cipher = createCipheriv('aes-128-ecb', key, null);
+    const encrypted = Buffer.concat([cipher.update(data), cipher.final()]);
+    onStage('cdn-upload');
+    let downloadParam;
+    let lastError;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      signal?.throwIfAborted();
+      try {
+        const response = await fetcher(uploadUrl, { method: 'POST', redirect: 'error',
+          headers: { 'Content-Type': 'application/octet-stream' }, body: encrypted,
+          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000) });
+        if (response.status >= 400 && response.status < 500) {
+          await response.body?.cancel().catch(() => {});
+          throw new Error('wechat-media-upload-rejected');
+        }
+        if (response.status !== 200) {
+          await response.body?.cancel().catch(() => {});
+          throw new Error('wechat-media-upload-failed');
+        }
+        downloadParam = response.headers.get('x-encrypted-param')?.trim();
+        if (!downloadParam) throw new Error('wechat-media-upload-response-invalid');
+        break;
+      } catch (error) {
+        signal?.throwIfAborted();
+        lastError = error;
+        if (error.message === 'wechat-media-upload-rejected') throw error;
+      }
+    }
+    if (!downloadParam) throw lastError ?? new Error('wechat-media-upload-failed');
+    return { filekey, downloadParam, aeskey: key.toString('hex'), rawsize: data.length, encryptedSize };
+  }
+
   const base_info = { channel_version: '2.4.3', bot_agent: 'WorkPai' };
   return {
     async startQr(signal) {
@@ -138,6 +194,45 @@ export function createWechatApi(fetcher = fetch) {
     downloadMedia,
     downloadVoice(voice, signal) {
       return downloadMedia(voice, maxVoiceBytes, signal);
+    },
+    async sendMedia(binding, { clientId, name, data, contextToken, signal, onStage = () => {} }) {
+      if (typeof name !== 'string' || !name || !(Buffer.isBuffer(data) || data instanceof Uint8Array)) {
+        throw new Error('invalid-wechat-media');
+      }
+      if (data.byteLength > maxFileBytes) throw new Error('wechat-media-too-large');
+      data = Buffer.from(data);
+      const lower = name.toLowerCase();
+      const mediaType = /\.(?:png|jpe?g|gif|webp|bmp|heic|heif|tiff?)$/u.test(lower) ? 1
+        : /\.(?:mp4|mov|m4v|3gp|avi|mkv|webm)$/u.test(lower) ? 2 : 3;
+      let stage = 'get-upload-url';
+      let uploaded;
+      try {
+        uploaded = await uploadMedia(binding, data, mediaType, signal, nextStage => {
+          stage = nextStage;
+          onStage(stage);
+        });
+      } catch (cause) {
+        throw Object.assign(new Error('wechat-media-send-failed', { cause }), {
+          stage, code: cause?.code, httpStatus: cause?.httpStatus,
+        });
+      }
+      const media = { encrypt_query_param: uploaded.downloadParam,
+        aes_key: Buffer.from(uploaded.aeskey).toString('base64'), encrypt_type: 1 };
+      const item = mediaType === 1 ? { type: 2, image_item: { media, mid_size: uploaded.encryptedSize } }
+        : mediaType === 2 ? { type: 5, video_item: { media, video_size: uploaded.encryptedSize } }
+          : { type: 4, file_item: { media, file_name: name, len: String(uploaded.rawsize) } };
+      stage = 'send-message';
+      onStage(stage);
+      try {
+        return await request(binding.origin, 'sendmessage', { signal, token: binding.token, allowEmpty: true,
+          body: { base_info, msg: { from_user_id: '', to_user_id: binding.userId, client_id: clientId,
+            message_type: 2, message_state: 2, item_list: [item],
+            ...(contextToken && { context_token: contextToken }) } } });
+      } catch (cause) {
+        throw Object.assign(new Error('wechat-media-send-failed', { cause }), {
+          stage, code: cause?.code, httpStatus: cause?.httpStatus,
+        });
+      }
     },
     send(binding, { clientId, text, contextToken, signal }) {
       return request(binding.origin, 'sendmessage', { signal, token: binding.token, allowEmpty: true,

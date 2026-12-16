@@ -432,7 +432,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
   profilePrompt = () => '',
   knowledge, lookupMemory, openProjectLedger, resolveProjectModel, workerOnly = false,
   defaultProjectPermission = () => 'workspace-write',
-  worktrees, dispatchProjectWork, onProjectReply, run = runClaudeWorker, startGateway = startWorkerGateway,
+  worktrees, dispatchProjectWork, onProjectReply, onReceipt, run = runClaudeWorker, startGateway = startWorkerGateway,
   readTranscript = readClaudeTranscript, deleteHistory = deleteClaudeHistory, beforeSave }) {
   const reserveWorkspaceWrite = createWorkspaceWrites();
   const directory = workerDataDirectory(dataRoot);
@@ -1738,7 +1738,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         const officeNames = manualCompact ? [] : officeToolNames({ officeKit: reviewPlan || initializeInstructions ? undefined : officeKit,
           access, acceptsImages: route.acceptsImages, presentFiles: reviewPlan ? undefined : presentFiles });
         gateway = await startGateway({
-          ...route, signal, onModelActivity: execution.onModelActivity, reasoning: reasoning.gateway, reasoningReplay: messages.reasoningReplay,
+          ...route, signal, onReceipt, onModelActivity: execution.onModelActivity, reasoning: reasoning.gateway, reasoningReplay: messages.reasoningReplay,
           excludedTools: new Set([...unavailableOfficeTools(officeNames),
             ...(!canDiagnose ? [diagnoseAclTool] : []),
             ...(!usesOfficeSkill ? [loadOfficeSkillTool] : []),
@@ -3057,6 +3057,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       });
     },
     listTasks,
+    usageHistory: store.usageHistory,
     projectWorkerWorkspace,
     async reviewProjectWorktree(conversationId, cwd, signal, token) {
       const workspace = await usableWorkspace(cwd);
@@ -3275,11 +3276,9 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     },
     async readProjectMemoryHistory(conversationId, cwd, signal) {
       const { workspace, records } = await workerScope(state, conversationId, projectWorkerId, cwd);
-      requireUnarchived(conversationId);
       const freshness = JSON.stringify(records.map(({ id, status, updatedAt }) => [id, status, updatedAt]));
       const directory = worktrees?.location(conversationId, workspace) ?? workspace;
       const rows = await workerEntries(records, directory, signal, { view: 'memory' });
-      requireUnarchived(conversationId);
       const current = workerRecords(state, conversationId, projectWorkerId, workspace);
       if (freshness !== JSON.stringify(current.map(({ id, status, updatedAt }) => [id, status, updatedAt]))) return;
       return projectMemoryHistory(records, rows);
@@ -3316,7 +3315,11 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       return snapshotHistory(inherited, entries, messageId);
     },
     async readWorkerSession({ conversationId, workerId, cwd, id, signal, transcriptCache, metadataOnly = false }) {
-      const { worker, workspace, records, readOnly } = await workerScope(state, conversationId, workerId, cwd, true);
+      // Archived transcripts are keyed by the registered session's original cwd, even after its folder is removed.
+      const archived = workerId === projectWorkerId && workspaceRegistry?.archivedSessionIds?.includes(conversationId);
+      const { worker, workspace, records, readOnly } = archived
+        ? { worker: projectWorker, workspace: cwd, records: workerRecords(state, conversationId, workerId, cwd), readOnly: true }
+        : await workerScope(state, conversationId, workerId, cwd, true);
       if (id !== undefined) requireWorker(records, id);
       if (metadataOnly) return { workerName: worker.name,
         model: records.length ? workerFocus(records).model : sessionWorker(worker, workerOverride(state, conversationId, workerId)).model };
@@ -3590,6 +3593,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         return { tasks: [...unfinished, ...terminal], workers, members, historicalWorkers: [...historicalWorkers.values()], models: await models.list(),
           ...(plan && relative(plan.workspace, projectScope.path) === '' && { projectPlan: { review: planReview(projectWorkerRecords, plan),
             busy: Boolean(activeProjectWorker) } }),
+          ...(!projectScope && workspaceRegistry?.archivedSessionIds?.includes(conversationId) && { projectWorkerId }),
           ...(projectScope && { projectWorker: { id: projectWorkerId, access: projectAccess(state, projectScope),
             ...(activeProjectWorker && { activeTask: routerTaskView(activeProjectWorker) }) } }),
           ...(!workerOnly && { projectExecution: projectExecutionSnapshot(state, conversationId, workspaceForRoster(cwd)),

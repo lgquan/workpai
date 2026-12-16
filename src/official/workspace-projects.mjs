@@ -120,8 +120,9 @@ export async function createWorkspaceProjects(ctx, reconcileProjectAssistants = 
     const now = new Date();
     const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString();
     const name = [local.slice(0, 10), local.slice(11, 19).replaceAll(':', ''), randomUUID().slice(0, 8)].join('_');
-    await mkdir(chatsRoot, { recursive: true });
-    const directory = join(chatsRoot, name);
+    const monthDirectory = join(chatsRoot, local.slice(0, 4), local.slice(5, 7));
+    await mkdir(monthDirectory, { recursive: true });
+    const directory = join(monthDirectory, name);
     await mkdir(directory);
     try {
       return await registerWorkspace(await realpathNormalize(directory), name, { kind: 'standalone' });

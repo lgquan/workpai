@@ -1,5 +1,23 @@
 # 更新记录
 
+## 0.2.1 for Windows x64
+
+- **Get files from your PC in WeChat.** Ask Marina to “send me the report on my desktop.” She can find files in common folders and ask which one you meant if several match. Link WeChat and keep WorkPai running and online. Images, videos and other files can be up to 24 MiB each.
+- **Follow a task through to the result.** Marina now summarizes work she delegates and reports back where you asked. We fixed cases where the final reply never reached WeChat or a project lookup interrupted memory capture. You can also open Marina from the otter on the home screen.
+- **Organize your sidebar.** Switch between Favorites, Projects, Chats and Archive. Pin items per tab, search archived conversations and unarchive one to resume it. WorkPai remembers your last tab and expanded folders. You can filter archived chats and permanently delete several at once.
+- **See daily usage.** The home screen shows token usage and model requests over the last 53 weeks. Hover over a day for details. Totals stay on your device when you delete a chat. Hide the heatmap in General settings.
+- **Find your working files by month.** New standalone chat folders are grouped by creation year and month. Existing chats keep their original folders.
+- **Install the Liquid Glass UI skill offline** from the built-in skill marketplace.
+
+### 简体中文
+
+- **在微信上取电脑里的文件。** 试试对 Marina 说「把桌面上的报告发给我」。她会查找常用目录，遇到多个匹配项再请你选择。绑定微信后，让电脑上的 WorkPai 保持运行并联网即可。支持图片、视频和普通文件，单个文件上限为 24 MiB。
+- **交办的事，由 Marina 跟进并汇报。** Marina 会整理执行结果，回到你交办任务的桌面或微信会话里回复。修复了部分任务完成后微信收不到结果，以及查询项目后问答遗漏记忆整理的问题。点击首页海獭也能打开 Marina。
+- **侧栏分为收藏、项目、聊天和归档。** 常用内容可以分栏置顶，重启后会回到上次的栏目和文件夹展开状态。归档后仍能搜索和查看，取消归档即可续聊，也可以筛选后批量永久删除。
+- **首页新增用量热力图。** 查看最近 53 周的 Token 用量和模型请求次数，悬停可看每日明细。统计保存在本机，删除会话后仍会保留。可在通用设置中隐藏热力图。
+- **聊天工作区按年月整理。** 新建聊天按创建年份和月份存放，旧聊天继续使用原目录。
+- **技能市场新增 Liquid Glass UI 技能**，可离线安装。
+
 ## 0.2.0 for Windows x64
 
 - **Pick up work across projects.** Ask Marina “Which tasks are waiting for me?” or describe a change you remember. She can find the conversation, show its progress and link you back to it.

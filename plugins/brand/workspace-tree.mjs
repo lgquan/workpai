@@ -3,11 +3,85 @@ import { readFileSync } from 'node:fs';
 const workspaceFactory = 'window.__ModuleLoader__.load({id:`@deepseek-ai/dsh-client-ui-workspace`,';
 const pickerFactory = 'window.__ModuleLoader__.load({id:`@deepseek-ai/dsh-client-ui-directory-picker-native`,';
 const projectDialog = readFileSync(new URL('./project-dialog.js', import.meta.url), 'utf8');
+let glassTabsBundle;
 
 // DSH 0.2.2-rc.5 exposes workspace menu contributions, but the grouped tree
 // has no row-layout slot. Adapt the published tree without replacing its rows
 // or writing into node_modules. Recheck these anchors when upgrading DSH.
 const changes = [
+  // The column owns visibility. Old saved filters must not hide active conversations.
+  ['const archivedFilter=useStore(s=>s.archivedFilter??`default`);',
+    "const archivedFilter = workspacePins.activeColumn === 'archive' ? 'only' : 'default';"],
+  // The view menu controls the tab, independently of the active column's session filter.
+  ['"filterBy.label":`筛选会话`', '"filterBy.label":`归档会话`'],
+  ['"filterBy.label":`Filter sessions`', '"filterBy.label":`Archived chats`'],
+  ['"viewOptions.showArchived":`全部对话（显示已归档）`', '"viewOptions.showArchived":`显示已归档`'],
+  ['"viewOptions.showArchived":`All conversations (show archived)`', '"viewOptions.showArchived":`Show archived`'],
+  ['(ViewOptionsMenu,{groupBy,orderBy,archivedFilter,', '(ViewOptionsMenu,{groupBy,orderBy,workspacePins,archiveSort,setArchiveSort,'],
+  ['onArchivedFilterPick:actions.setArchivedFilter,t}', 't}'],
+  ['function ViewOptionsMenu({groupBy,orderBy,archivedFilter,onGroupPick,onOrderPick,onArchivedFilterPick,t})',
+    'function ViewOptionsMenu({groupBy,orderBy,workspacePins,archiveSort,setArchiveSort,onGroupPick,onOrderPick,t})'],
+  [/items:\[(\{type:`label`,id:`group-by`.*?\{type:`separator`,id:`archived-filter-separator`\}),/u,
+    (_, sorting) => `items:[...(workspacePins.activeColumn === 'archive' ? [
+      { type: 'label', id: 'order-by', text: t('orderBy.label') },
+      ...(window.workPaiArchive?.sorts ?? []), { type: 'separator', id: 'archived-filter-separator' },
+    ] : [${sorting}]),`],
+  [/IconQueueOutlineRegular,\{\}\)\},\{id:`only-archived`.*?\],selectedIds:\[groupBy,orderBy,.*?\],onSelect:id=>/u,
+    `IconArchiveCheckOutlineRegular,{})}],
+      selectedIds: [groupBy, workspacePins.activeColumn === 'archive' ? archiveSort : orderBy, workspacePins.archiveVisible ? 'show-archived' : 'hide-archived'],onSelect:id=>`],
+  ['else if(id===`manual`||id===`updated`)onOrderPick(id);',
+    `else if (workspacePins.activeColumn === 'archive' && window.workPaiArchive?.sorts.some(item => item.id === id)) setArchiveSort(id);
+    else if (id === 'manual' || id === 'updated') onOrderPick(id);`],
+  [/else if\(id===`hide-archived`\)onArchivedFilterPick.*?onArchivedFilterPick\(`only`\);/u,
+    "else if (id === 'hide-archived' || id === 'show-archived') window.workPaiWorkspacePins?.setArchiveVisible(id === 'show-archived');"],
+  ['showArchived:()=>{viewInstance.actions.setArchivedFilter(`show`)}',
+    "showArchived:()=>window.workPaiWorkspacePins?.setActiveColumn('archive')"],
+  ['在侧栏筛选“全部对话（显示已归档）”中恢复会话', '在侧栏「归档」中取消归档'],
+  ['the “All conversations (show archived)” filter in the sidebar', 'Archive in the sidebar'],
+  ['筛选已归档会话', '查看归档'],
+  ['const guardedOpen=sessionId=>{if(archivedSessionIds.includes(sessionId)){notifyArchivedNotOpenable();return}open(sessionId)};',
+    'const guardedOpen = open;'],
+  ['row.archived?t(`toast.archivedNotOpenable`)', 'row.archived?t(`row.archived`)'],
+  ['result.archived?t(`toast.archivedNotOpenable`)', 'result.archived?t(`row.archived`)'],
+  ['if(!useSessionAccess(sessionId,archived?`workspace/unarchiveSession`:`workspace/archiveSession`))return null;',
+    'if(!useSessionAccess(sessionId,archived?`workspace/unarchiveSession`:`workspace/archiveSession`)||archived)return null;'],
+  [/result\.archived&&canUnarchive&&.*?IconUnarchiveOutlineRegular,\{size:14\}\)\}\)\}\)\}\)/u, 'null'],
+  ['icon:{key:`workspace.copy`},separatorBefore:true,run:()=>actions.copySessionId',
+    'icon:{key:`workspace.copy`},separatorBefore:!archived(target),run:()=>actions.copySessionId'],
+  ['const renamable=useSessionAccess(node.id,`session/rename`);',
+    'const renamable=useSessionAccess(node.id,`session/rename`) && !row.archived;'],
+  ['target=>allowed(target,`session/rename`)?', 'target=>!archived(target)&&allowed(target,`session/rename`)?'],
+  // An explicit archive preview survives feed updates. Archiving a live chat still closes it.
+  ['this.mainReference=reference;previous?.release();',
+    `this.mainReference = reference;
+    this.archivePreview = this.workspaces.list.getSnapshot().archivedSessionIds.includes(reference.sessionId);
+    previous?.release();`],
+  ['clearArchivedCurrent(){const current=this.mainReference?.sessionId;',
+    `closeArchivePreview(id) {
+      if (this.mainReference?.sessionId === id && this.workspaces.list.getSnapshot().archivedSessionIds.includes(id)) this.clearMain();
+    }
+    clearArchivedCurrent(){const current=this.mainReference?.sessionId;
+    if (this.archivePreview) {
+      this.archivePreview = this.workspaces.list.getSnapshot().archivedSessionIds.includes(current);
+      return false;
+    }`],
+  ['async unarchiveSession(sessionId){await this.workspaces.unarchiveSession(sessionId)}',
+    `async unarchiveSession(sessionId) {
+      await this.workspaces.unarchiveSession(sessionId);
+      const preferences = readWorkspacePins();
+      if (preferences.activeColumn !== 'archive') return;
+      const owner = owningGroupKey(this.workspaces.list.getSnapshot().items, sessionId);
+      window.workPaiWorkspacePins?.setActiveColumn(preferences.standaloneIds.has(owner) ? 'chats' : 'projects');
+      this.openSession(sessionId);
+    }`],
+  // DSH prunes view state for removed workspaces. Keep archive groups in their own namespace.
+  ['actions.retainAccountKeys([``,FLAT_SESSION_ORDER_KEY,...workspaces.map(workspace=>workspace.workspaceId)])',
+    `actions.retainAccountKeys(['', FLAT_SESSION_ORDER_KEY, 'archive:chats', 'archive:ungrouped',
+      ...workspaces.flatMap(({ workspaceId }) => [workspaceId, 'archive:project:' + workspaceId])])`],
+  // Archive search, filters and bulk selection operate on the same complete set of rows.
+  ['if(normalizedQuery===``){setRemoteSearch(', "if(normalizedQuery === '' || archivedFilter === 'only'){setRemoteSearch("],
+  ['[normalizedQuery,searchSessions]);','[normalizedQuery,searchSessions,archivedFilter]);'],
+  ['children:wide&&(normalizedQuery!==``?', "children:wide&&(normalizedQuery !== '' && archivedFilter !== 'only' ?"],
   [
     'const workspaces=workspaceSnapshot.items;',
     `const { standaloneIds } = react.useSyncExternalStore(subscribeWorkspacePins, readWorkspacePins);
@@ -17,8 +91,8 @@ const changes = [
   [
     'storedWorkspaces.map(workspace=>({...workspace,title:workspaceDisplayTitle(workspace.title,defaultWorkspaceName)})),[storedWorkspaces,defaultWorkspaceName]',
     `storedWorkspaces.map(workspace => ({ ...workspace, title: workspacePins.standaloneIds.has(workspace.workspaceId)
-        ? workspacePins.chatLabel : workspaceDisplayTitle(workspace.title, defaultWorkspaceName) })),
-      [storedWorkspaces, defaultWorkspaceName, workspacePins.standaloneIds, workspacePins.chatLabel]`,
+        ? workspacePins.chatsLabel : workspaceDisplayTitle(workspace.title, defaultWorkspaceName) })),
+      [storedWorkspaces, defaultWorkspaceName, workspacePins.standaloneIds, workspacePins.chatsLabel]`,
   ],
   [
     'workspace?.workspaceId??recentWorkspace(workspaces.items,sessions.byId)',
@@ -34,8 +108,8 @@ const changes = [
       const{agentPreset,...draft}=`,
   ],
   [
-    'function SessionTree({list,useSessionStatus,startSession,open,workspaces,',
-    'function SessionTree({list,useSessionStatus,startSession,open,workspaces:allWorkspaces,',
+    'function SessionTree({list,useSessionStatus,startSession,open,workspaces,ungroupedSessionIds,rowState,',
+    'function SessionTree({list,useSessionStatus,startSession,open,workspaces:allWorkspaces,ungroupedSessionIds,rowState:baseRowState,',
   ],
   ['将把“{name}”从工作区列表中移除。文件夹与会话记录会保留，其会话将显示在“未分组”下。',
     '将移除“{name}”，并删除项目助手的对话记录。项目文件夹和项目会话记录会保留，仍可搜索到这些会话。'],
@@ -149,7 +223,7 @@ const changes = [
   ],
   [
     'register(`fork`,300,[`session/fork`],target=>allowed(target,`session/fork`)?[{id:`fork`,label:t(`menu.fork`),icon:{key:`workspace.fork`},commandId:`session.fork`,run:()=>{actions.forkSession(target.sessionId)}}]:[]);',
-    'register(`fork`,300,[`session/fork`],(target,signal)=>allowed(target,`session/fork`)?(window.workPaiChatBranchMenu?.(target,signal)??[{id:`fork`,label:t(`menu.fork`),icon:{key:`workspace.fork`},commandId:`session.fork`,run:()=>{actions.forkSession(target.sessionId)}}]):[]);',
+    'register(`fork`,300,[`session/fork`],(target,signal)=>!archived(target)&&allowed(target,`session/fork`)?(window.workPaiChatBranchMenu?.(target,signal)??[{id:`fork`,label:t(`menu.fork`),icon:{key:`workspace.fork`},commandId:`session.fork`,run:()=>{actions.forkSession(target.sessionId)}}]):[]);',
   ],
   [
     'async forkSession(sessionId,onCreated,options){return this.sessions.fork(',
@@ -157,26 +231,32 @@ const changes = [
   ],
   [
     'onSessionRevealed,shortcuts}){const panelActive=',
-    `onSessionRevealed,shortcuts,workspacePins,orderedFlatSessionIds}){
-      const { ids: pinnedIds, expanded: pinsExpanded, label: pinnedLabel, projectsExpanded, projectsLabel } = workspacePins;
-      const { standaloneIds, recentExpanded, recentLabel } = workspacePins;
-      const workspaces = react.useMemo(() => allWorkspaces.filter(row => !standaloneIds.has(row.workspaceId)),
-        [allWorkspaces, standaloneIds]);
+    `onSessionRevealed,shortcuts,workspacePins,orderedFlatSessionIds,archiveQuery,archiveSort,openSearchResult}){
+      const { activeColumn, standaloneIds, favoriteProjects, favoriteSessions } = workspacePins;
+      const favorites = activeColumn === 'favorites';
+      const rowState = react.useMemo(() => favorites
+        ? { ...baseRowState, pinnedSessionIds: [...workspacePins.favoriteSessionPins] }
+        : baseRowState, [baseRowState, favorites, workspacePins.favoriteSessionPins]);
+      const pinnedIds = favorites ? workspacePins.favoriteProjectPins : workspacePins.ids;
+      const workspaces = react.useMemo(() => {
+        if (activeColumn === 'chats' || activeColumn === 'archive') return [];
+        const projects = allWorkspaces.filter(row => !standaloneIds.has(row.workspaceId));
+        if (!favorites) return projects;
+        // An individually saved conversation has its own row, even with its parent collapsed.
+        return projects.filter(row => favoriteProjects.has(row.workspaceId)).map(row => ({
+          ...row, sessionIds: row.sessionIds.filter(id => !favoriteSessions.has(id)),
+        }));
+      }, [allWorkspaces, standaloneIds, activeColumn, favorites, favoriteProjects, favoriteSessions]);
       const panelActive=`,
   ],
   [
     'const[storedWatermarks,setStoredWatermarks]',
     `const standalone = react.useMemo(() => {
-      const ids = new Set(allWorkspaces.filter(row => standaloneIds.has(row.workspaceId)).flatMap(row => row.sessionIds));
+      if (activeColumn === 'projects' || activeColumn === 'archive') return [];
+      const ids = favorites ? favoriteSessions : new Set(allWorkspaces
+        .filter(row => standaloneIds.has(row.workspaceId)).flatMap(row => row.sessionIds));
       return deriveFlat(list, orderedFlatSessionIds.filter(id => ids.has(id)), rowState, statuses);
-    }, [allWorkspaces, standaloneIds, orderedFlatSessionIds, list, rowState, statuses]);
-    const revealChat = revealSessionId && standalone.find(node => node.id === revealSessionId);
-    react.useEffect(() => {
-      if (revealChat) window.workPaiWorkspacePins?.setSectionExpanded(revealChat.pinned ? 'pinned' : 'recent', true);
-      else if (revealGroup) {
-        window.workPaiWorkspacePins?.setSectionExpanded(pinnedIds.has(revealGroup) ? 'pinned' : 'projects', true);
-      }
-    }, [pinnedIds, revealGroup, revealChat]);
+    }, [activeColumn, favorites, favoriteSessions, allWorkspaces, standaloneIds, orderedFlatSessionIds, list, rowState, statuses]);
     const[storedWatermarks,setStoredWatermarks]`,
   ],
   [
@@ -195,10 +275,6 @@ const changes = [
     const watermark=`,
   ],
   [
-    'node.id===revealSessionId&&group.key===revealGroup?',
-    '(pinnedIds.has(group.workspaceId) ? pinsExpanded : projectsExpanded) && node.id===revealSessionId&&group.key===revealGroup?',
-  ],
-  [
     'const siblings=workspaces.filter(workspace=>parents.get(workspace.workspaceId)===owner);',
     `const siblings = workspaces.filter(workspace => parents.get(workspace.workspaceId) === owner
       && pinnedIds.has(workspace.workspaceId) === pinnedIds.has(activeDrag.workspaceId));`,
@@ -208,18 +284,21 @@ const changes = [
     'const workspaceDropAtListStart = false;',
   ],
   [
-    'async pinSession(sessionId){await this.workspaces.pinSession(sessionId);',
-    `async pinSession(sessionId){await this.workspaces.pinSession(sessionId);
-      revealStandaloneSection(this.workspaces, sessionId, 'pinned');`,
-  ],
-  [
-    'async unpinSession(sessionId){await this.workspaces.unpinSession(sessionId)}',
-    `async unpinSession(sessionId){await this.workspaces.unpinSession(sessionId);
-      revealStandaloneSection(this.workspaces, sessionId, 'recent');}`,
-  ],
-  [
     'const rowKeys=groups.length===0?[`empty`]:[];',
-    "const rowKeys = groups.length === 0 && standalone.length === 0 && rowState.archivedFilter === 'only' ? ['empty'] : [];",
+    `if (activeColumn === 'archive' && window.workPaiArchive) {
+      return react.createElement(window.workPaiArchive.List, {
+        groups: archiveGroups(list, allWorkspaces, workspacePins, rowState, statuses, t),
+        archiveIds: rowState.archivedSessionIds, sort: archiveSort, query: archiveQuery,
+        ready: workspaceReady && list.phase === 'ready', renderRows,
+      });
+    }
+    return renderRows();
+    function renderRows(archive) {
+    const rowKeys = [];`,
+  ],
+  [
+    'resetKey:JSON.stringify([animationResetKey,watermarkMotionKey])',
+    'resetKey:JSON.stringify([animationResetKey,watermarkMotionKey,activeColumn])',
   ],
   // Each temporary chat owns a workspace. Use the native flat order across them,
   // keeping other sessions in that order and project-specific orders independent.
@@ -243,57 +322,73 @@ const changes = [
   ],
   [
     'const groupRows=rootGroups.map(group=>renderGroup(group,0));',
-    `const pinnedGroups = rootGroups.filter(group => pinnedIds.has(group.workspaceId));
-    const regularGroups = rootGroups.filter(group => !pinnedIds.has(group.workspaceId));
-    function renderChat(node) {
-      const expanded = node.pinned ? pinsExpanded : recentExpanded;
+    `function renderChat(node) {
       rowKeys.push('session:' + node.id);
+      if (archive?.selectRow) return archive.selectRow(node);
       return react.createElement(SessionNodeItem, {
-        key: node.id, node, currentId: current, now, onOpen: open, onRenameRequest: onSessionRenameRequest,
+        key: node.id, node, currentId: current, now, onOpen: archiveQuery ? openSearchResult : open, onRenameRequest: onSessionRenameRequest,
         renderSlot, renderFactorySlot, useContextMenu, useContextMenuTarget, home, useSessionAccess, t,
         drag: sessionRowDrag(node, FLAT_SESSION_ORDER_KEY),
-        onReveal: expanded && node.id === revealSessionId ? () => onSessionRevealed(node.id) : undefined,
+        onReveal: node.id === revealSessionId ? () => onSessionRevealed(node.id) : undefined,
       });
     }
-    const newShortcut = shortcuts.find(row => row.id === 'session.new');
-    const groupRows = [
-      react.createElement('div', {
-        key: 'pinned-workspaces', id: 'workpai-pinned-workspaces', role: 'group',
-        'aria-label': pinnedLabel, hidden: !pinsExpanded,
-      }, pinnedGroups.map(group => renderGroup(group, 0)), standalone.filter(node => node.pinned).map(renderChat)),
-      workspaceSectionToggle(workspacePins, 'projects'),
-      react.createElement('div', {
-        key: 'regular-workspace-rows', id: 'workpai-projects', 'data-workpai-regular-workspaces': '', role: 'group',
-        'aria-label': projectsLabel, hidden: !projectsExpanded,
-      }, regularGroups.map(group => renderGroup(group, 0))),
-      react.createElement('div', { key: 'recent-heading', className: 'workpai-chat-section-heading' },
-        workspaceSectionToggle(workspacePins, 'recent'),
-        react.createElement(_deepseek_ai_dsh_client_ui_primitives.Tooltip, {
-          label: t('actions.newSession'), shortcutKeys: newShortcut?.keys, side: 'bottom', align: 'end', delayMs: 500, portal: true,
-        }, react.createElement('button', {
-          type: 'button', className: Rows_module_css_default.iconButton,
-          'aria-label': t('actions.newSession.aria', { name: recentLabel }), 'aria-keyshortcuts': newShortcut?.aria,
-          onClick: () => startSession(),
-        }, react.createElement(_deepseek_ai_dsh_client_ui_primitives.IconNewChatOutlineRegular, { size: 14 })))),
-      react.createElement('div', {
-        key: 'recent-chats', id: 'workpai-recent', role: 'group', 'aria-label': recentLabel, hidden: !recentExpanded,
-      }, standalone.filter(node => !node.pinned).map(renderChat)),
-      groups.length === 0 && standalone.length === 0 && rowState.archivedFilter === 'only'
-        && react.createElement(EmptySessions, { key: 'empty', rowState, onLeaveArchivedOnly, t }),
-    ];`,
+    const groupRows = [];
+    if (archive) {
+      for (const group of archive.groups) {
+        const key = 'archive:' + group.key;
+        const expanded = archive.expanded(key, groupExpansion[key] ?? true);
+        const toggle = () => archive.toggle(key, !expanded, setGroupExpanded);
+        if (group.workspaceId !== undefined) {
+          // Reuse the folder row without a path or create action. Archive expansion is independent.
+          rowKeys.push('workspace:' + key);
+          groupRows.push(react.createElement('div', { key, className: WorkspaceBrowser_module_css_default.groupSection },
+            react.createElement(ProjectRow, {
+              group: { key, workspaceId: group.workspaceId, label: group.title, expanded,
+                containsCurrent: group.nodes.some(node => node.id === current) },
+              useContextMenu, useContextMenuTarget, t, actions: { reorder: false },
+              onToggle: toggle,
+            }), expanded && group.nodes.map(renderChat)));
+          continue;
+        }
+        rowKeys.push(key);
+        groupRows.push(react.createElement('details', { key, 'data-row-key': key, open: expanded, className: 'workpai-archive-group' },
+          react.createElement('summary', { onClick(event) { event.preventDefault(); toggle(); } },
+            react.createElement(_deepseek_ai_dsh_client_ui_primitives.IconChevronDownOutlineRegular, { size: 14, 'aria-hidden': true }),
+            react.createElement('span', null, group.title)), expanded && group.nodes.map(renderChat)));
+      }
+    }
+    for (const pinned of [true, false]) {
+      for (const group of rootGroups) {
+        if (pinnedIds.has(group.workspaceId) === pinned) groupRows.push(renderGroup(group, 0));
+      }
+      for (const node of standalone) {
+        if (node.pinned === pinned) groupRows.push(renderChat(node));
+      }
+    }
+    if (groupRows.length === 0 && workspaceReady && list.phase === 'ready') {
+      rowKeys.push('empty');
+      groupRows.push(react.createElement('div', {
+        key: 'empty', 'data-row-key': 'empty', className: 'workpai-sidebar-empty', role: 'status',
+      }, archive?.emptyLabel ?? workspacePins.emptyLabels[activeColumn]));
+    }`,
   ],
   [
     'children:[groups.length===0&&(0,react_jsx_runtime.jsx)(EmptySessions,{rowState,onLeaveArchivedOnly,t}),groupRows]',
     'children:groupRows',
   ],
   [
+    '}function FlatList({list,sessionIds,rowState,',
+    '}}function FlatList({list,sessionIds,rowState,',
+  ],
+  [
     'const home=useHostInfo(info=>info.home);const shortcuts=',
     `const workspacePins = react.useSyncExternalStore(subscribeWorkspacePins, readWorkspacePins);
+    const [archiveSort, setArchiveSort] = react.useState('archived');
     const home=useHostInfo(info=>info.home);const shortcuts=`,
   ],
   [
     'workspaceReady,nestWorkspaces:groupBy===`workspace-tree`,',
-    'workspaceReady,workspacePins,orderedFlatSessionIds,nestWorkspaces:groupBy===`workspace-tree`,',
+    'workspaceReady,workspacePins,orderedFlatSessionIds,archiveQuery:normalizedQuery,archiveSort,openSearchResult,nestWorkspaces:groupBy===`workspace-tree`,',
   ],
   [
     'children:groupBy===`flat`?t(`section.sessions`):t(`section.workspaces`)}),wide&&',
@@ -302,30 +397,120 @@ const changes = [
   [
     'onClose:()=>{closeAddWorkspace()}})]}),!wide&&',
     `onClose:()=>{closeAddWorkspace()}})]}),
-    wide && normalizedQuery === '' && react.createElement('div', {
-      className: 'workpai-workspace-section-heading',
-    }, workspaceSectionToggle(workspacePins, 'pinned')), !wide&&`,
+    wide && normalizedQuery === '' && react.createElement(WorkspaceColumnTabs, { preferences: workspacePins }), !wide&&`,
+  ],
+  [
+    'directoryFlowAvailable&&(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Tooltip,{label:workspacePins.addProjectLabel',
+    `wide && workspacePins.activeColumn === 'chats' && !wsPickerOpen
+      ? newTemporaryChat(shortcuts, startSession, t)
+      : workspacePins.activeColumn !== 'archive' && directoryFlowAvailable&&(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Tooltip,{label:workspacePins.addProjectLabel`,
+  ],
+  [
+    'closeAddWorkspace();startSession(workspaceId,{clearPreviousDraft:false})',
+    "closeAddWorkspace();window.workPaiWorkspacePins?.setActiveColumn('projects');startSession(workspaceId,{clearPreviousDraft:false})",
+  ],
+  [
+    'if(archivedSessionIds.includes(sessionId)){notifyArchivedNotOpenable();return}setRevealSessionId(sessionId);setQuery(``);',
+    `const owner = owningGroupKey(workspaces, sessionId);
+    const chat = workspacePins.standaloneIds.has(owner);
+    if (archivedSessionIds.includes(sessionId)) {
+      const group = chat ? 'chats' : owner ? 'project:' + owner : 'ungrouped';
+      actions.setGroupExpanded('archive:' + group, true);
+    } else {
+      window.workPaiWorkspacePins?.setActiveColumn(chat ? 'chats' : 'projects');
+    }
+    setRevealSessionId(sessionId);setQuery('');`,
+  ],
+  // Favorites have independent pins. Both the row action and context menu use the same source.
+  [
+    'const pinned=ctx.workspaces.list.getSnapshot().pinnedSessionIds.includes(target.sessionId);',
+    'const pinned=workspaceSessionPinned(readWorkspacePins(), target.sessionId, ctx.workspaces.list.getSnapshot().pinnedSessionIds.includes(target.sessionId));',
+  ],
+  [
+    'const pinned=usePinned(set=>set.has(sessionId));',
+    `const preferences = react.useSyncExternalStore(subscribeWorkspacePins, readWorkspacePins);
+    const pinned = workspaceSessionPinned(preferences, sessionId, usePinned(set => set.has(sessionId)));`,
+  ],
+  [
+    'async pinSession(sessionId){await this.workspaces.pinSession(sessionId);',
+    'async pinSession(sessionId){if (window.workPaiWorkspacePins?.pinFavorite(sessionId, true)) return; await this.workspaces.pinSession(sessionId);',
+  ],
+  [
+    'async unpinSession(sessionId){await this.workspaces.unpinSession(sessionId)}',
+    'async unpinSession(sessionId){if (window.workPaiWorkspacePins?.pinFavorite(sessionId, false)) return; await this.workspaces.unpinSession(sessionId)}',
   ],
 ];
 
 const pinsBridge = `
 window.workPaiWorkspaceTreeReady = true;
-const emptyWorkspacePins = { standaloneIds: new Set(window.workPaiStandaloneIds), recentExpanded: true, recentLabel: 'Temporary chats', chatLabel: 'Temporary chat', ids: new Set(), expanded: true, label: 'Pinned', projectsExpanded: true, projectsLabel: 'Projects', addProjectLabel: 'Add project' };
-function workspaceSectionToggle(preferences, section) {
-  const pinned = section === 'pinned';
-  const expanded = pinned ? preferences.expanded : preferences[section + 'Expanded'];
-  const target = pinned ? 'workpai-pinned-workspaces' : 'workpai-' + section;
-  return react.createElement('button', {
-    key: target + '-toggle', type: 'button', className: 'workpai-workspace-section-toggle',
-    'aria-expanded': expanded, 'aria-controls': target,
-    onClick: () => window.workPaiWorkspacePins?.setSectionExpanded(section, !expanded),
-  }, pinned ? preferences.label : preferences[section + 'Label'], react.createElement('span', { 'aria-hidden': true }));
+window.workPaiGlass = WorkPaiGlassTabs;
+const emptyWorkspacePins = {
+  standaloneIds: new Set(window.workPaiStandaloneIds), ids: new Set(), activeColumn: 'projects', archiveVisible: true,
+  favoriteProjects: new Set(), favoriteSessions: new Set(), favoriteProjectPins: new Set(), favoriteSessionPins: new Set(),
+  favoritesLabel: 'Favorites', projectsLabel: 'Projects', chatsLabel: 'Chats', archiveLabel: 'Archive', ungroupedLabel: 'Ungrouped chats', columnsLabel: 'Workspace sections',
+  emptyLabels: {}, addProjectLabel: 'Add project',
+};
+function workspaceSessionPinned(preferences, id, pinned) {
+  return preferences.activeColumn === 'favorites' ? preferences.favoriteSessionPins.has(id) : pinned;
 }
-function revealStandaloneSection(workspaces, sessionId, section) {
-  const { standaloneIds } = readWorkspacePins();
-  if (workspaces.list.getSnapshot().items.some(row => standaloneIds.has(row.workspaceId) && row.sessionIds.includes(sessionId))) {
-    window.workPaiWorkspacePins?.setSectionExpanded(section, true);
+// The lens caches its selected text color. Remeasure it after an app or system theme switch.
+function subscribeSidebarTheme(notify) {
+  const observer = new MutationObserver(notify);
+  observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] });
+  return () => observer.disconnect();
+}
+// An empty DSH shell can still have a saved Claude transcript. Keep the live draft state untouched.
+function archiveCatalog(list, ids) {
+  const byId = { ...list.byId };
+  for (const id of ids) {
+    const row = byId[id];
+    if (row?.blank) byId[id] = { ...row, blank: false, title: row.title || row.displayTitle };
   }
+  return { ...list, byId };
+}
+function archiveGroups(list, workspaces, preferences, rowState, statuses, t) {
+  const chats = { title: preferences.chatsLabel };
+  const ungrouped = { title: preferences.ungroupedLabel };
+  const owners = new Map();
+  for (const workspace of workspaces) {
+    const owner = preferences.standaloneIds.has(workspace.workspaceId) ? chats : workspace;
+    for (const id of workspace.sessionIds) owners.set(id, owner);
+  }
+  const groups = new Map();
+  const ids = rowState.archivedSessionIds.toReversed();
+  for (const node of deriveFlat(archiveCatalog(list, ids), ids, rowState, statuses)) {
+    const owner = owners.get(node.id) ?? ungrouped;
+    if (!groups.has(owner)) groups.set(owner, []);
+    groups.get(owner).push({ ...node, title: node.title || list.byId[node.id]?.displayTitle || displayTitle(node, t) });
+  }
+  return [...groups].map(([owner, nodes]) => ({
+    key: owner === chats ? 'chats' : owner === ungrouped ? 'ungrouped' : 'project:' + owner.workspaceId,
+    workspaceId: owner.workspaceId, title: owner.title, nodes,
+  }));
+}
+function WorkspaceColumnTabs({ preferences }) {
+  const dark = react.useSyncExternalStore(subscribeSidebarTheme, () => document.body.hasAttribute('data-ds-dark-theme'));
+  return react.createElement(WorkPaiGlassTabs.GlassTabs, {
+    key: dark + ':' + preferences.archiveVisible, 'aria-label': preferences.columnsLabel,
+    value: preferences.activeColumn,
+    onValueChange: value => window.workPaiWorkspacePins?.setActiveColumn(value),
+    className: 'workpai-sidebar-tabs',
+    options: [
+      { value: 'favorites', label: preferences.favoritesLabel },
+      { value: 'projects', label: preferences.projectsLabel },
+      { value: 'chats', label: preferences.chatsLabel },
+      ...(preferences.archiveVisible ? [{ value: 'archive', label: preferences.archiveLabel }] : []),
+    ],
+  });
+}
+function newTemporaryChat(shortcuts, startSession, t) {
+  const shortcut = shortcuts.find(row => row.id === 'session.new');
+  return react.createElement(_deepseek_ai_dsh_client_ui_primitives.Tooltip, {
+    label: t('actions.newSession'), shortcutKeys: shortcut?.keys, side: 'bottom', delayMs: 500, portal: true,
+  }, react.createElement('button', {
+    type: 'button', className: WorkspaceBrowser_module_css_default.iconButton,
+    'aria-label': t('actions.newSession'), 'aria-keyshortcuts': shortcut?.aria, onClick: () => startSession(),
+  }, react.createElement(_deepseek_ai_dsh_client_ui_primitives.IconNewChatOutlineRegular, { size: 16 })));
 }
 function readWorkspacePins() {
   return window.workPaiWorkspacePins?.getSnapshot() ?? emptyWorkspacePins;
@@ -360,7 +545,8 @@ export function withPinnedWorkspaceTree(source) {
     }
     factory = factory.replace(anchor, typeof replacement === 'function' ? replacement : () => replacement);
   }
-  factory = factory.replace('function SessionTree(', `${pinsBridge}\nfunction SessionTree(`);
+  glassTabsBundle ??= readFileSync(new URL('./glass-tabs.bundle.js', import.meta.url), 'utf8');
+  factory = factory.replace('function SessionTree(', () => `${glassTabsBundle}\n${pinsBridge}\nfunction SessionTree(`);
   // The upstream source map no longer matches this combined response.
   return (source.slice(0, start) + factory + source.slice(end)).replace(/^\/\/# sourceMappingURL=.*$/mu, '');
 }

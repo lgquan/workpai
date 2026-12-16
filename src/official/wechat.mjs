@@ -455,6 +455,35 @@ export async function createWechatBridge(ctx, { dataRoot, crypto, router, api = 
         return 'retry';
       }
     },
+    async sendFileFollowup(target, file, clientId, valid) {
+      if (target !== 'desktop' && target !== destination()) return 'expired';
+      const run = runner;
+      const recordFailure = async (stage, failure) => {
+        await diagnostics?.write('error', 'wechat.file-send-failed', { category: 'feature', outcome: 'failed', stage,
+          errorName: failure?.cause?.name ?? failure?.name,
+          errorCode: failure?.cause?.code ?? failure?.code,
+          httpStatus: failure?.cause?.httpStatus ?? failure?.httpStatus,
+        }).catch(() => {});
+        if (current(run)) error = reason.reply;
+        return 'retry';
+      };
+      if (!run || !current(run)) return recordFailure('runner', { code: 'wechat_runner_unavailable' });
+      if (!binding.followupContext) return recordFailure('context', { code: 'wechat_context_unavailable' });
+      let stage = 'prepare';
+      try {
+        const contextToken = await crypto.decrypt(binding.followupContext);
+        if (!current(run)) return recordFailure('preflight', { code: 'wechat_send_runner_changed' });
+        if (target !== 'desktop' && target !== destination()) {
+          return recordFailure('preflight', { code: 'wechat_send_destination_changed' });
+        }
+        if (!valid()) return recordFailure('preflight', { code: 'wechat_send_request_invalidated' });
+        await api.sendMedia(binding, { clientId, name: file.name, data: file.bytes, contextToken, signal: run.signal,
+          onStage: nextStage => { stage = nextStage; } });
+        return 'sent';
+      } catch (failure) {
+        return recordFailure(failure?.stage ?? stage, failure);
+      }
+    },
     async handle(request, pathname) {
       if (!pathname.startsWith(route)) return;
       if (request.method !== 'POST' || request.headers.get('x-workpai-wechat') !== '1'

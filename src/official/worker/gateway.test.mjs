@@ -11,6 +11,7 @@ async function fixture(t, reply, options = {}) {
   const requests = [];
   const usages = [];
   const telemetry = [];
+  const receipts = [];
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -45,9 +46,10 @@ async function fixture(t, reply, options = {}) {
     onReasoning: options.onReasoning,
     onReasoningRejection: options.onReasoningRejection,
     onRequest: sample => telemetry.push(sample),
+    onReceipt: receipt => receipts.push(receipt),
   });
   t.after(gateway.close);
-  return { origin, gateway, requests, usages, telemetry };
+  return { origin, gateway, requests, usages, telemetry, receipts };
 }
 
 test('a billing response reaches the worker without forwarding the provider error body', async t => {
@@ -126,7 +128,10 @@ test('exposes only provider-returned prices and exact token usage for both gatew
   assert.deepEqual(anthropic.usages, [{ inputTokens: 100, outputTokens: 20, cacheReadTokens: 30,
     cacheWriteTokens: 10, reasoningTokens: undefined, complete: true,
     reportedPrice: { amount: 0.003, currency: 'USD' } }]);
-  for (const { telemetry } of [openAi, anthropic]) {
+  for (const { telemetry, receipts } of [openAi, anthropic]) {
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].requestId, telemetry[0].requestId);
+    assert.equal(receipts[0].usage.inputTokens + receipts[0].usage.outputTokens, 120);
     assert.deepEqual(telemetry[0].context, { usedTokens: 100, breakdown: { systemTokens: 0, toolsTokens: 0, messageTokens: 100 } });
   }
   assert.deepEqual(providerReportedPrice({ cost: '0.25', currency: 'CNY' }), { amount: 0.25, currency: 'CNY' });
@@ -369,7 +374,7 @@ test('Chat preserves the initial environment and the full history prefix when SD
 });
 
 test('Chat retries only explicit system placement rejections and remembers the compatible format per gateway', async t => {
-  const { gateway, requests, usages, telemetry } = await fixture(t, (response, record) => {
+  const { gateway, requests, usages, telemetry, receipts } = await fixture(t, (response, record) => {
     const first = record.body.messages[0].content;
     if (first === 'Invalid' || first === 'Fixed') {
       const message = first === 'Invalid' ? 'Invalid tool message' : 'Only one system message is allowed at the beginning.';
@@ -387,6 +392,8 @@ test('Chat retries only explicit system placement rejections and remembers the c
   assert.equal(requests.length, 1);
   for (let i = 0; i < 2; i++) assert.equal((await request('Fixed')).status, 200);
   assert.equal(requests.length, 4);
+  assert.deepEqual(receipts.map(row => row.success), [false, false, true, true]);
+  assert.equal(new Set(receipts.map(row => row.requestId)).size, 4);
   assert.deepEqual(requests[1].body.messages, [{ role: 'system', content: 'Fixed' }, ...messages]);
   assert.deepEqual(requests[2].body.messages, [{ role: 'system', content: 'Fixed\n\nReminder' }, ...history]);
   assert.deepEqual(requests[3].body, requests[2].body);

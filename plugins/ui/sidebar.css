@@ -36,14 +36,6 @@
     & input::placeholder { color: var(--wh-muted); }
   }
 
-  & .workpai-workspace-section-toggle {
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--wh-muted);
-    border-radius: 9px;
-    &:hover { color: var(--dsw-alias-label-primary); }
-    & > span { width: 5px; height: 5px; transition: transform 160ms var(--wh-ease); }
-  }
   & [data-sidebar-list-area] [role='treeitem'] {
     border-radius: 11px;
     transition: background-color 100ms;
@@ -51,25 +43,128 @@
     &[aria-selected='true'] { background-color: var(--wh-selected); }
     &[aria-selected='true'] > [class$='_title'] { color: var(--wh-accent); font-weight: 500; }
     & [class*='_folderActive'] { color: var(--wh-accent); }
-    & [class$='_projectText'] > [class$='_title'] { font-size: 15px; font-weight: 500; }
+    & [class$='_projectText'] > [class$='_title'] { font-size: 13px; line-height: 18px; font-weight: 500; }
+    &:is([class$='_projectRow'], [class$='_sessionRow']) { height: 30px; }
+    &[data-row-key^='session:'] > [class$='_title'] { font-size: 13px; line-height: 18px; }
     /* The hover card shows last activity. Pending actions share the time cell. */
     &[data-row-key^='session:'] [class$='_timestamp'] { display: none; }
   }
-  & [data-sidebar-list-area] [role='treeitem'] [class$='_rowActions'] button,
-  & .workpai-chat-section-heading [class$='_iconButton'] {
+  & [data-sidebar-list-area] [role='treeitem'] [class$='_rowActions'] button {
     border-radius: 7px;
     color: var(--wh-muted);
     &:hover { color: var(--dsw-alias-label-primary); background: var(--wh-lens); }
   }
-  /* Pinned projects and top-level chats share a section. Only project children indent. */
+  /* Only conversations inside project folders indent. */
   & [class*='_groupSection'] [data-row-key^='session:'] > [class$='_title'] { margin-inline-start: 12px; }
-  & :is(#workpai-recent, #workpai-pinned-workspaces) [data-row-key^='session:']:not([class*='_groupSection'] *) {
+  & [data-sidebar-list-area] [role='treeitem'] + [role='treeitem'] { margin-block-start: 1px; }
+  & [data-sidebar-list-area] [role='tree'] [data-row-key^='session:']:not([class*='_groupSection'] *) {
     & > [class$='_title'] { order: -1; margin-inline-start: 0; }
     & > [class$='_slot'] {
       margin-inline-end: 6px;
       &:empty, &:has(> [data-slot='sidebar.session.row.leading']:only-child:empty) { display: none; }
     }
   }
+}
+
+/* Scoped equivalents of GlassTabs' md utilities. Keep the lens canvas free to expand. */
+.workpai-sidebar-tabs {
+  --track: rgb(0 0 0 / 5%);
+  --pill: white;
+  --label: #737373;
+  --selected: #171717;
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  margin: 4px 4px 8px;
+  border-radius: 999px;
+  background: var(--track);
+
+  /* Match the moving lens when the static highlight takes over. */
+  &, & [role='radio'], & [data-glass-highlight] {
+    corner-shape: round;
+  }
+
+  & [role='radio'] {
+    position: relative;
+    display: inline-flex;
+    flex: 1 1 0;
+    min-width: 0;
+    height: 32px;
+    align-items: center;
+    justify-content: center;
+    padding: 0 2px;
+    border: none;
+    border-radius: inherit;
+    background: transparent;
+    color: var(--label);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+    transition: color 200ms;
+    &:is(:hover, [aria-checked='true']) { color: var(--selected); }
+    &:focus-visible { outline: 2px solid #3291ff; }
+    & > span:not([data-glass-highlight]) { position: relative; z-index: 20; }
+  }
+  & [data-glass-highlight] { position: absolute; inset: 0; border-radius: inherit; background: var(--pill); }
+  &[data-glass-moving] [data-glass-highlight] { opacity: 0; }
+  &[data-glass-moving] [role='radio'] { transition: none; }
+  &[data-glass-traveling] [aria-checked='true'] { color: var(--label); }
+}
+body[data-ds-dark-theme] .workpai-sidebar-tabs {
+  --track: rgb(255 255 255 / 8%);
+  --pill: #404040;
+  --label: #a3a3a3;
+  --selected: white;
+}
+@container (width < 240px) {
+  .workpai-sidebar-tabs [role='radio'] { font-size: 12px; }
+}
+.workpai-archive-group {
+  & > summary {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    padding-inline: 8px;
+    & > svg { flex: none; }
+    & > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    color: var(--wh-muted);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    border-radius: 9px;
+    &:hover { background: var(--wh-hover); }
+  }
+  &:not([open]) > summary > svg { transform: rotate(-90deg); }
+  &[data-row-key='archive:ungrouped'] > [role='treeitem'] > [class$='_title'] { margin-inline-start: 19px; }
+  &[data-row-key='archive:chats'] {
+    margin-block-start: 8px;
+    & > summary {
+      height: 26px;
+      padding-inline: var(--dsh-sidebar-row-padding);
+      font-size: 14px;
+      line-height: 20px;
+      &:hover { color: var(--dsw-alias-label-primary); }
+      & > svg { order: 1; }
+    }
+    &[open] > summary { margin-block-end: 4px; }
+  }
+}
+[data-sidebar-list-area] [role='treeitem'][class*='_archived']:not([aria-selected='true']) > [class$='_title'] {
+  color: var(--wh-muted);
+}
+.workpai-sidebar-empty {
+  padding: 24px 10px;
+  text-align: center;
+  color: var(--wh-muted);
+  font-size: 13px;
 }
 
 .workpai-titlebar-toggle { border-radius: 9px; color: var(--wh-muted); }
@@ -120,7 +215,7 @@ body:has([data-sidebar-list-area] [data-row-key][class*='_menuOpen']) [role='men
 }
 
 @media (prefers-reduced-motion: reduce) {
-  [data-slot='sidebar'] :is(button, button svg, [role='treeitem'], [class*='_panelEntry'], .workpai-workspace-section-toggle > span),
+  [data-slot='sidebar'] :is(button, button svg, [role='treeitem'], [class*='_panelEntry']),
   .workpai-project-dialog *,
   [role='dialog']:is(.workpai-project-dialog, :has([class$='_renameInput'], .workpai-note-input)),
   [role='menu'][class*='_viewOptionsMenu'],

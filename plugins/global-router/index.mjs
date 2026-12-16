@@ -585,6 +585,16 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
 
   return {
     activeSessionId: () => readState().sessionId,
+    async *usageHistory(signal) {
+      const state = readState();
+      for (const { sessionId: id } of [state, ...state.history ?? []]) {
+        signal.throwIfAborted();
+        const live = ctx.sessions.get(id);
+        if (!live && !await ctx.sessionPersistence.stat(id)) continue;
+        const events = live ? live.snapshotEvents() : await readLog(ctx.sessionPersistence, id, signal);
+        yield { id, events };
+      }
+    },
     async previousReply(id, messageId, signal) {
       for await (const block of archivedBlocks(id, signal)) {
         const event = block.findLast(item => item.type === 'assistant/message' && !item.data.interrupted && item.data.message.id === messageId);

@@ -526,6 +526,31 @@
   }
 }
 
+/* Keep the native draft and controls mounted behind the read-only hint. */
+[data-slot='main.conversation'] [data-composer-seat][inert] {
+  user-select: none;
+  & [data-input-scroll] { visibility: hidden; }
+  & :is(.workpai-workspace-controls, [data-composer-dock]),
+  & [data-slot='conversation.input.model'] > div { opacity: .5; }
+  & [data-composer-card]::after {
+    content: var(--workpai-archive-hint);
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    display: grid;
+    place-content: center;
+    padding-inline: 52px;
+    border-radius: inherit;
+    background: color-mix(in srgb, var(--dsw-alias-bg-base) 65%, transparent);
+    color: var(--wh-muted);
+    font-size: 13px;
+    line-height: 18px;
+    text-align: center;
+    text-wrap: balance;
+    pointer-events: none;
+  }
+}
+
 /* The model and the permission group are independently positioned above the editor. */
 :root:not([data-screen-voice-native]) [data-slot='main.conversation'] [data-composer-card]:has(.workpai-workspace-controls)
   [data-slot='conversation.input.model'] > div {

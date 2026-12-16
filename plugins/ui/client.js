@@ -151,7 +151,10 @@ window.__ModuleLoader__.load({
       useUiLocale();
       const { Catalog, CatalogCard, CatalogSwitch, useCatalogView } = catalog;
       const view = useCatalogView();
-      const [skills, setSkills] = useState(null);
+      const [catalogSkills, setSkills] = useState(null);
+      const skills = catalogSkills?.map(skill => skill.marketplace && skill.id === 'liquid-glass'
+        ? { ...skill, description: uiText('使用 Liquid Glass UI 设计 React 液态玻璃界面，提供控件、菜单和弹窗的组件手册与布局指南。', skill.description) }
+        : skill);
       const [pending, setPending] = useState(null);
       const [error, setError] = useState('');
       const [detailId, setDetailId] = useState(null);
@@ -1445,7 +1448,7 @@ window.__ModuleLoader__.load({
           const project = useContext(DirectProjectContext);
           const branching = useRef(false);
           const messageId = props.node.data.closing?.finalNode.messageId;
-          const canBranch = Boolean(project && messageId && window.workPaiCreateChatBranch);
+          const canBranch = Boolean(project && !project.archived && messageId && window.workPaiCreateChatBranch);
           function useMessageAccess(method) {
             const allowed = props.useAccess(method);
             if (method === 'session/fork') return !taskChat && canBranch;
@@ -2071,7 +2074,7 @@ window.__ModuleLoader__.load({
                 if (name === 'conversation.session.header.corner') {
                   // The native sidebar belongs to the registered project session.
                   return h(Fragment, null,
-                    !project.standalone && h(Button, { type: 'button', size: 'sm', 'aria-expanded': project.assistantOpen,
+                    project.workspaceId && !project.standalone && !project.archived && h(Button, { type: 'button', size: 'sm', 'aria-expanded': project.assistantOpen,
                       'data-project-assistant-toggle': '', onClick: project.assistantOpen ? project.closeAssistant
                         : project.openAssistant }, uiText('项目助手', 'Project assistant')),
                     h(WorktreeReviewButton, { useProjection: props.useProjection }),
@@ -2280,7 +2283,7 @@ window.__ModuleLoader__.load({
       }, [reference]);
       useEffect(() => {
         const parent = sessions.binding(sessionId);
-        if (!parent || !reference) return;
+        if (!parent || !reference || assistant.archived) return;
         const input = conversation.input.for(parent.ctx);
         function transfer() {
           const { draft, draftRev } = input.state.getSnapshot();
@@ -2292,9 +2295,9 @@ window.__ModuleLoader__.load({
         }
         transfer();
         return input.state.subscribe(transfer);
-      }, [sessions, conversation, sessionId, reference]);
+      }, [sessions, conversation, sessionId, reference, assistant.archived]);
       useEffect(() => {
-        if (!reference) return;
+        if (!reference || assistant.archived) return;
         const trial = projectTrials.get(sessionId);
         if (!trial) return;
         projectTrials.delete(sessionId);
@@ -2306,7 +2309,7 @@ window.__ModuleLoader__.load({
           return;
         }
         input.focus();
-      }, [conversation, projectTrials, sessionId, reference]);
+      }, [conversation, projectTrials, sessionId, reference, assistant.archived]);
       if (error) return h('div', { className: 'workpai-worker-notice', role: 'alert' },
         error.message, h(Button, { onClick: retry }, uiText('重试', 'Retry')));
       if (!reference) return null;
@@ -2549,7 +2552,11 @@ window.__ModuleLoader__.load({
           const assistant = useSyncExternalStore(assistantPanel.subscribe, assistantPanel.getSnapshot);
           const pins = window.workPaiWorkspacePins ?? emptySource;
           const standalone = useSyncExternalStore(pins.subscribe, pins.getSnapshot)?.standaloneIds.has(workspaceId);
-          const assistantOpen = Boolean(workspaceId && !standalone && assistant);
+          const archived = workspaceList.archivedSessionIds.includes(id);
+          const assistantOpen = Boolean(workspaceId && !standalone && !archived && assistant);
+          useUiLocale();
+          const archiveHint = archived ? uiText('会话已归档，仅供查看。取消归档后可继续聊天。',
+            'This chat is archived. Unarchive it to continue.') : undefined;
           const openPane = assistantOpen;
           const collapseAssistant = useCallback(() => {
             closeAssistant();
@@ -2587,7 +2594,7 @@ window.__ModuleLoader__.load({
           const chat = data.claudeSession
             ? workerId ? h(DirectProjectConversation, { key: id, sessions: ctx.sessions, conversation: ctx.conversation,
               uiConversation: ctx.uiConversation, MainPanel: original, props, sessionId: id, workerId, projectTrials,
-              assistant: { standalone, assistantOpen, openAssistant, closeAssistant: collapseAssistant, workspaceId,
+              assistant: { standalone, archived, assistantOpen, openAssistant, closeAssistant: collapseAssistant, workspaceId,
                 workspaceTitle: standalone ? ctx.sessions.list.getSnapshot().byId[id]?.title : data.workspace?.title ?? workspace?.title } })
               : h('p', { role: 'alert', className: 'workpai-worker-notice' }, uiText('项目工作区当前不可用。', 'Project workspace unavailable.'))
             : h(original, id && !isGlobalChat(id) && !loaded ? {
@@ -2603,7 +2610,9 @@ window.__ModuleLoader__.load({
           return h('div', { ref: root, className: 'workpai-conversation-layout', 'data-workpai-conversation-layout': '',
             'data-worker-pane': openPane ? (drawer ? 'drawer' : 'split') : undefined,
             style: openPane && !drawer ? { '--workpai-worker-width': `${paneWidth}px` } : undefined },
-          h('div', { className: 'workpai-conversation-main', inert: openPane && drawer ? '' : undefined }, mainChat),
+          h('div', { className: 'workpai-conversation-main', inert: openPane && drawer ? '' : undefined,
+            style: archived ? { '--workpai-archive-hint': JSON.stringify(archiveHint) } : undefined,
+            'aria-description': archiveHint }, mainChat),
           openPane && !drawer && h('div', {
             className: 'workpai-worker-divider', role: 'separator', tabIndex: 0, 'aria-orientation': 'vertical',
             'aria-label': uiText('调整主会话与项目助手侧栏宽度', 'Resize chat and project assistant panes'),

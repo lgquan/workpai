@@ -5,7 +5,7 @@ import { startWorkerGateway } from './gateway.mjs';
 
 const storageIdPattern = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/u;
 
-export function createProjectMemoryRunner({ dataRoot, models, resolveModel, organizerModel = () => null, storage = 'memory/organizer' }) {
+export function createProjectMemoryRunner({ dataRoot, models, resolveModel, onReceipt, organizerModel = () => null, storage = 'memory/organizer' }) {
   const directory = resolve(dataRoot, storage);
 
   function storagePath(id) {
@@ -34,7 +34,7 @@ export function createProjectMemoryRunner({ dataRoot, models, resolveModel, orga
       const route = model.route;
       const { maxTokens: _routeMaxTokens, ...gatewayRoute } = route;
       const gateway = route.baseUrl && await startWorkerGateway({
-        ...gatewayRoute, acceptsImages: false, signal, captureNativeUsage: true,
+        ...gatewayRoute, acceptsImages: false, signal, onReceipt, captureNativeUsage: true,
         onUsage: usage => onUsage?.({ ...usage, modelProvider: route.provider, model: route.model }),
       });
       try {

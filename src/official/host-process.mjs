@@ -6,6 +6,7 @@ const cryptoOperations = new Map();
 const browserChecks = new Map();
 const host = createHost({
   dataRoot: process.argv[2],
+  systemPaths: JSON.parse(process.argv[3] || '{}'),
   notifyProject: text => process.send({ type: 'project-followup', text }),
   checkBrowser,
   controlBrowser: (control, signal, requestApproval) => checkBrowser({ control }, signal, requestApproval),

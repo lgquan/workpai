@@ -4,7 +4,7 @@
 
 WorkPai is a local-first AI workspace for software projects on Windows. Write and review code with WorkPai Worker, find past decisions with the project assistant, or talk to Marina, your personal assistant, by voice or through WeChat.
 
-**Source v0.2.0** · [Download latest Windows release](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js 24.9.0 or later for source builds · Requires your own API key
+**Source v0.2.1** · [Download latest Windows release](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js 24.9.0 or later for source builds · Requires your own API key
 
 ## Quick start
 
@@ -42,14 +42,18 @@ Create the provider and select the model in a project conversation. Your provide
 
 | What you want to do | Where to start |
 | --- | --- |
-| Start a temporary chat | Press **Ctrl+Alt+N** or use **+** next to **Temporary chats**. Each chat has its own working folder, permissions and memory. |
+| Organize the sidebar | Right-click a project or chat to add it to **Favorites**. Pin items independently in **Favorites**, **Projects** and **Chats**. |
+| Manage archived chats | Search or filter **Archive** to read past conversations. Unarchive one to continue, or select multiple chats for permanent deletion. |
+| Check daily usage | Hover over a day on the home screen for tokens and model requests. You can hide the 53-week heatmap in General settings. |
+| Get a file in WeChat | With WorkPai running and online, ask Marina to send a file from your PC to your linked WeChat account. The limit is 24 MiB per file. |
+| Start a temporary chat | Press **Ctrl+Alt+N** or select **Chats** and click the new chat button at the top right. Each chat has its own working folder, permissions and memory. New folders are grouped by creation year and month under `%USERPROFILE%\WorkPai\Chats\YYYY\MM\`. |
 | Write and review code | Choose a model for each conversation and set file permissions once per project. Ask WorkPai Worker to propose a change, implement it, and run tests. |
 | Find a past decision | Search **Memory** (记忆) within a conversation or across the project. The project assistant can also look up original messages and tasks. |
 | Track progress | Open **Tasks** (任务) to review progress, next steps, and supporting evidence. You and the Worker can both update the board. |
 | Use tools and reference material | Select **+** in the message box to choose a skill, an MCP connector, or a knowledge base authorized for the project. The skill marketplace installs skills bundled with the source. |
 | Delegate a task | Ask Marina to start or continue a task in a project or temporary chat and report back on the desktop or in WeChat. Specify a configured model if needed. Permission changes apply to the whole project. |
 | Find past conversations | Ask Marina to look up earlier messages by keyword and date or check the original wording of a memory. Scroll up to load older conversations. |
-| Talk to Marina | Click the sea otter in the upper left. Configure a voice service for calls, or link WeChat under **Settings → Bots** (设置 → 机器人). Messages from WeChat appear in the same Marina conversation on your desktop. |
+| Talk to Marina | Click the otter on the home screen or at the top left. Configure a voice service for calls, or link WeChat under **Settings → Bots** (设置 → 机器人). Messages from WeChat appear in the same Marina conversation on your desktop. |
 
 ## Data and licensing
 

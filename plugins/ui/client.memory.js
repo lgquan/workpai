@@ -499,7 +499,7 @@ window.__ModuleLoader__.load({
           h(Button, { variant: 'outline', disabled: busy, onClick: () => void change('retry') }, uiText('重试', 'Retry'))),
         !status?.failed && (organizing || status?.retryAt || status?.enabled === false) && h('p', { role: 'status' },
           organizing ? uiText('正在整理 Marina 记忆…', 'Organizing Marina’s memories…') : status.retryAt ? uiText('等待重试…', 'Waiting to retry…') : uiText('自动整理已关闭', 'Auto-summarization is off')),
-        status?.enabled && status.projectContext && h('p', null, uiText('当前聊天引用了项目资料。引用后的对话保留在聊天历史中。', 'This chat references project data. Subsequent messages are kept in chat history.')),
+
         page && !page.summaries.length && h('p', { role: 'status' }, search ? uiText('没有匹配的记忆。', 'No matching memories.') : uiText('还没有 Marina 记忆。', 'Marina has no memories yet.')),
         h('ol', { className: 'workpai-memory-timeline' }, ...(page?.summaries ?? []).map(item => h('li', {
           key: item.id, className: 'workpai-memory-timeline-entry',

@@ -185,14 +185,14 @@ test('cross-project lookup and reviews use saved shared memory from every regist
   assert.equal(memory.globalReferencesCurrent(results.filter(row => row.id === decision.id)), false);
 
   archived.push('first');
-  assert.deepEqual(await memory.searchGlobal({ query: '验收', workspaceId: 'project' }), []);
+  assert.ok((await memory.searchGlobal({ query: '验收', workspaceId: 'project' })).some(row => row.id === previous.id));
   archived.pop();
   histories.get('first').shift();
   memory.invalidate('first');
   assert.deepEqual(await memory.searchGlobal({ query: '验收', workspaceId: 'project' }), []);
 });
 
-test('a pending global read drops its result when a source is archived', async t => {
+test('a pending global read preserves its result when a source is archived', async t => {
   let gate;
   const { start, append, archived } = await fixture(t, {
     async beforeRead() {
@@ -209,9 +209,15 @@ test('a pending global read drops its result when a source is archived', async t
   const pending = memory.searchGlobal({ query: '验收' });
   await gate.started.promise;
   archived.push('first');
-  memory.reconcileWorkspaces();
   gate.finished.resolve();
-  assert.deepEqual(await pending, []);
+  assert.equal((await pending).length, 1);
+
+  gate = { started: Promise.withResolvers(), finished: Promise.withResolvers() };
+  const removed = memory.searchGlobal({ query: '验收' });
+  await gate.started.promise;
+  memory.forgetConversation('first');
+  gate.finished.resolve();
+  assert.deepEqual(await removed, []);
 });
 
 test('formerly granted records keep their recorded source verification after the menu is retired', async t => {
@@ -491,8 +497,8 @@ test('a retry discards invalid citations and respects a manual correction, cance
   assert.deepEqual(memory.decisions('project').map(item => item.body), ['仍用 390px']);
   archived.push('related');
   memory.reconcileWorkspaces();
-  assert.deepEqual(memory.segments('project'), []);
-  assert.deepEqual((await memory.lookup('project', '360px')).segments, []);
+  assert.equal(memory.segments('project')[0].id, segment.id);
+  assert.equal((await memory.lookup('project', '360px')).segments[0].id, segment.id);
   memory.forgetConversation('related');
   archived.pop();
   assert.deepEqual(memory.segments('project'), []);
@@ -547,6 +553,6 @@ test('project facets survive restart and old summaries remain discoverable with 
   assert.equal(calls.length, 3);
   assert.ok(await memory.verifyGlobalReferences(rows.map(row => row.reference)));
   archived.push('first');
-  assert.deepEqual(memory.discoveryRecords('project', visible, 'WeHive'), []);
-  assert.equal(memory.globalReferencesCurrent(rows.map(row => row.reference)), false);
+  assert.ok(memory.discoveryRecords('project', visible, 'WeHive').some(row => row.record.project));
+  assert.ok(memory.globalReferencesCurrent(rows.map(row => row.reference)));
 });

@@ -330,7 +330,7 @@ body:has([data-shortcut-modal='settings']) [role='dialog']:has(.workpai-avatar-d
 /* Section surfaces */
 [data-shortcut-modal='settings'][role='dialog'] {
   & :is(.workpai-profile-identity, .workpai-memory-settings-field, .workpai-memory-settings-presets,
-        .workpai-wechat-heading, .workpai-wechat-card, .workpai-wechat-qr, .workpai-session-archive-group,
+        .workpai-wechat-heading, .workpai-wechat-card, .workpai-wechat-qr,
         .workpai-diagnostics-settings fieldset, .workpai-feedback dl, .dsc-settings-body,
         .workpai-provider-order-row, [class$='_addCard'], [class$='_setupCard']) {
     border: 0;
@@ -348,7 +348,7 @@ body:has([data-shortcut-modal='settings']) [role='dialog']:has(.workpai-avatar-d
   }
   & :is(.workpai-memory-settings-field label, .workpai-memory-settings-presets h3,
          .workpai-memory-settings-switch strong, .dsc-settings-label, .workpai-diagnostics-settings legend,
-         .workpai-session-archive-group summary, [class$='_rowName'], [class$='_fieldLabel']) {
+         [class$='_rowName'], [class$='_fieldLabel']) {
     font-size: 15px;
     font-weight: 400;
   }
@@ -412,15 +412,6 @@ body:has([data-shortcut-modal='settings']) [role='dialog']:has(.workpai-avatar-d
   & .workpai-wechat-row { padding: 17px 20px; }
   & .workpai-wechat-unbind button { color: var(--dsw-alias-state-error-primary); }
   & .workpai-wechat-row > div { min-width: 0; }
-  & .workpai-session-archive h2 { padding-bottom: var(--section-gap); }
-  & .workpai-session-archive-search { background: var(--wh-card); border-radius: 10px; }
-  & .workpai-session-archive-group summary { padding: 14px 16px; }
-  & .workpai-session-archive-notice + .workpai-session-archive-empty {
-    text-align: center;
-    padding: 48px 10px;
-    color: var(--wh-muted);
-  }
-  & .workpai-session-archive-danger { background: #c92e32; color: white; }
   & .workpai-diagnostics-intro h2 { padding-bottom: 6px; }
   & .workpai-diagnostics-settings fieldset { gap: 14px; }
   & .workpai-diagnostics-settings legend { float: left; padding: 0; }

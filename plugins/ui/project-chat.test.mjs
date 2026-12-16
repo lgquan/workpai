@@ -194,6 +194,40 @@ test('only the last successful project bubble folds its own steps after steering
   assert.equal(members(failed)[1].props.useChatNodeProcess(), process);
 });
 
+test('Marina task notifications align with the reply column when collapsed and expanded',
+  { skip: process.env.WORKPAI_TEST_EDGE !== '1', timeout: 15_000 }, async t => {
+    const browser = await chromium.launch({ channel: 'msedge' });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent(`<main data-workpai-main-chat data-workpai-global-bubbles>
+      <div data-conversation-scroll><div data-chat-flow><div data-slot="conversation.chat.flow">
+        <div data-chat-flow-kind="turn-trigger"><div data-slot="conversation.chat.node">
+          <section data-turn-trigger><button>收到任务消息</button>
+            <div hidden style="overflow-wrap:anywhere">${'report'.repeat(70)}</div>
+          </section>
+        </div></div>
+        <div class="workpai-router-turn"><div class="workpai-router-bubble">
+          <div data-chat-flow-kind="assistant-step"><div data-slot="conversation.chat.node">
+            <div>${'Marina reply '.repeat(30)}</div>
+          </div></div>
+        </div></div>
+      </div></div></div>
+    </main>`);
+    await page.addStyleTag({ content: readFileSync(new URL('./chat.css', import.meta.url), 'utf8') });
+    const edges = locator => locator.evaluate(el => {
+      const { left, right } = el.getBoundingClientRect();
+      return [left, right];
+    });
+    const card = page.locator('[data-turn-trigger]');
+    for (const width of [720, 360]) {
+      await page.setViewportSize({ width, height: 800 });
+      for (const expanded of [false, true]) {
+        await card.locator('div').evaluate((el, open) => { el.hidden = !open; }, expanded);
+        assert.deepEqual(await edges(card), await edges(page.locator('.workpai-router-bubble')));
+      }
+    }
+  });
+
 test('a Worker avatar appears only when its bubble has visible content',
   { skip: process.env.WORKPAI_TEST_EDGE !== '1', timeout: 15_000 }, async t => {
     const browser = await chromium.launch({ channel: 'msedge' });

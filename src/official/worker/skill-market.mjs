@@ -28,12 +28,22 @@ const upstreamCategories = new Map([
   ['productivity', '协作与写作'], ['in-progress', '开发中'], ['misc', '专项工具'],
 ]);
 const mattCategory = (id, group) => upstreamCategories.get(group) ?? engineeringCategories.get(id) ?? '协作与写作';
-const mattSkills = new Map(mattCatalog.skills.map(({ id, group, description }) => [id, {
-  id, name: id, group, description, category: mattCategory(id, group), marketplace: true,
+const mattBundle = { ...mattCatalog, archive: 'matt-pocock.zip' };
+const catalogSkills = new Map(mattCatalog.skills.map(({ id, group, description }) => [id, {
+  id, name: id, group, description, category: mattCategory(id, group), marketplace: true, bundle: mattBundle,
 }]));
-export const marketEntries = [...mattSkills.values()].map(({ group, ...skill }) => skill);
+catalogSkills.set('liquid-glass', {
+  id: 'liquid-glass', name: 'liquid-glass', category: '开发与架构', marketplace: true,
+  description: 'Build React interfaces with Liquid Glass UI. Includes a component reference and layout guide for glass controls, menus and dialogs.',
+  bundle: {
+    repository: 'bilalgursen/liquid-glass', archive: 'liquid-glass.zip',
+    revision: 'eb79ea775ff7f099145a2731c4468dc756337fbf',
+    sha256: '392f2610c520241862570b1fec0a3a7b4a12b5d8f8f61b89fc7935cc9fd3bdea',
+  },
+});
+export const marketEntries = [...catalogSkills.values()].map(({ group, bundle, ...skill }) => skill);
 
-async function mattSource(folder) {
+async function catalogSource(folder) {
   if (!(await lstat(folder).catch(error => { if (error.code !== 'ENOENT') throw error; }))?.isDirectory()) return;
   return readFile(join(folder, '.workpai-source.json'), 'utf8').then(JSON.parse).catch(() => undefined);
 }
@@ -43,25 +53,25 @@ export async function installedSkillInfo(configDir, id) {
   if (!path) return undefined;
   if (id === marketSkill.id) return marketSkill;
   const { name, description } = parseSkillMarkdown(await readSkillMarkdown(path));
-  const source = await mattSource(dirname(path));
-  const preset = mattSkills.get(id);
-  const marketplace = source?.repository === mattCatalog.repository && preset?.group === source.group && Boolean(preset);
+  const source = await catalogSource(dirname(path));
+  const preset = catalogSkills.get(id);
+  const marketplace = Boolean(preset && source?.repository === preset.bundle.repository && source.group === preset.group);
   return { id, name: name || id, category: marketplace ? preset.category : '本地技能',
     description: description ?? '', marketplace };
 }
 
 export async function installCatalogSkill(configDir, id) {
-  const skill = mattSkills.get(id);
+  const skill = catalogSkills.get(id);
   if (!skill) throw new WorkerError('该技能尚未安装。', 404);
-  const revision = mattCatalog.revision;
+  const { repository, revision, archive: filename, sha256 } = skill.bundle;
   const folder = join(configDir, 'skills', id);
-  const source = await mattSource(folder);
+  const source = await catalogSource(folder);
   let files;
   try {
-    const archive = await readFile(new URL('matt-pocock.zip', marketAssets));
-    if (digest(archive) !== mattCatalog.sha256) throw new Error('Archive checksum mismatch');
-    const root = 'skills-' + revision + '/';
-    const prefix = root + 'skills/' + skill.group + '/' + id + '/';
+    const archive = await readFile(new URL(filename, marketAssets));
+    if (digest(archive) !== sha256) throw new Error('Archive checksum mismatch');
+    const root = repository.split('/')[1] + '-' + revision + '/';
+    const prefix = root + 'skills/' + (skill.group ? skill.group + '/' : '') + id + '/';
     const contents = unzipSync(archive, { filter: file => !file.name.endsWith('/') &&
       (file.name.startsWith(prefix) || file.name === root + 'LICENSE') });
     if (!contents[prefix + 'SKILL.md'] || !contents[root + 'LICENSE']) throw new Error('Package missing');
@@ -69,12 +79,12 @@ export async function installCatalogSkill(configDir, id) {
   } catch {
     throw new WorkerError('应用内置的技能包缺失或损坏。', 500);
   }
-  if (source?.repository === mattCatalog.repository && source.revision === revision && source.group === skill.group) {
+  if (source?.repository === repository && source.revision === revision && source.group === skill.group) {
     // Older installations can leave supporting files after uninstall.
     await restorePackageFiles(configDir, id, files);
     return;
   }
-  const provenance = Buffer.from(JSON.stringify({ repository: mattCatalog.repository, revision, group: skill.group }));
+  const provenance = Buffer.from(JSON.stringify({ repository, revision, group: skill.group }));
   await installPersonalSkill(configDir, { id, files: [...files, ['.workpai-source.json', provenance]] });
 }
 

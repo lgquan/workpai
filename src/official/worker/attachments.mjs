@@ -3,8 +3,9 @@ import { unzipSync } from 'fflate';
 import { extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { maxFileBytes } from '../attachment-constraints.mjs';
 
-export const maxFileBytes = 24 * 1024 * 1024;
+export { maxFileBytes };
 const maxArchiveBytes = 96 * 1024 * 1024;
 const maxTextLength = 400_000;
 const chunkLength = 12_000;

@@ -17,13 +17,10 @@ async function fixture(t, { followed } = {}) {
   workspaces[0].sessionIds.push('archived', 'child', 'foreign', 'hidden');
   const rows = workspaces.flatMap(workspace => workspace.sessionIds.map(sessionId => ({ sessionId,
     cwd: sessionId === 'foreign' ? root : workspace.path, origin: sessionId === 'child' ? 'subagent' : undefined,
-    projections: { values: { title: sessionId.endsWith('-chat') ? '官网' : '不可见' } }, updatedAt: 1780000000000,
+    projections: { values: { title: sessionId.endsWith('-chat') ? '官网' : sessionId === 'archived' ? '已归档' : '不可见' } }, updatedAt: 1780000000000,
   })));
   const get = id => workspaces.find(item => item.id === id);
-  const excluded = new Set(['archived', 'hidden']);
-  const accessibleConversationIds = id => get(id).sessionIds.filter(key => !excluded.has(key));
-  const ledger = createProjectTasks(root, { accessibleConversationIds, authorizeSession: async () => true,
-    workspaceFor: id => workspaces.find(w => w.sessionIds.includes(id)) });
+  const archived = ['archived'];
   const listeners = new Map();
   const ctx = {
     storageDomain: { open: async () => ({ table: name => {
@@ -32,7 +29,7 @@ async function fixture(t, { followed } = {}) {
       return { get: () => [{ workspaceId: id, directory: path, conversationId: sessionIds[0],
         origin: globalRouterId, destination: 'desktop', runId: 'pending' }], async put() {} };
     } }) },
-    workspaceRegistry: { list: () => workspaces, get },
+    workspaceRegistry: { list: () => workspaces, get, archivedSessionIds: archived },
     sessionController: { list: async () => ({ items: rows }) },
     on(name, handler) { listeners.set(name, handler); return () => listeners.delete(name); },
     agents: { get: () => undefined }, logger: { warn() {} },
@@ -42,18 +39,21 @@ async function fixture(t, { followed } = {}) {
   const isStandalone = workspace => workspace?.temporary === true;
   const projects = createWorkspaceMemory(root, {
     isStandalone,
-    workspaceRegistry: { ...ctx.workspaceRegistry, archivedSessionIds: excluded },
+    workspaceRegistry: ctx.workspaceRegistry,
     sessionQuery: { async observeSession(id) {
       return { header: rows.find(row => row.sessionId === id), events: [], [Symbol.dispose]() {} };
     } },
     tokenize: searchTokens, isProjectSession: () => true,
     readHistory(id) { return { entries: histories.get(id) ?? [], complete: true }; },
   });
+  projects.setShared('a', 'hidden', false);
+  const ledger = createProjectTasks(root, { accessibleConversationIds: projects.accessibleConversationIds,
+    authorizeSession: async () => true, workspaceFor: projects.workspaceFor });
   const services = {
     isStandalone, pendingProjectRuns: () => [],
     ...(followed && { followups: {}, projectRun: () => ({ status: 'running', phase: 'model' }) }),
     readLedger: ledger.readForAssistant, sessionTasks: ledger.sessionTasks,
-    projectActivity: path => path === get('a')?.path ? ['archived', 'child', 'foreign', 'hidden', 'a-chat'].map(conversationId => ({
+    projectActivity: path => path === get('a')?.path ? ['child', 'foreign', 'hidden', 'a-chat'].map(conversationId => ({
       conversationId, title: conversationId === 'a-chat' ? '检查移动端' : '不可见', status: 'running', phase: 'question',
       updatedAt: '2026-12-15T04:00:00Z',
     })) : [],
@@ -95,11 +95,11 @@ async function fixture(t, { followed } = {}) {
     assert.ok(isJsonValue(result));
     return result;
   }
-  return { root, find, temporary, projects, histories, run, locate, ledger, services, workspaces, rows, excluded, ctx, memory, listeners, router };
+  return { root, find, temporary, projects, histories, run, locate, ledger, services, workspaces, rows, archived, ctx, memory, listeners, router };
 }
 
 test('temporary lists, older search and pending work use separate scopes and bounded evidence', async t => {
-  const { temporary, find, projects, services, workspaces, rows, histories, run, locate, excluded } = await fixture(t);
+  const { temporary, find, projects, services, workspaces, rows, histories, run, locate, archived } = await fixture(t);
   const old = new Date(Date.now() - 45 * 86400000);
   for (let index = 0; index < 50; index++) {
     const id = 'temp-' + index;
@@ -140,7 +140,9 @@ test('temporary lists, older search and pending work use separate scopes and bou
   const progress = (await run({ workspaceId: match.workspaceId })).projects[0];
   assert.equal(progress.temporary, true);
   assert.equal(progress.board, undefined);
-  excluded.add('chat-49');
+  archived.push('chat-49');
+  assert.equal((await locate(match.link)).status, 200);
+  projects.setShared(match.workspaceId, 'chat-49', false);
   assert.equal((await locate(match.link)).status, 409);
 });
 
@@ -216,7 +218,7 @@ test('a temporary chat can be found through an older summary with verified sourc
 });
 
 test('Marina reads live activity and current task evidence, disambiguates same-name chats and rechecks links', async t => {
-  const { run, locate, ledger, rows, excluded, memory, listeners, router } = await fixture(t);
+  const { run, locate, ledger, rows, archived, projects, memory, listeners, router } = await fixture(t);
   await ledger.command('a-chat', { action: 'createTask', requestId: 'a', fields: { title: '发布', status: 'blocked', blocker: '缺少域名' } });
   await ledger.command('b-chat', { action: 'configure', enabled: true });
   const { task } = await ledger.command('b-chat', { action: 'createTask', requestId: 'b',
@@ -253,7 +255,10 @@ test('Marina reads live activity and current task evidence, disambiguates same-n
   assert.equal((await stream.next()).value, 'ok');
   rows.find(row => row.sessionId === 'b-chat').cwd = 'unregistered';
   assert.equal((await locate(links[1])).status, 404);
-  excluded.add('a-chat');
+  archived.push('a-chat');
+  assert.equal((await locate(links[0])).status, 200);
+  assert.equal((await run({ workspaceId: 'a' })).projects[0].board.blocked[0].actor, 'user');
+  projects.setShared('a', 'a-chat', false);
   assert.equal((await locate(links[0])).status, 409);
   assert.equal(router.acceptsInput(globalRouterId), false);
 });
@@ -314,7 +319,7 @@ test('Marina searches bounded original pages on demand and rejects stale or out-
   await assert.rejects(find({ originals: true }));
   await assert.rejects(find({ query: 'hello', originals: true }, AbortSignal.abort()), { name: 'AbortError' });
   const message = { id: 'first', type: 'user', at: '2026-12-01T02:00:00Z', text: '旧消息里的雪松计划' };
-  for (const id of ['child', 'foreign', 'archived', 'hidden']) histories.set(id, [message]);
+  for (const id of ['child', 'foreign', 'hidden']) histories.set(id, [message]);
   histories.set('a-chat', [{ ...message, partial: true }, { ...message, inherited: true }, { ...message, type: 'tool' }]);
   for (let i = 0; i < 10; i++) {
     const sessionId = 'more-' + i;
@@ -345,7 +350,7 @@ test('Marina searches bounded original pages on demand and rejects stale or out-
 });
 
 test('project aliases point to a workspace while old decisions identify the exact conversation', async t => {
-  const { root, find, projects, histories, locate, memory, excluded, workspaces, rows } = await fixture(t);
+  const { root, find, projects, histories, locate, memory, archived, workspaces, rows } = await fixture(t);
   const workspace = workspaces[1];
   workspace.sessionIds.push('second');
   rows.push({ sessionId: 'second', cwd: workspace.path, projections: { values: { title: '官网' } } });
@@ -372,6 +377,8 @@ test('project aliases point to a workspace while old decisions identify the exac
   assert.equal(results.matches[0].evidence.kind, 'decision');
   assert.match(results.matches[1].summary, /下载链接/u);
   assert.ok(memory.projectUses(globalRouterId).some(row => row.kind === 'decision'));
-  excluded.add('b-chat');
+  archived.push('b-chat');
+  assert.equal((await locate(results.matches[0].link)).status, 200);
+  projects.setShared('b', 'b-chat', false);
   assert.equal((await locate(results.matches[0].link)).status, 409);
 });

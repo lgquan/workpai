@@ -69,8 +69,7 @@ export function createProjectRouter(ctx, workers, resolveModel, {
   }
 
   function availableConversations(workspace) {
-    const archived = new Set(workspaceRegistry.archivedSessionIds);
-    return new Set(workspace.sessionIds.filter(id => !archived.has(id)));
+    return new Set(workspace.sessionIds);
   }
 
   async function readEvents(id, observation, signal) {

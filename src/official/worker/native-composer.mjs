@@ -2,6 +2,7 @@ export const workerSessionPrefix = 'workpai-worker-';
 export const projectClaudeSessionPrefix = 'workpai-claude-';
 
 const isWorker = value => `typeof ${value}===\`string\`&&(${value}.startsWith(${JSON.stringify(workerSessionPrefix)})||${value}.startsWith(${JSON.stringify(projectClaudeSessionPrefix)}))`;
+const isMarina = value => `typeof ${value}===\`string\`&&${value}.startsWith(${JSON.stringify('session-workpai-global-router')})`;
 
 // Adapt the pinned DSH client for worker conversation presentation and controls.
 const adaptations = {
@@ -11,6 +12,12 @@ const adaptations = {
       'kind:`answered-user-question`,target:`chat`,match:event=>{if(event.data?.meta?.workPaiQuestionInProcess===true)return null;'],
   ],
   '@deepseek-ai/dsh-client-ui-conversation/client.js': [
+    // The projected Claude conversation and its registered sidebar owner have different IDs.
+    ['const composerSeat=',
+      'const archivedChat=workspaces.archivedSessionIds.includes(props.projectSessionId??sessionId);const composerSeat='],
+    ['"data-composer-seat":``,', '"data-composer-seat":``,inert:archivedChat?``:undefined,"aria-disabled":archivedChat||undefined,'],
+    ['variant===`composer`&&input!==void 0&&sessionId!==void 0?renderSlot(`conversation.composer.dock`,{}):null,activity?null:(0,react_jsx_runtime.jsx)(ContextMeter,{useProjection,t})',
+      `variant===\`composer\`&&input!==void 0&&sessionId!==void 0&&!(${isMarina('sessionId')})?renderSlot(\`conversation.composer.dock\`,{}):null,activity||(${isMarina('sessionId')})?null:(0,react_jsx_runtime.jsx)(ContextMeter,{useProjection,t})`],
     ['const onToggleCommandMenu=()=>{', 'const onToggleCommandMenu=event=>{'],
     ['toggleCommandMenu?.(keyboard.caretSpan())', 'toggleCommandMenu?.(keyboard.caretSpan(),event.currentTarget)'],
     ['void 0:selection=>{shell.dismissPopup();const snapshot=shell.snapshot;',

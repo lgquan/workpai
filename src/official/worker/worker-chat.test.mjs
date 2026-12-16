@@ -40,7 +40,7 @@ async function workerFixture(t, run, { resolveModel = () => selectedModel, ...de
   ]);
   const options = {
     dataRoot: join(root, 'data'), run,
-    workspaceRegistry: { list: () => [...workspaces.values()], get: id => workspaces.get(id) },
+    workspaceRegistry: { list: () => [...workspaces.values()], get: id => workspaces.get(id), archivedSessionIds: [] },
     models: { list: async () => [selectedModel], select: async selection => selection, resolve: async selection => selection },
     async readTranscript({ workspace: observedWorkspace, sessionId }) {
       assert.equal(observedWorkspace, workspace);
@@ -56,6 +56,7 @@ async function workerFixture(t, run, { resolveModel = () => selectedModel, ...de
   });
   return {
     get service() { return service; }, workspace, workspaces, history, modelResolutions, dataRoot: options.dataRoot,
+    archivedSessionIds: options.workspaceRegistry.archivedSessionIds,
     async restart(rewriteState) {
       await service.close();
       if (rewriteState) await inspectWorkerState(options.dataRoot, rewriteState);
@@ -466,6 +467,9 @@ test('chat branches snapshot history through the selected reply, including inher
   assert.equal(memory.entries[1].id, firstReply.id);
   await assert.rejects(snapshot(entries[0].id), { status: 404 });
   await assert.rejects(snapshot('assistant:unrelated'), { status: 404 });
+  fixture.archivedSessionIds.push(conversationId);
+  assert.deepEqual(await service.readProjectMemoryHistory(conversationId, workspace, t.signal), memory);
+  await assert.rejects(snapshot(), { status: 409 });
 });
 
 test('reopening a project keeps reused native message IDs distinct for chat, memory and branches', async t => {

@@ -101,8 +101,8 @@ export function openGlobalMemoryStore(dataRoot, tokenize) {
       return db.prepare(`SELECT workspace_id AS workspaceId, kind, record_id AS id, revision, grant_id AS grantId
         FROM project_context_uses WHERE session_id = ?`).all(id);
     },
-    projectCut(id) {
-      return db.prepare('SELECT min(seq) AS seq FROM project_context_uses WHERE session_id = ?').get(id).seq ?? undefined;
+    hasProjectUses(id) {
+      return Boolean(db.prepare('SELECT 1 FROM project_context_uses WHERE session_id = ? LIMIT 1').get(id));
     },
     recordProjectUses(id, seq, records) {
       const insert = db.prepare('INSERT OR IGNORE INTO project_context_uses VALUES (?, ?, ?, ?, ?, ?, ?)');

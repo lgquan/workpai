@@ -200,8 +200,9 @@ test('workspace memory keeps stable source references and version history under 
   assert.deepEqual((await (await request('history', { sessionId: 'tree', id: disposable.id })).json()).versions, []);
 
   archived.push('tree');
-  assert.equal(memory.search('work', '390px').length, 0);
-  assert.equal(await memory.readOriginal('work', newer), undefined);
+  assert.equal(memory.search('work', '390px').length, 1);
+  assert.match((await memory.readOriginal('work', newer)).text, /390px/u);
+  assert.equal((await request('locate', { sessionId: 'tree', source: newer })).status, 200);
   archived.pop();
   assert.equal(memory.search('work', '390px').length, 1);
   workspaces.get('work').sessionIds = ['main'];

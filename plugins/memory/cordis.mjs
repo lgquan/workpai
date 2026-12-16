@@ -63,7 +63,6 @@ export function apply(ctx, { dataRoot, tokenize, isProjectSession, readHistory, 
   try { memory.reconcileWorkspaces(); }
   catch (error) { logger.warn('Could not reconcile workspace memory at startup: %s', error.message); }
   ctx.inject(['workPaiDesktopReady'], memory.startOrganizing);
-  ctx.on('workspace/session-archived', memory.reconcileWorkspaces);
   ctx.on('workpai/workspaces-changed', memory.reconcileWorkspaces);
   ctx.on('workpai/session-deleted', id => {
     memory.forgetConversation(id);

@@ -628,6 +628,10 @@ async function start() {
     if (officeRuntime && existsSync(join(officeRuntime, 'runtime.json'))) process.env.DSH_PRIMARY_RUNTIME = officeRuntime;
     const checkBrowser = createBrowserPreview();
     const captureFrame = process.platform === 'win32' && createWindowFrameCapture(BrowserWindow, session);
+    const systemPaths = {};
+    for (const name of ['desktop', 'downloads', 'documents', 'pictures', 'videos', 'music']) {
+      try { systemPaths[name] = app.getPath(name); } catch { /* Unsupported system folders remain unavailable. */ }
+    }
     host = startHostProcess(dataRoot, credentialCrypto, bundledNode, (request, signal, confirmAction) => {
       if (request.windowScreenshot && captureFrame) {
         return captureOpenWindow(options => desktopCapturer.getSources(options), captureFrame,
@@ -641,7 +645,7 @@ async function start() {
       const notice = new Notification({ title: 'WorkPai · Marina', body: text.slice(0, 240) });
       notice.on('click', showWindow);
       notice.show();
-    });
+    }, systemPaths);
     const keyFile = join(app.getAppPath(), 'update-public.pem');
     const key = app.isPackaged && existsSync(keyFile) ? await readFile(keyFile, 'utf8') : undefined;
     const entry = app.isPackaged && JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'));

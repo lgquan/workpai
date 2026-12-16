@@ -31,6 +31,8 @@ test('worker composer adapts both modules in the pinned DSH combined bundle', as
   assert.match(patched, /onWorkspaceKeyDown,hint,showPlaceholder:!workerComposer/u);
   assert.match(patched, /"data-composer-empty":empty&&!claimActive/u);
   assert.match(patched, /worker \? 'workPaiWorkerContext' : 'contextPressure'/u);
+  assert.match(patched, /sessionId!==void 0&&!\(typeof sessionId===`string`&&sessionId\.startsWith\("session-workpai-global-router"\)\)\?renderSlot/u);
+  assert.match(patched, /activity\|\|\(typeof sessionId===`string`&&sessionId\.startsWith\("session-workpai-global-router"\)\)\?null:\(0,react_jsx_runtime\.jsx\)\(ContextMeter/u);
   assert.doesNotThrow(() => new Script(patched));
   assert.throws(() => adapt('unrecognized DSH bundle'), /did not match/u);
 });
@@ -379,6 +381,17 @@ test('project composer admits session-scoped image receipts and keeps them avail
     assert.equal((await upload(sessionId, { 'sec-fetch-site': 'cross-site' })).status, 403);
     assert.equal((await (await upload('workpai-claude-unknown')).json()).ok, false);
     archivedSessionIds.push(scope.conversationId);
+    await assert.rejects(worker.prepare({ ...scope, direct: true }), /恢复归档会话/u);
+    const preview = await worker.prepare({ ...scope, direct: true, preview: true });
+    assert.equal(preview.sessionId, sessionId);
+    const located = await worker.prepare({ ...scope, direct: true, preview: true, messageId: 'user:archived' });
+    assert.equal(located.sessionId, sessionId);
+    assert.throws(() => worker.verifyVoice(sessionId), /恢复归档会话/u);
+    const blocked = await worker.handleRequest(rpc('session/prompt', {
+      request: { sessionId, requestId, mode: 'queue', content: [{ type: 'text', text: 'blocked' }] },
+    }));
+    assert.match((await blocked.json()).result.error.message, /恢复归档会话/u);
+    assert.equal(submitted, undefined);
     assert.equal((await (await upload(sessionId)).json()).ok, false);
     archivedSessionIds.pop();
 

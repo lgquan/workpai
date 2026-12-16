@@ -20,12 +20,17 @@ function conversation(id) {
       append('turn/start', { turn: ++number });
       append('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text }, { type: 'file', attachment: { name: 'private-file' } }] });
       append('user/message', { source: { kind: 'injected' }, content: [{ type: 'text', text: 'synthetic' }] });
+      append('assistant/message', { message: { content: [{ type: 'reasoning', text: 'private-reasoning' },
+        { type: 'tool-call', name: 'private-tool-call' }] } });
+    },
+    end(kind = 'completed') {
       append('tool/result', { data: 'private-tool-output' });
-      append('assistant/message', { message: { content: [{ type: 'text', text: '小蜜答复' }] } });
+      append('assistant/message', { message: { content: [{ type: 'text', text: 'Marina 已查到结果' }] } });
+      append('turn/end', { turn: number, reason: { kind } });
     },
     turn(text, kind = 'completed') {
       this.start(text);
-      append('turn/end', { turn: number, reason: { kind } });
+      this.end(kind);
     },
     addTurns(count, text) {
       for (let i = 0; i < count; i++) this.turn(`${text} ${i + 1}`);
@@ -260,22 +265,27 @@ test('clearing memory blocks an explicit write waiting for chat persistence', as
   assert.equal((await request('list')).summaries.length, 0);
 });
 
-test('global memory keeps pre-query personal turns and excludes the project context through restart', async t => {
+test('global memory organizes completed turns after project lookups through restart', async t => {
   const setup = await fixture(t);
   const { source, request, inputs } = setup;
   setup.memory.open(source);
-  source.addTurns(10, '一条个人笔记');
-  source.turn('不足十轮的个人尾段');
-  source.start('开始查项目数据');
-  const project = { workspaceId: 'project', kind: 'segment', id: 'record', revision: 1, grantId: 1 };
+  source.addTurns(3, 'Marina 查询前的对话');
+  source.start('有临时会话吗');
+  const project = { workspaceId: 'project', kind: 'progress', id: 'temporary-sessions', revision: 1, grantId: 0 };
   setup.memory.recordProjectUses(source, [project]);
   await setup.restart();
   assert.deepEqual(setup.memory.projectUses(source.id).map(row => ({ ...row })), [project]);
-  source.turn('仍在同一模型上下文的项目回复');
+  source.end();
+  source.addTurns(6, 'Marina 查询后的对话');
   setup.memory.turnEnded(source);
   await until(async () => (await request('list')).summaries.length === 1);
-  assert.match(inputs[0], /一条个人笔记/u);
-  assert.doesNotMatch(inputs[0], /项目数据|项目回复|个人尾段/u);
+  const organizedTurns = JSON.parse(inputs[0]);
+  assert.equal(organizedTurns.length, 10);
+  assert.match(inputs[0], /有临时会话吗/u);
+  assert.match(inputs[0], /Marina 已查到结果/u);
+  assert.match(inputs[0], /Marina 查询前的对话/u);
+  assert.match(inputs[0], /Marina 查询后的对话/u);
+  assert.doesNotMatch(inputs[0], /private-reasoning|private-tool-call|private-tool-output|synthetic|private-file/u);
   assert.equal(inputs.length, 1);
 });
 

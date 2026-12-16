@@ -76,11 +76,41 @@ Windows x64 安装包使用 sharp 0.35.5（Copyright 2013 Lovell Fuller and othe
 
 语音模块随源码保存 Silero VAD 模型、来源及原始 MIT 许可。 [来源](./plugins/voice/assets/silero-vad-SOURCE.md) · [原始许可证](./plugins/voice/assets/silero-vad-LICENSE.txt)
 
+## Liquid Glass UI 与 UI SDK
+
+侧栏使用 Liquid Glass UI 的 GlassTabs 和 GlassLens 源码。分段控件由 UI SDK 的 @ui-sdk/core 与 @ui-sdk/react 0.1.0-beta.13 提供，采用 Apache-2.0 许可。 [Liquid Glass UI](https://github.com/bilalgursen/liquid-glass) · [UI SDK](https://github.com/vercel-labs/ui) · [Apache-2.0 许可原文](./plugins/brand/UI-SDK-LICENSE.txt)
+
+```text
+MIT License
+
+Copyright (c) 2026 Bilal Abdullah Gürşen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## CodeMirror 6
 
 知识库的 Markdown 编辑使用 CodeMirror 6 与 Lezer。构建脚本将编辑器分块所包含各 npm 包的许可原文写入分块文件，随应用一同分发。 [CodeMirror](https://codemirror.net/) · [Lezer](https://lezer.codemirror.net/) · [许可声明构建](./scripts/build-knowledge-editor.mjs)
 
 ## 安装包分发
+
+技能市场随应用分发 Liquid Glass UI 的 `SKILL.md`、组件手册和布局指南。`skill-market/liquid-glass.zip` 与安装副本均保留上述作者的 MIT 许可证。 [上游技能目录](https://github.com/bilalgursen/liquid-glass/tree/eb79ea775ff7f099145a2731c4468dc756337fbf/skills/liquid-glass) · [原始许可证](https://github.com/bilalgursen/liquid-glass/blob/eb79ea775ff7f099145a2731c4468dc756337fbf/LICENSE)
 
 技能市场随应用分发 Matt Pocock 技能集固定版本的原始归档，归档和安装副本均保留 MIT 许可证。 [上游仓库](https://github.com/mattpocock/skills/tree/fe3b143d813e0d9f0b22531e4e4c5f239745d643) · [原始许可证](./src/official/worker/matt-pocock-LICENSE.txt)
 

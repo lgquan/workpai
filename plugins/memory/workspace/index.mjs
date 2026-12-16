@@ -4,9 +4,8 @@ export function createWorkspaceMemoryScope({ workspaceRegistry, sessionQuery, is
   function get(workspaceId) {
     const workspace = workspaceRegistry.get(workspaceId);
     if (!workspace) return;
-    const archived = new Set(workspaceRegistry.archivedSessionIds);
-    return { id: workspace.id, title: workspace.title, path: workspace.path,
-      conversationIds: workspace.sessionIds.filter(id => !archived.has(id)) };
+    // Archiving disables new turns. The conversation remains a source until it leaves the workspace.
+    return { id: workspace.id, title: workspace.title, path: workspace.path, conversationIds: [...workspace.sessionIds] };
   }
 
   async function read(workspaceId, conversationId, signal) {

@@ -271,6 +271,11 @@ export async function openWorkerState(directory, readLegacy) {
 
     return {
       settings: JSON.parse(savedSettings),
+      usageHistory(position) {
+        const rows = db.prepare(`SELECT position, json_extract(payload, '$.task.turnMetrics') AS metrics
+          FROM worker_tasks WHERE position > ? ORDER BY position LIMIT 16`).all(position);
+        return rows.map(row => ({ position: row.position, turns: row.metrics ? JSON.parse(row.metrics) : [] }));
+      },
       tasks: records(),
       editTasks,
       stage(changes) {

@@ -12,7 +12,12 @@ test('the installed DSH workspace factory still accepts all of the desktop group
 
   assert.ok(patched.startsWith(otherFactory));
   assert.match(patched, /window\.workPaiWorkspaceTreeReady = true/);
-  assert.match(patched, /id: 'workpai-pinned-workspaces'/);
+  assert.match(patched, /WorkPaiGlassTabs\.GlassTabs/u);
+  assert.match(patched, /activeColumn === 'favorites'/u);
+  assert.match(patched, /activeColumn === 'archive' \? 'only' : 'default'/u);
+  assert.match(patched, /value: 'archive', label: preferences.archiveLabel/u);
+  assert.doesNotMatch(patched, /notifyArchivedNotOpenable\(\);return/u);
+  assert.match(patched, /react.createElement\(WorkspaceColumnTabs, /u);
   assert.match(patched, /await createWorkspace\(project\)/);
   assert.match(patched, /并删除项目助手的对话记录/u);
   assert.match(patched, /react.createElement\(window.workPaiWorkspaceNote, \{ workspaceId \}\)/);

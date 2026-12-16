@@ -181,11 +181,12 @@ function safelyNotify(observer, event) {
   }
 }
 
-function beginModelActivity(onModelActivity, onRequest, body, upstreamBody = body) {
-  if (!onModelActivity && !onRequest) return undefined;
+function beginModelActivity(onModelActivity, onRequest, onReceipt, body, upstreamBody = body) {
+  if (!onModelActivity && !onRequest && !onReceipt) return undefined;
   const requestId = randomUUID();
   const start = performance.now();
   const startedAt = Date.now();
+  let attemptAt = startedAt;
   let headersAt;
   let diagnostic;
   let firstOutput;
@@ -205,6 +206,11 @@ function beginModelActivity(onModelActivity, onRequest, body, upstreamBody = bod
   });
   emit('start', start, body.stream === false ? { nonStreaming: true } : undefined);
   return {
+    retry() {
+      // One SDK step can make a second upstream attempt with a compatible prompt.
+      if (onReceipt) safelyNotify(onReceipt, { requestId: randomUUID(), startedAt: attemptAt, success: false });
+      attemptAt = Date.now();
+    },
     headers(status) {
       headersAt = performance.now();
       if (status === 408 || status === 504) diagnostic = 'headers-timeout';
@@ -239,9 +245,11 @@ function beginModelActivity(onModelActivity, onRequest, body, upstreamBody = bod
       nextOutputAt = now + outputActivityInterval;
       emit('output', now, { outputKind });
     },
-    report(usage, complete) {
-      if (reported || !onRequest) return;
+    report(usage, complete, success = complete) {
+      if (reported) return;
       reported = true;
+      if (onReceipt) safelyNotify(onReceipt, { requestId, startedAt: attemptAt, usage, success });
+      if (!onRequest) return;
       // Frames buffered in the same read have the same timestamp and provide no rate measurement.
       const duration = Math.round(lastOutput - firstOutput);
       safelyNotify(onRequest, {
@@ -308,7 +316,7 @@ function mergeSystemMessages(messages) {
 }
 
 async function forwardChat(request, response, {
-  upstream, model, apiKey, maxTokens, acceptsImages, scope, onUsage, onModelActivity, onRequest,
+  upstream, model, apiKey, maxTokens, acceptsImages, scope, onUsage, onModelActivity, onRequest, onReceipt,
   reasoning, reasoningReplay, onReasoning, finishReasoning, onReasoningRejection, excludedTools, chatFormat,
 }) {
   const disconnect = new AbortController();
@@ -333,7 +341,7 @@ async function forwardChat(request, response, {
         finishReasoning?.(id, text, toolIds, replayText, signal))
       : undefined;
     attempted = true;
-    activity = beginModelActivity(onModelActivity, onRequest, input, body);
+    activity = beginModelActivity(onModelActivity, onRequest, onReceipt, input, body);
     const hasInlineSystem = body.messages.some((message, index) => index > 0 && message.role === 'system');
     const singleSystem = hasInlineSystem && chatFormat.singleSystem;
     const sendChat = async () => {
@@ -362,6 +370,8 @@ async function forwardChat(request, response, {
       });
       if (action !== 'retry-single-system') return;
       body.messages = mergeSystemMessages(body.messages);
+      signal.throwIfAborted();
+      activity?.retry();
       remote = await sendChat();
       if (!remote.ok) {
         await forwardUpstreamError(response, remote, signal, options);
@@ -506,7 +516,7 @@ async function* observeMessagesJson(source, onMessage) {
 }
 
 async function forwardMessages(request, response, {
-  upstream, model, apiKey, maxTokens, scope, auth, path, onUsage, captureNativeUsage, onModelActivity, onRequest, onReasoningRejection, excludedTools,
+  upstream, model, apiKey, maxTokens, scope, auth, path, onUsage, captureNativeUsage, onModelActivity, onRequest, onReceipt, onReasoningRejection, excludedTools,
 }) {
   const disconnect = new AbortController();
   const signal = AbortSignal.any([scope, disconnect.signal]);
@@ -535,7 +545,7 @@ async function forwardMessages(request, response, {
     signal.throwIfAborted();
     if (path === '/v1/messages') {
       attempted = true;
-      activity = beginModelActivity(onModelActivity, onRequest, body);
+      activity = beginModelActivity(onModelActivity, onRequest, onReceipt, body);
     }
     const remote = await fetch(target, {
       dispatcher: modelDispatcher, method: 'POST', headers, body: JSON.stringify(body), signal, redirect: 'manual',
@@ -582,7 +592,7 @@ async function forwardMessages(request, response, {
           } else if (event.type === 'message_stop') {
             messageOpen = false;
             completed = terminalUsage;
-            activity?.report(sdkTurnUsage(usage, terminalUsage), terminalUsage);
+            activity?.report(sdkTurnUsage(usage, terminalUsage), terminalUsage, true);
           }
           const kind = messageOutputKind(event);
           if (kind) activity?.output(arrivedAt, kind);
@@ -624,7 +634,7 @@ async function forwardMessages(request, response, {
 }
 
 export async function startWorkerGateway({
-  baseUrl, apiKey, model, maxTokens, acceptsImages, signal, onUsage, onModelActivity, onRequest,
+  baseUrl, apiKey, model, maxTokens, acceptsImages, signal, onUsage, onModelActivity, onRequest, onReceipt,
   protocol = 'openai-completions', auth = 'api-key', captureNativeUsage = false, reasoning, reasoningReplay = new Map(), onReasoning, onReasoningEnd, onReasoningRejection,
   excludedTools,
 }) {
@@ -684,7 +694,7 @@ export async function startWorkerGateway({
       return;
     }
     const operation = (messages ? forwardMessages : forwardChat)(request, response, {
-      upstream, model, apiKey, maxTokens, acceptsImages, scope: scope.signal, onUsage, captureNativeUsage, onModelActivity, onRequest, auth, path,
+      upstream, model, apiKey, maxTokens, acceptsImages, scope: scope.signal, onUsage, captureNativeUsage, onModelActivity, onRequest, onReceipt, auth, path,
       reasoning, reasoningReplay, onReasoning, finishReasoning: onReasoningEnd || replayThinking ? finishReasoning : undefined,
       onReasoningRejection, excludedTools, chatFormat,
     });

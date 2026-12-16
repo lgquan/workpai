@@ -47,7 +47,7 @@ export async function handleWorkspaceMemory(memory, request, pathname, isProject
     }
     const workspace = memory.workspaceFor(input.sessionId);
     if (!workspace || !await isProjectSession(input.sessionId, signal) || memory.workspaceFor(input.sessionId)?.id !== workspace.id) {
-      return Response.json({ error: '请在未归档的项目会话中打开工作区记忆。' }, { status: 404 });
+      return Response.json({ error: '请从已登记的会话中打开工作区记忆。' }, { status: 404 });
     }
     const workspaceId = workspace.id;
     let result;

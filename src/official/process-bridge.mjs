@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-export function startHostProcess(dataRoot, credentialCrypto, execPath = process.env.WORKPAI_NODE_PATH || 'node', checkBrowser, notifyProject) {
-  const child = fork(fileURLToPath(new URL('./host-process.mjs', import.meta.url)), [dataRoot], {
+export function startHostProcess(dataRoot, credentialCrypto, execPath = process.env.WORKPAI_NODE_PATH || 'node', checkBrowser, notifyProject, systemPaths) {
+  const child = fork(fileURLToPath(new URL('./host-process.mjs', import.meta.url)), [dataRoot, JSON.stringify(systemPaths ?? {})], {
     execPath,
     execArgv: [],
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
