@@ -3,17 +3,22 @@ import { addAbortListener } from 'node:events';
 import { mkdir, readFile, realpath, stat, unlink } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { sidebarBrowserHandoffMs } from '../../../plugins/browser-control/tools.mjs';
 import { playwrightApproval, playwrightInput, playwrightRunMs, windowScreenshotApproval } from '../../../plugins/playwright-check/tools.mjs';
 import { runPlaywrightCheck } from '../../../plugins/playwright-check/run.mjs';
 import { workerDataDirectory } from '../data-directory.mjs';
 import { advanceAutomaticProject, applyProjectAction, nextAutomaticProject, prepareProjectDraft, projectExecutionDetails, projectExecutionSnapshot } from '../project-execution.mjs';
 import { createExecutionStatus } from './execution-status.mjs';
+import { createRunHealth, reviewInterval, waitingForAction } from './run-health.mjs';
+import { createDeliveryEvidence } from './delivery-evidence.mjs';
+import { createLocalServices } from './claude-services.mjs';
+import { interruptBackground, recordBackground } from './background-state.mjs';
 import { createWorkerOutput, recordChatEvent, saveGatewayReasoning, workerTurnMetrics } from './worker-output.mjs';
 import { createChatInput } from './chat-input.mjs';
 import { assistantEntryId, interruptedAttempts, interruptedProjectTurn, latestNativeRecord, latestSessionContext, pendingStatuses,
   projectWorkerId, projectWorkerName, resumeSessionId, sameModel, sessionFields, trackedTask, unsharedSessionIds, workerSessionId } from './worker-session.mjs';
-import { inheritedRowId, planMarkdown, projectMemoryHistory, readWorkerEntries, snapshotHistory } from './worker-history.mjs';
+import { completedReplies, inheritedRowId, planMarkdown, projectMemoryHistory, readWorkerEntries, snapshotHistory } from './worker-history.mjs';
 import { taskFileAccess } from './attachments.mjs';
 import { workerAccessModes, limitWorkerAccess, permitsWorkerAccess } from './access.mjs';
 import { browserCheckAction, browserCheckApprovalMs, browserCheckRunMs, browserFingerprint, normalizeBrowserCheck,
@@ -25,7 +30,7 @@ import { parseWorkerHandoff } from './handoff.mjs';
 import { resolveWorkerReasoning } from './models.mjs';
 import { officeToolNames } from './office.mjs';
 import { isOfficeSkill, prepareWindowsDiagnosis, runWindowsDiagnosis, slashSkillNames, windowsDiagnosisApproval, windowsDiagnosisSkill } from './native-skills.mjs';
-import { unavailableOfficeTools } from './workspace-mcp.mjs';
+import { historySaveTool, unavailableOfficeTools } from './workspace-mcp.mjs';
 import { measuredWorkerPerformance, measuredWorkerToolTime } from './performance.mjs';
 import { installedSkillInfo, installCatalogSkill, installMarketSkill, marketEntries, marketSkill, marketSkillComplete,
   rankWorkerSkills, uninstallMarketSkill } from './skill-market.mjs';
@@ -201,6 +206,9 @@ function publicTask(task) {
     id, prompt, followUp, status, progress, result, summary, error, conversationId, workspace,
     title: task.workerId === projectWorkerId ? task.projectTaskTitle || taskTitle(prompt, prompt) : task.title,
     ...(status === 'failed' && task.errorCode && { errorCode: task.errorCode }),
+    ...(task.recovery && { recovery: { ...task.recovery } }),
+    ...(task.verification && { verification: task.verification }),
+    ...(task.backgroundTasks?.length && { backgroundTasks: structuredClone(task.backgroundTasks) }),
     ...(projectStage && { projectStage }),
     ...(task.workerId === projectWorkerId && { projectWorker: true, submissionId: task.submissionId }),
     createdAt, ...(attemptCreatedAt && { attemptCreatedAt }), updatedAt, usage,
@@ -261,6 +269,7 @@ function queueReport(state, task) {
 }
 
 function finishActivities(task, updatedAt) {
+  interruptBackground(task, updatedAt);
   for (const activity of task.activity ?? []) {
     if (activity.state === 'running') Object.assign(activity, { state: 'interrupted', updatedAt });
   }
@@ -392,10 +401,32 @@ function completedSourceEvidence(source) {
   };
 }
 
-function interruptTasks(state) {
+function retryableInput(task) {
+  const input = task.chatInputs?.[0];
+  return task.workerId === projectWorkerId && task.origin === 'direct' && input?.fromProjectComposer
+    && task.chatInputs.length === 1 && task.id === input.id && !input.resumeFrom && !input.manualCompact
+    && !input.reviewedPlan && !input.replyGuidance && !task.activity?.length && !task.subagents?.length
+    && !task.backgroundTasks?.length && !task.result && !task.fileApprovals?.length && !task.userQuestions?.length
+    && !task.turnMetrics?.some(row => row.outcome === 'completed' || row.fileChanges || row.presentedFiles?.length);
+}
+
+function pendingRecovery(task) {
+  const recovery = task.recovery;
+  const remaining = Date.parse(recovery?.retryAt) - Date.now();
+  return recovery?.resumeFrom === task.id && recovery.attempt === 1 && !recovery.startedAt
+    && remaining <= 10_000 && remaining >= -120_000 && retryableInput(task);
+}
+
+function interruptTasks(state, { onStartup, archived } = {}) {
   const updatedAt = new Date().toISOString();
   for (const task of state.tasks.select({ statuses: [...pendingStatuses] })) {
-    if (task.workerId === projectWorkerId && task.status === 'queued') continue;
+    if (task.recovery) {
+      // Only a committed backoff with no dispatched second attempt can survive a crash.
+      if (onStartup && pendingRecovery(task) && !archived?.includes(task.conversationId)) {
+        Object.assign(task, { status: 'queued', phase: 'queued' });
+        continue;
+      }
+    } else if (task.workerId === projectWorkerId && task.status === 'queued') continue;
     Object.assign(task, { status: 'interrupted', phase: 'interrupted', progress: '应用关闭时任务中断。', error: '', updatedAt });
     finishActivities(task, updatedAt);
     finishInputs(task, true);
@@ -433,7 +464,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
   knowledge, lookupMemory, openProjectLedger, resolveProjectModel, workerOnly = false,
   defaultProjectPermission = () => 'workspace-write',
   worktrees, dispatchProjectWork, onProjectReply, onReceipt, run = runClaudeWorker, startGateway = startWorkerGateway,
-  readTranscript = readClaudeTranscript, deleteHistory = deleteClaudeHistory, beforeSave }) {
+  readTranscript = readClaudeTranscript, deleteHistory = deleteClaudeHistory, beforeSave, diagnostics }) {
   const reserveWorkspaceWrite = createWorkspaceWrites();
   const directory = workerDataDirectory(dataRoot);
   const configDir = join(directory, 'claude');
@@ -454,6 +485,11 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     throw error;
   }
   function initializeState(state) {
+    for (const owner of state.activeServiceRuns ?? []) {
+      const previous = state.tasks.get(owner);
+      if (previous) interruptBackground(previous, new Date().toISOString(), true);
+    }
+    delete state.activeServiceRuns;
     const retiredPreferences = ['assistantModes', 'defaultAssistantMode', 'executorConversations', 'executorPermissions']
       .filter(key => Object.hasOwn(state, key));
     for (const key of retiredPreferences) delete state[key];
@@ -507,22 +543,40 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       task.title = taskTitle(undefined, task.prompt);
       if (task.routerSnapshot) task.routerSnapshot.title = task.title;
     }
-    interruptTasks(state);
+    interruptTasks(state, { onStartup: true, archived: workspaceRegistry?.archivedSessionIds });
   }
 
   const workerListeners = new Set();
   const workerReplies = new Map();
   const running = new Map();
+  const localServices = createLocalServices(saveBackground);
   const browserTargets = new Map();
   const pendingWorkerInteractions = new Map();
   let writeTail = Promise.resolve();
   let drainScheduled = false;
   let closed = false;
   let closing;
+  let healthTimer;
 
-  function publishWorker(record) {
+  function reviewRunningTasks() {
+    if (closed) return;
+    for (const [id, runtime] of running) {
+      if (!runtime.health) continue;
+      try {
+        const task = state.tasks.get(id);
+        if (!task || !pendingStatuses.has(task.status)) continue;
+        const previous = runtime.health.alert;
+        const alert = runtime.health.review(task, projectPhase(task), runtime.execution);
+        if (previous !== alert) publishWorker(task);
+      } catch (error) {
+        void diagnostics?.write('warn', 'app.worker.review', { category: 'feature', outcome: error.name });
+      }
+    }
+  }
+
+  function publishWorker(record, event) {
     for (const listener of workerListeners) void Promise.resolve()
-      .then(() => listener(record.conversationId, record.workerId)).catch(() => {});
+      .then(() => listener(record.conversationId, record.workerId, event)).catch(() => {});
   }
 
   async function bindBrowser(conversationId, input, signal) {
@@ -1131,6 +1185,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     });
     if (!interaction) return undefined;
 
+    runtime.health?.resetFailures('interaction');
     publishWorker(task);
     try {
       if (signal.aborted) return undefined;
@@ -1187,6 +1242,13 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
   }
 
   function stopRevokedAccess() {
+    for (const owner of state.activeServiceRuns ?? []) {
+      const task = state.tasks.get(owner);
+      if (!task || projectAccess(state, registeredWorkspace(task.workspace)) === 'full-access') continue;
+      void localServices.stop(task.conversationId, owner).catch(error => {
+        void diagnostics?.write('warn', 'app.worker.service-stop', { category: 'feature', outcome: error.name });
+      });
+    }
     for (const live of pendingWorkerInteractions.values()) {
       if (live.getPolicy(state, getTask(state, live.taskId)) !== live.policy) live.response.resolve(undefined);
     }
@@ -1208,6 +1270,11 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       const access = worker && workerAccess(state, task, worker, task.attemptConversationId, task.attemptKind === 'legacy');
       if (!permitsWorkerAccess(access, required)) runtime.controller.abort();
     }
+  }
+
+  async function saveBackground(owner, event) {
+    const task = await transaction(draft => recordBackground(draft, owner, event));
+    if (task) publishWorker(task);
   }
 
   async function updateTask(id, fields, { event, delegatedOutcome } = {}) {
@@ -1279,7 +1346,13 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       }
       return task;
     });
-    publishWorker(task);
+    // Only the terminal commit produces a receipt, never a view refresh,
+    // replayed history or an intermediate SDK step.
+    const completed = task.workerId === projectWorkerId && fields.status === 'completed' && task.status === 'completed';
+    publishWorker(task, completed ? {
+      type: 'completed', runId: task.id,
+      messageId: task.turnMetrics?.at(-1)?.assistantId ?? `result:${task.attemptInputId ?? task.id}`,
+    } : undefined);
     if (eligibleForFollowUp.has(fields.status)) {
       finishWorkerReplies(task);
     }
@@ -1730,6 +1803,19 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         }
       }
       const diagnosis = nativeSkills.find(skill => skill.name === windowsDiagnosisSkill && skill.provider === 'dsh-windows-acl');
+      const historySource = projectChat && !reviewPlan && !manualCompact && !initializeInstructions && access !== 'read-only' ? {
+        async read(toolSignal) {
+          const current = workerRecords(state, task.conversationId, task.workerId, workspace);
+          const rows = await workerEntries(current, cwd, toolSignal, { view: 'source' });
+          return completedReplies(current, rows, inherited?.rows);
+        },
+        checkAccess() {
+          requireUnarchived(task.conversationId);
+          const latest = getTask(state, task.id);
+          const granted = workerAccess(state, latest, worker);
+          if (limitWorkerAccess(latest.config.access, granted) === 'read-only') throw new WorkerError('当前会话只读。', 403);
+        },
+      } : undefined;
       const canDiagnose = diagnosis && process.platform === 'win32' && !reviewPlan && access !== 'read-only';
       const usesOfficeSkill = nativeSkills.some(skill => isOfficeSkill(skill.name));
       translated = route.protocol === 'openai-completions';
@@ -1740,6 +1826,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         gateway = await startGateway({
           ...route, signal, onReceipt, onModelActivity: execution.onModelActivity, reasoning: reasoning.gateway, reasoningReplay: messages.reasoningReplay,
           excludedTools: new Set([...unavailableOfficeTools(officeNames),
+            ...(historySource ? [] : [historySaveTool]),
             ...(!canDiagnose ? [diagnoseAclTool] : []),
             ...(!usesOfficeSkill ? [loadOfficeSkillTool] : []),
             ...(!usesOfficeSkill && !nativeSkills.some(skill => skill.name !== windowsDiagnosisSkill && skill.resourceBase?.kind === 'directory')
@@ -1783,6 +1870,9 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         });
         return mounted;
       };
+      if (projectChat && !manualCompact && !reviewPlan && !initializeInstructions) {
+        runtime.evidence = createDeliveryEvidence(task, original?.text);
+      }
       const ledger = projectChat && !manualCompact && !initializeInstructions
         ? await openProjectLedger?.(task.conversationId, signal) : undefined;
       const invokeWorker = (sessionId, prompt, images) => run({
@@ -1791,8 +1881,10 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           ? openConnectors?.(registeredWorkspace(workspace)?.id, task.conversationId, signal, route.acceptsImages === true) : undefined,
         ...(ledger && { projectLedger: { read: ledger.read, write: !reviewPlan && ledger.write && (input => ledger.write(progressInputId ?? runtime.promptId, input)) } }),
         prompt: initializeInstructions ? '请初始化当前工作区的项目约定。' : prompt,
-        promptId: runtime.promptId, messages: manualCompact ? undefined : runtime.input, manualCompact,
+        promptId: task.recovery?.attemptId ?? runtime.promptId, messages: manualCompact ? undefined : runtime.input, manualCompact,
         projectWorker: projectChat,
+        ...(projectChat && access === 'full-access' && !reviewPlan && !manualCompact && !initializeInstructions
+          && { localServices: localServices.scope(task.conversationId, task.id) }),
         ...(nativeSkills.length && { nativeSkills, resolveNativeSkill, officePython }),
         ...(canDiagnose && { async diagnoseWindows(path, toolSignal) {
           const { target, script } = await prepareWindowsDiagnosis(diagnosis, cwd, path);
@@ -1967,8 +2059,10 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           requestCommandAccess: (input, execute) => requestCommandApproval(task, runtime, interactionLifetime.signal, input, execute),
         }),
         replyGuidance: runtime.replyGuidance, images, files, beginFileChanges: reviewPlan ? undefined : beginFileChanges,
-        workspaceTools: reviewPlan ? undefined : workspaceTools, reserveWrite: reviewPlan ? undefined : reserveWrite,
-        ...(projectChat && runtime.replyGuidance && { onToolStart() {
+        historySource, workspaceTools: reviewPlan ? undefined : workspaceTools, reserveWrite: reviewPlan ? undefined : reserveWrite,
+        ...(projectChat && { onToolStart() {
+          runtime.toolStarted = true;
+          if (!runtime.replyGuidance) return;
           runtime.voiceToolStarted = true;
           notifyVoiceSpeech({ type: 'reset' });
         } }),
@@ -1983,7 +2077,39 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           });
         },
         async onEvent(event) {
+          if (runtime.retired) return;
+          if (task.recovery) {
+            const originalId = id => id === task.recovery.attemptId ? runtime.promptId : id;
+            if (event.type === 'chat-input') {
+              event = { ...event, id: originalId(event.id), sameTurnAs: originalId(event.sameTurnAs) };
+            }
+            if (event.inputIds) event = { ...event, inputIds: event.inputIds.map(originalId) };
+          }
           if (signal.aborted && getTask(state, task.id).transferredToTaskId) return;
+          if (event.type === 'watchdog-rejection') {
+            if (signal.aborted) return;
+            const previous = runtime.health?.alert;
+            runtime.health?.beginTool(event.id);
+            runtime.health?.finishTool(event.id, event);
+            if (previous !== runtime.health?.alert) publishWorker(task);
+            return;
+          }
+          if (event.type === 'watchdog-activity') {
+            const previous = runtime.health?.alert;
+            runtime.health?.activity(event.toolId);
+            if (previous && !runtime.health.alert) publishWorker(task);
+            return;
+          }
+          if (!signal.aborted) runtime.evidence?.observe(event);
+          if (event.type === 'activity') {
+            if (event.state === 'running') runtime.health?.beginTool(event.id, event.agentId);
+            else runtime.health?.finishTool(event.id, event);
+          } else if (event.type !== 'execution') runtime.health?.activity();
+          if (event.type === 'chat-input') runtime.health?.resetFailures('input');
+          if (event.type === 'background' && projectChat) {
+            await saveBackground(task.id, event);
+            return;
+          }
           if (event.type === 'chat-text' || event.type === 'chat-reasoning') {
             messages.onMessage(event);
             return;
@@ -1995,6 +2121,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
             if (event.type === 'chat-input') progressInputId = event.id;
             let turnMetrics;
             if (event.type === 'chat-turn') {
+              runtime.health?.resetFailures(event.status);
               turnMetrics = workerTurnMetrics({ ...event, ...(projectChat && !manualCompact && { memoryTurn: new Date().toISOString() }) },
                 requestSamples, runtime.sessionId, translated);
               if (!ids.includes(runtime.promptId) && runtime.primaryOutcome) runtime.separateTurn = true;
@@ -2088,6 +2215,12 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           prompt = recoveryPrompt(attempts, entries) + '\n\n' + prompt;
         }
         const images = await taskImages(original && !needsHandoff ? undefined : imageRefs, route, signal);
+        if (task.recovery && sessionId) {
+          const history = await readTranscript({ configDir, workspace: cwd, sessionId, signal, recoveryInputId: runtime.promptId });
+          if (history.some(row => row.id === 'user:' + runtime.promptId)) {
+            return invokeWorker(sessionId, '继续处理上一条用户请求。上次连接中断，尚未开始执行工具。', []);
+          }
+        }
         return invokeWorker(sessionId, prompt, images);
       };
       // A queued follow-up can read the delivery once the preceding task finishes.
@@ -2146,7 +2279,10 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         void controlBrowser({ operation: 'end', runId: task.id }, AbortSignal.timeout(1500)).catch(() => {});
       }
       runtime.input.close();
-      if (gateway) await gateway.close().catch(error => { runError ??= error; });
+      if (gateway) await gateway.close().catch(error => {
+        runtime.cleanupFailed = true;
+        runError ??= error;
+      });
       signal.removeEventListener('abort', onStop);
     }
     await messages.persistReasoning(output?.sessionId ?? runtime.sessionId).catch(error => { runError ??= error; });
@@ -2155,17 +2291,33 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     if (started && !attemptUsage && (runError || translated)) attemptUsage = { complete: false };
     const metrics = attemptUsage ? { usage: mergeWorkerUsage(task.usage, attemptUsage) } : {};
     if (usageRequests.length) metrics.usageRequests = [...(task.usageRequests ?? []), ...usageRequests];
+    const verification = runtime.evidence?.summary();
+    const terminal = verification ? { ...metrics, verification } : metrics;
     const finalSession = output?.sessionId && output.sessionId !== runtime.sessionId
       ? sessionFields(getTask(state, task.id), output.sessionId) : undefined;
     const delegatedOutcome = !projectPlanning && !verifySkillInstall
       && (runtime.separateTurn || (runError && runtime.primaryOutcome?.status === 'completed'))
       ? runtime.primaryOutcome : undefined;
+    if (projectChat && (runError || signal.aborted)) await localServices.stop(task.conversationId, task.id);
     if (controller.signal.aborted) {
-      await updateTask(task.id, { ...metrics, status: closed ? 'interrupted' : 'cancelled',
+      await updateTask(task.id, { ...terminal, status: closed ? 'interrupted' : 'cancelled',
         progress: closed ? '应用关闭时任务中断。' : '任务已取消。', error: '' }, { delegatedOutcome });
     } else if (runError && !skillInstallReceipt) {
       const modelError = execution.failure(runError);
-      await updateTask(task.id, { ...metrics,
+      const candidate = execution.retryCandidate();
+      if (candidate && !task.recovery && !runtime.cleanupFailed && !runtime.toolStarted
+          && !runtime.hasAdditionalInput && !runtime.entries.size && !runtime.releaseWrite
+          && !runtime.browserTarget && !runtime.saveInBackground && runtime.primaryOutcome?.status !== 'completed'
+          && retryableInput(getTask(state, task.id))) {
+        const workspace = registeredWorkspace(task.workspace);
+        if (workspace && workspace.id === runtime.workspaceId && resolveProjectModel) {
+          const recovery = { ...candidate, attempt: 1, attemptId: randomUUID(), resumeFrom: task.id,
+            workspaceId: workspace.id, directory: runtime.cwd, access: runtime.access,
+            retryAt: new Date(Date.now() + (candidate.reason === 'HTTP_429' ? 10_000 : 2000)).toISOString() };
+          return updateTask(task.id, { ...metrics, recovery, progress: '模型暂时不可用，正在等待重试。' });
+        }
+      }
+      await updateTask(task.id, { ...terminal,
         status: 'failed', progress: '任务执行失败。',
         error: modelError?.error ?? executionMessage(runError), errorCode: modelError?.errorCode,
       }, { delegatedOutcome });
@@ -2179,7 +2331,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         ...finalSession });
     } else {
       const result = skillInstallReceipt ? `WorkPai 技能库安装回执：${JSON.stringify(skillInstallReceipt)}${output?.text ? `\n\n${output.text}` : ''}` : output.text;
-      await updateTask(task.id, { ...metrics, status: 'completed', progress: '任务已完成。', error: '',
+      await updateTask(task.id, { ...terminal, status: 'completed', progress: '任务已完成。', error: '',
         result: boundedText(result, 30_000),
         ...(runtime.planModeId && output.proposedPlan && { planProposal: output.proposedPlan }),
         ...((projectPlanning || !runtime.separateTurn) && runtime.primaryOutcome?.handoff && { handoff: runtime.primaryOutcome.handoff }),
@@ -2188,10 +2340,15 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     }
   }
 
+  function beginShutdown() {
+    closed = true;
+    clearInterval(healthTimer);
+    for (const runtime of running.values()) runtime.controller.abort();
+  }
+
   function stopQueue() {
     // Stop new work after a queue failure. Startup can recover unfinished tasks.
-    closed = true;
-    for (const runtime of running.values()) runtime.controller.abort();
+    beginShutdown();
     for (const pending of workerReplies.values()) pending.resolve({ status: 'failed' });
   }
 
@@ -2208,15 +2365,64 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     return !runtime.projectChat || task.workerId !== projectWorkerId || runtime.conversationId === task.conversationId;
   }
 
-  function startTask(task, saveInBackground = false) {
-    const controller = new AbortController();
+  async function recover(task, runtime) {
+    const { signal } = runtime.controller;
+    const recovery = task.recovery;
+    runtime.input.close();
+    runtime.execution = { stage: 'retrying-model', attempt: 1, maxAttempts: 1, retryAt: recovery.retryAt };
+    runtime.lastActivityAt = new Date().toISOString();
+    publishWorker(task);
+    let claimed;
+    try {
+      if (closed || !pendingRecovery(task)) throw new WorkerError('自动重试已过期。', 409);
+      await delay(Math.max(0, Date.parse(recovery.retryAt) - Date.now()), undefined, { signal });
+      signal.throwIfAborted();
+      const selection = workerOverride(state, task.conversationId, projectWorkerId)?.model
+        ?? await resolveProjectModel(task.conversationId);
+      const model = selection && await models.select(selection);
+      const cwd = await worktrees?.executionDirectory(task.conversationId, task.workspace) ?? task.workspace;
+      claimed = await transaction(draft => {
+        const current = getTask(draft, task.id);
+        const workspace = workspaceRegistry.get(recovery.workspaceId);
+        if (closed || signal.aborted || !pendingRecovery(current) || !pendingStatuses.has(current.status)
+            || workspace?.path !== task.workspace || !workspace.sessionIds?.includes(task.conversationId)
+            || workspaceRegistry.archivedSessionIds?.includes(task.conversationId)
+            || cwd !== recovery.directory || !sameModel(model, current.model)
+            || projectAccess(draft, workspace) !== recovery.access
+            || planState(draft, task.conversationId)?.id !== runtime.planModeId
+            || draft.tasks.select({ conversationId: task.conversationId, statuses: [...pendingStatuses] })
+              .some(row => row.id !== task.id)) return;
+        current.recovery.startedAt = new Date().toISOString();
+        current.status = 'running';
+        return current;
+      });
+    } catch (error) {
+      if (!signal.aborted) void diagnostics?.write('warn', 'app.worker.recovery', { category: 'feature', outcome: error.name });
+    }
+    if (!claimed || closed || signal.aborted) {
+      const stopped = signal.aborted && !closed;
+      await updateTask(task.id, { status: stopped ? 'cancelled' : 'interrupted', error: '',
+        progress: stopped ? '任务已取消。' : '自动重试已停止，请检查会话后继续。' });
+      return;
+    }
+    // Replace the closed input stream and reject callbacks from the old query.
+    // The original run ID continues to own cancellation, usage and subscriptions.
+    const next = createRuntime(claimed, false, runtime.controller);
+    next.done = runtime.done;
+    next.health = runtime.health;
+    running.set(task.id, next);
+    await execute(claimed, next);
+  }
+
+  function createRuntime(task, saveInBackground, controller) {
     const primary = task.chatInputs?.find(input => input.id === task.attemptInputId);
     // A project follow-up only enters Claude after it becomes the next primary input.
     const pending = (task.chatInputs ?? []).filter(input => input !== primary
       && input.state === 'queued' && !input.followUpRequestId);
     const promptId = primary?.id ?? randomUUID();
     const runtime = {
-      workspace: task.workspace, conversationId: task.conversationId, projectChat: task.workerId === projectWorkerId,
+      workspace: task.workspace, workspaceId: registeredWorkspace(task.workspace)?.id,
+      conversationId: task.conversationId, projectChat: task.workerId === projectWorkerId,
       controller, entries: new Map(), requestSamples: new Map(),
       prompt: primary?.text ?? (task.followUp || task.prompt), promptId, replyGuidance: primary?.replyGuidance,
       fromProjectComposer: primary?.fromProjectComposer,
@@ -2227,10 +2433,36 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       input: createChatInput({ id: promptId }, pending, controller.signal),
     };
     browserTargets.delete(promptId);
+    return runtime;
+  }
+
+  function startTask(task, saveInBackground = false) {
+    const runtime = createRuntime(task, saveInBackground, new AbortController());
     running.set(task.id, runtime);
-    runtime.done = execute(task, runtime).catch(stopQueue).finally(() => {
-      runtime.releaseWrite?.();
+    if (runtime.projectChat) {
+      runtime.health = createRunHealth((code, incident, outcome) => {
+        void diagnostics?.write(code ? 'warn' : 'info', 'app.worker.health', {
+          category: 'feature', sessionId: task.conversationId, operationId: task.id,
+          stage: incident.kind ?? incident.code, outcome: code ?? outcome ?? 'resumed',
+          ...(incident.code === 'repeat' && { batchId: incident.alertId, modelCalls: 0 }),
+        });
+      });
+      healthTimer ??= setInterval(reviewRunningTasks, reviewInterval).unref();
+    }
+    const first = task.recovery ? Promise.resolve(task) : execute(task, runtime);
+    runtime.done = first.then(pending => {
+      runtime.retired = true;
+      if (pending?.recovery) return recover(pending, runtime);
+    }).catch(stopQueue).finally(() => {
+      const current = running.get(task.id);
+      current.health?.resetFailures('ended');
+      current.retired = true;
+      current.releaseWrite?.();
       running.delete(task.id);
+      if (healthTimer && !running.size) {
+        clearInterval(healthTimer);
+        healthTimer = undefined;
+      }
       startDrain();
     });
   }
@@ -2292,6 +2524,9 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
   function taskView(task) {
     const details = publicTask(task);
     const runtime = running.get(task.id);
+    if (task.status === 'running' && runtime?.health?.alert && !waitingForAction(projectPhase(task))) {
+      details.health = { ...runtime.health.alert };
+    }
     if (task.status === 'running' && runtime?.lastActivityAt) {
       details.lastActivityAt = runtime.lastActivityAt;
       if (runtime.execution) details.execution = { ...runtime.execution };
@@ -2342,6 +2577,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     else if (runtime?.execution?.stage === 'waiting-workspace-write') phase = 'waiting-workspace-write';
     else if (liveInteractions(record, approvalCollection).length) phase = 'approval';
     else if (liveInteractions(record, questionCollection).length) phase = 'question';
+    else if (record.backgroundTasks?.some(row => row.status === 'running')) phase = 'background';
     else if (record.activity?.some(activity => activity.state === 'running')) phase = 'tool';
     else if (['waiting-model', 'receiving-model', 'receiving-reasoning', 'receiving-text', 'receiving-tool', 'retrying-model'].includes(runtime?.execution?.stage)) phase = 'model';
     return phase;
@@ -2350,8 +2586,12 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
   function projectRunSummary(task) {
     const runtime = running.get(task.id);
     const pending = pendingStatuses.has(task.status);
+    const phase = pending ? projectPhase(task) : task.status;
     return { conversationId: task.conversationId, runId: task.id, title: task.projectTaskTitle || task.title,
-      status: task.status, phase: pending ? projectPhase(task) : task.status,
+      status: task.status, phase,
+      ...(task.backgroundTasks?.length && { backgroundTasks: structuredClone(task.backgroundTasks) }),
+      ...(pending && runtime?.health?.alert && !waitingForAction(phase)
+        && { health: { ...runtime.health.alert } }),
       stage: pending ? runtime?.execution?.stage : undefined, createdAt: task.createdAt,
       updatedAt: pending && runtime?.lastActivityAt || task.updatedAt };
   }
@@ -2364,6 +2604,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     if (!task || task.workerId !== projectWorkerId || task.conversationId !== conversationId
         || relative(task.workspace, cwd) !== '') return;
     return { ...projectRunSummary(task), resumable: projectResumeId(state, task) === task.id,
+      ...(task.verification && { verification: task.verification }),
       ...(task.status === 'completed' && { reply: task.result?.slice(0, 3000) }),
       ...(task.status === 'failed' && { error: task.error?.slice(0, 500) }),
       questions: liveQuestions(task).map(({ id, questions, projectInstructionsPatch }) => ({ id, questions,
@@ -2785,7 +3026,11 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     const { records, worker, duplicate, queuedBehindWork } = await (earlyAdmission
       ? Promise.race([saved, earlyAdmission.promise]) : saved);
     startDrain();
-    publishWorker(workerFocus(records));
+    const submitted = workerId === projectWorkerId && !duplicate && !appendTo;
+    publishWorker(workerFocus(records), submitted ? {
+      type: 'submitted', runId: input.id, directory: cwd,
+      desktop: !delegation && !input.manualCompact && !input.planModeId && Boolean(input.fromProjectComposer || liveVoice),
+    } : undefined);
     return { session: workerSession(records, worker, conversationId), duplicate, queuedBehindWork };
   }
 
@@ -3245,7 +3490,11 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     },
     hasPendingConversationWork: conversationId => state.tasks.select({ conversationId }).some(task => pendingStatuses.has(task.status) || running.has(task.id) || task.chatInputs?.some(waitingFollowUp))
       || state.reports.some(report => report.conversationId === conversationId),
-    deleteConversation(conversationId) {
+    async deleteConversation(conversationId) {
+      if (state.tasks.select({ conversationId }).some(task => pendingStatuses.has(task.status) || running.has(task.id))) {
+        throw new WorkerError('会话仍有运行中的任务。', 409);
+      }
+      await localServices.stop(conversationId);
       return transaction(async draft => {
         requireOpen();
         const belongs = record => record.conversationId === conversationId;
@@ -3389,7 +3638,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       return { duplicate: Boolean(duplicate), runId: input.id, access: projectAccess(state, registeredWorkspace(cwd)) };
     },
     async createWorkerSession({ conversationId, workerId, cwd, id, text, imageAttachments, fileAttachments,
-      fromProjectComposer, resolveModel, signal, accessLimit, mode, resumeFrom, resumeLanguage }) {
+      fromProjectComposer, resolveModel, signal, accessLimit, mode, resumeFrom, resumeLanguage, delegation }) {
       const planCommand = workerId === projectWorkerId && /^\/plan(?:[\t ]+([\s\S]+))?\s*$/u.exec(text?.trim() ?? '');
       if (planCommand && !imageAttachments?.length && !fileAttachments?.length && (!planCommand[1] || planCommand[1] === 'off')) {
         await setProjectPlan({ conversationId, cwd, action: planCommand[1] === 'off' ? 'exit' : 'enter', signal });
@@ -3402,7 +3651,8 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         : { ...chatInput(inputId(id), ''), fromProjectComposer, resumeFrom: inputId(resumeFrom),
           resumeLanguage: resumeLanguage === 'en' ? 'en' : 'zh' };
       if (workerId === projectWorkerId && !planCommand && !planState(state, conversationId)) await bindBrowser(conversationId, input, signal);
-      const { session } = await submitWorkerMessage({ conversationId, workerId, cwd, input, resolveModel, signal, accessLimit, mode, enterPlan: Boolean(planCommand) });
+      const { session } = await submitWorkerMessage({ conversationId, workerId, cwd, input, resolveModel, signal, accessLimit, mode,
+        enterPlan: Boolean(planCommand), delegation });
       return session;
     },
     async changeProjectPlan({ conversationId, cwd, action, reviewId, feedback, signal }) {
@@ -3834,12 +4084,13 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
       finishWorkerReplies(cancelled);
       return publicTask(cancelled);
     },
+    beginShutdown,
     close() {
       return closing ??= (async () => {
-        closed = true;
+        beginShutdown();
         const runtimes = [...running.values()];
-        for (const runtime of runtimes) runtime.controller.abort();
         await Promise.all(runtimes.map(runtime => runtime.done));
+        await localServices.close();
         await writeTail;
         if (state.tasks.select({ statuses: [...pendingStatuses] }).length) await transaction(interruptTasks);
       })().finally(() => {

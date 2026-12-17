@@ -2,25 +2,31 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { chromium } from 'playwright-core';
 
-function projectChatViews() {
+function projectChatViews(workPaiUnattendedEnabled) {
   const client = readFileSync(new URL('./client.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   const registration = "    return {\n      inject: ['slots', 'uiConversation'";
   assert.ok(client.includes(registration));
   const window = {
+    workPaiUnattendedEnabled,
     __ModuleLoader__: {
       load({ factory }) {
         factory(name => name === 'react' ? React : new Proxy({}, {
-          get: (_target, key) => key === 'MarkdownText' ? ({ text }) => text : () => null,
+          get: (_target, key) => {
+            if (key === 'createSnapshotStore') return createSnapshotStore;
+            return key === 'MarkdownText' ? ({ text }) => text : () => null;
+          },
         }));
       },
     },
   };
   runInNewContext(client.replace(registration,
-    `    window.views = { workerTaskDefinition, groupRouterTurnRows, hasCurrentTurn, retainRegisteredSession };\n${registration}`),
+    `    window.views = { workerTaskDefinition, groupRouterTurnRows, hasCurrentTurn, retainRegisteredSession,
+      completedProjectReply, observeProjectReply, unattendedReminders };\n${registration}`),
   { window, setTimeout, clearTimeout });
   return window.views;
 }
@@ -96,6 +102,102 @@ test('the live clock follows a resumed process without requiring another user me
   assert.equal(hasCurrentTurn([resumed], undefined), false);
   assert.equal(hasCurrentTurn([row('user', 'open', 300)], 300), true);
 });
+
+test('Worker read tracking follows startup, settings and bot availability without applying stale refreshes', async () => {
+  assert.equal(projectChatViews().unattendedReminders.getSnapshot(), false);
+  const { unattendedReminders } = projectChatViews(true);
+  assert.equal(unattendedReminders.getSnapshot(), true);
+  let request;
+  let status;
+  const window = { __ModuleLoader__: { load({ factory }) {
+    ({ request } = factory(() => ({}))({ unattendedReminders }));
+  } } };
+  const client = readFileSync(new URL('./client.wechat.js', import.meta.url), 'utf8');
+  runInNewContext(client.replace('return { WechatSettings };', 'return { request };'), {
+    window, fetch: async () => Response.json(status),
+  });
+  status = { enabled: true, unattended: false };
+  await request('unattended');
+  assert.equal(unattendedReminders.getSnapshot(), false);
+  status = { enabled: true, unattended: true };
+  await request('status', undefined, AbortSignal.abort());
+  assert.equal(unattendedReminders.getSnapshot(), false);
+  await request('unattended');
+  assert.equal(unattendedReminders.getSnapshot(), true);
+  status = { enabled: false, unattended: true };
+  await request('status');
+  assert.equal(unattendedReminders.getSnapshot(), false);
+});
+
+test('a read receipt identifies only the latest completed Worker response after a resume or steering', () => {
+  const { completedProjectReply } = projectChatViews();
+  const finalNode = { messageId: 'assistant:final' };
+  const turn = { status: 'closed', end: { data: { reason: { kind: 'completed' } } },
+    data: new Map([['turn-tail', { closing: { finalNode } }]]) };
+  const nodeStore = new Map();
+  function row(nodeKey, kind, data) {
+    nodeStore.set(nodeKey, { kind, location: { turn }, data });
+    return { props: { nodeStore, nodeKey } };
+  }
+  const rows = [row('control', 'turn-process'), row('previous', 'assistant-step', { finalNode: { messageId: 'other' } }),
+    row('steered', 'steering'), row('answer', 'assistant-step', { finalNode }), row('tail', 'turn-tail')];
+  assert.equal(completedProjectReply(rows).nodeKey, 'answer');
+  assert.equal(completedProjectReply([rows[0], ...rows.slice(-2)]).messageId, finalNode.messageId);
+  assert.equal(completedProjectReply([...rows, { key: 'running' }]), undefined);
+  assert.equal(completedProjectReply(rows.slice(0, 3)), undefined);
+  turn.end.data.reason.kind = 'error';
+  assert.equal(completedProjectReply(rows), undefined);
+});
+
+test('only a foreground user gesture with the final reply visible acknowledges it, including very long replies',
+  { skip: process.env.WORKPAI_TEST_EDGE !== '1', timeout: 15_000 }, async t => {
+    const { observeProjectReply } = projectChatViews();
+    const browser = await chromium.launch({ channel: 'msedge' });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.clock.install();
+    await page.setContent(`<div data-project-session="chat"><main data-conversation-scroll style="height:300px;overflow:auto">
+      <div data-workpai-worker-turn data-chat-turn="1">
+        <div data-chat-node-key="answer" data-chat-group-part="reasoning" style="height:500px">Process</div>
+        <div data-chat-node-key="answer" data-chat-group-part="response" style="height:2000px">Answer</div>
+      </div></main></div>`);
+    await page.addScriptTag({ content: observeProjectReply.toString() });
+    await page.evaluate(() => {
+      window.receipts = [];
+      window.fetch = async (url, options) => {
+        window.receipts.push({ url, ...JSON.parse(options.body) });
+        return { ok: true };
+      };
+      const read = new Map();
+      window.openChat = () => window.observeProjectReply('chat', { nodeKey: 'answer', messageId: 'assistant:final' }, read);
+      window.openChat();
+    });
+    const receipts = () => page.evaluate(() => window.receipts);
+    await page.mouse.move(100, 100);
+    await page.clock.runFor(200);
+    assert.deepEqual(await receipts(), []);
+    await page.locator('main').evaluate(element => { element.scrollTop = 1000; });
+    await page.dispatchEvent('main', 'pointerdown');
+    await page.clock.runFor(180_000);
+    assert.deepEqual(await receipts(), []);
+    await page.evaluate(() => Object.defineProperty(document, 'hidden', { value: true, configurable: true }));
+    await page.mouse.move(140, 140);
+    await page.clock.runFor(200);
+    await page.evaluate(() => {
+      delete document.hidden;
+      document.hasFocus = () => false;
+    });
+    await page.keyboard.press('Shift');
+    await page.clock.runFor(200);
+    assert.deepEqual(await receipts(), []);
+    await page.evaluate(() => { delete document.hasFocus; });
+    await page.mouse.click(200, 200);
+    await page.clock.runFor(200);
+    await page.evaluate(() => window.openChat());
+    await page.keyboard.press('Shift');
+    await page.clock.runFor(200);
+    assert.deepEqual(await receipts(), [{ url: '/api/workpai-wechat/unattended-read', conversationId: 'chat', messageId: 'assistant:final' }]);
+  });
 
 test('the first live clock belongs to the next Worker reply before its turn is recorded', () => {
   const { groupRouterTurnRows } = projectChatViews();

@@ -10,6 +10,7 @@ import { resolveFfmpeg } from 'voice/binaries';
 import { captureScreen } from 'voice/capture';
 import { WorkerError } from './errors.mjs';
 import { createNativeWorkerHistory } from './native-history.mjs';
+import { appendConversationTitle, generateConversationTitle, initialConversationTitle } from './conversation-title.mjs';
 import { workerPerformanceEvent } from './performance.mjs';
 import { workerContextEvent } from './context-usage.mjs';
 import { maxFileBytes } from './attachments.mjs';
@@ -20,6 +21,17 @@ import { projectClaudeSessionPrefix, workerSessionPrefix } from './native-compos
 import { readNativeSkill } from './native-skills.mjs';
 
 const retryEvent = 'plugin:workpai/model-retry';
+export const healthEvent = 'plugin:workpai/run-health';
+const healthSchema = z.string().nullable();
+export const runHealthProjection = {
+  key: 'workPaiRunHealth', stateVersion: 1, stateSchema: healthSchema, init: () => null,
+  apply(state, event) {
+    if (event.type === 'turn/start' || event.type === 'turn/end') return null;
+    return event.type === healthEvent ? event.data.code : state;
+  },
+  wire: { viewSchema: healthSchema, view: state => state, summary: false },
+};
+
 const retrySchema = z.enum(['retry', 'headers-timeout', 'idle-timeout', 'connection-failed', 'stream-interrupted', 'output-limit']).nullable();
 export const modelRetryProjection = {
   key: 'workPaiModelRetry', stateVersion: 1, stateSchema: retrySchema, init: () => null,
@@ -103,7 +115,7 @@ async function readPrompt(content, view, { attachments, fileUploads }) {
   };
 }
 
-export function createNativeWorkerConversations(ctx, workers, resolveModel, worktrees) {
+export function createNativeWorkerConversations(ctx, workers, resolveModel, worktrees, organizerModel = () => null) {
   const views = new Map();
   async function submitPrompt(view, content, requestId, signal, mode = 'queue') {
     const { imageReceipts, ...prompt } = await readPrompt(content, view, ctx);
@@ -171,28 +183,55 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
     view.session.append('model/selection', view.model);
   }
 
+  async function updateTitle(view, agent, fallback, prompt) {
+    const { session } = agent;
+    const signal = AbortSignal.any([controller.signal, view.controller.signal, AbortSignal.timeout(60_000)]);
+    const isCurrent = expected => !signal.aborted && ctx.sessions.get(session.id) === session
+      && !ctx.workspaceRegistry.archivedSessionIds.includes(session.id)
+      && session.snapshotEvents().findLast(event => event.type === 'session/title')?.seq === expected.seq;
+    if (!isCurrent(fallback)) return;
+    const model = organizerModel() ?? view.agent.model.current();
+    const result = await generateConversationTitle(ctx.llm, model, prompt, signal);
+    // Compare event sequences so a manual rename to the same text still wins.
+    if (!result || result === fallback.data.title || !isCurrent(fallback)) return;
+    const accepted = appendConversationTitle(session, result);
+    if (!await ctx.sessions.flush(session)) throw new Error('Could not persist conversation title');
+    if (isCurrent(accepted)) publishProjectChat(ctx, agent, view.projectActivityAt);
+  }
+
   async function publishProjectActivity(view, entries) {
     const conversationId = view.scope.conversationId;
     const isArchived = () => ctx.workspaceRegistry?.archivedSessionIds?.includes(conversationId);
     const isPrompt = row => row.type === 'user' && !row.inherited && row.state !== 'cancelled';
     const updatedAt = Date.parse(entries.findLast(row => isPrompt(row) || row.type === 'resume')?.at);
-    if (!Number.isFinite(updatedAt) || updatedAt <= view.projectActivityAt || isArchived() || view.disposed) return;
+    if (isArchived() || view.disposed || updatedAt <= view.projectActivityAt) return;
+    if (!Number.isFinite(updatedAt)) {
+      // Only a transition from an empty chat may start a paid title request.
+      view.awaitingFirstPrompt = true;
+      return;
+    }
 
     if (view.projectActivityAt === undefined) {
       const { agent } = await ctx.sessionController.resolveAgent(conversationId);
       const session = agent?.session;
       if (!session || isArchived() || view.disposed) return;
-      if (!session.snapshotEvents().some(event => event.type === 'session/title')) {
-        const { text, fileAttachments, imageAttachments } = entries.find(isPrompt);
-        const line = text?.split(/\r?\n/u).find(value => /[\p{L}\p{N}\p{P}\p{S}]/u.test(value))?.trim();
-        const attachmentTitle = fileAttachments?.[0]?.name ?? (imageAttachments?.length ? '图片' : undefined);
-        const title = (line === '请查看附上的材料。' && attachmentTitle) || line || attachmentTitle || '项目会话';
-        session.append('session/title', { title: Array.from(title).slice(0, 48).join(''), messageSeqs: [], source: { kind: 'user' } });
+      const first = entries.find(isPrompt);
+      let fallback;
+      let prompt;
+      if (first && !session.snapshotEvents().some(event => event.type === 'session/title')) {
+        const initial = initialConversationTitle(first);
+        fallback = appendConversationTitle(session, initial.title);
+        if (view.awaitingFirstPrompt) prompt = initial.prompt;
       }
       if (!await ctx.sessions.flush(session)) throw new Error('项目会话标题尚未保存。');
       if (isArchived() || view.disposed) return;
       // The sidebar is keyed by the registered session, while Claude owns the actual turn.
       publishProjectChat(ctx, agent, updatedAt);
+      if (prompt) {
+        view.titleTask = updateTitle(view, agent, fallback, prompt).catch(error => {
+          if (!controller.signal.aborted && !view.disposed) ctx.logger.warn('Conversation title unavailable: %s', error.name);
+        });
+      }
     }
     ctx.emit('api-session/activity', conversationId, updatedAt);
     view.projectActivityAt = updatedAt;
@@ -241,6 +280,12 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
           appendPluginRecord(view.session, resumeEvent, { taskId: resumeTaskId ?? null });
         }
         const execution = snapshot.session?.execution;
+        const background = snapshot.task?.backgroundTasks?.some(row => row.status === 'running');
+        const health = snapshot.task?.health?.code ?? (background ? 'background' : undefined);
+        if (health !== view.health) {
+          view.health = health;
+          appendPluginRecord(view.session, healthEvent, { code: health ?? null });
+        }
         const retry = execution?.stage === 'retrying-model' ? execution.retryReason ?? 'retry' : undefined;
         if (retry !== view.retry) {
           view.retry = retry;
@@ -379,7 +424,7 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
         view.disposed = true;
         view.controller.abort();
         clearTimeout(view.timer);
-        await view.tail;
+        await Promise.all([view.tail, view.titleTask]);
         view.dispose();
       }
     },
@@ -618,7 +663,7 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
     async close() {
       controller.abort();
       unsubscribe();
-      await Promise.all([...views.values()].map(view => view.tail));
+      await Promise.all([...views.values()].flatMap(view => [view.tail, view.titleTask]));
       for (const view of views.values()) view.dispose();
       views.clear();
     },

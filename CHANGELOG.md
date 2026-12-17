@@ -1,5 +1,25 @@
 # 更新记录
 
+## 0.2.2 for Windows x64
+
+- **Ask Marina to follow up.** Choose desktop or WeChat from the menu of a running conversation. Switch channels or cancel follow-up without stopping the task. We fixed missed and duplicate reports in long conversations.
+- **Get a preview while away.** Link WeChat, message Marina once, then enable **Settings → Bots → WeChat → Reminders while away**. After a desktop task finishes and its queue clears, three idle minutes can trigger a preview of up to 500 characters for an unread result. Off by default.
+- **Spot stalled work sooner.** Watch for long pauses, repeated failures and unverified file or test results in the chat. WorkPai can retry a temporary network failure once when safe, before any model output or tool use.
+- **Track background commands and subagents.** With full access on Windows x64, ask WorkPai to start a local server, check its port and stop it later.
+- **Save earlier replies or code verbatim.** With write access, ask “Save the first version as index.html” in the same conversation.
+- **Find chats by title.** New chats and project conversations get a short title from the first text message. Your edits take priority.
+- **Install for your Windows account.** New installations default to `%USERPROFILE%\Programs\WorkPai`. You can choose another writable folder. Existing installations keep their location and scope.
+
+### 简体中文
+
+- **让 Marina 跟进正在执行的任务。** 打开项目会话或聊天菜单，选择「交给 Marina 跟进」，指定通过桌面或微信提醒。中途可以切换提醒方式或取消跟进，任务会继续执行。修复了部分长会话中汇报遗漏或重复的问题。
+- **离开电脑后，用微信接收结果预览。** 绑定微信并私聊 Marina 一次，在「设置 → 机器人 → 微信」开启「无人值守提醒」。从桌面直接发起的新任务成功完成、队列清空后，若电脑持续空闲 3 分钟且结果仍未读，WorkPai 会尝试发送最多 500 个字符的回复预览。此功能默认关闭。
+- **在原会话里发现任务异常。** 长时间没有进展、工具反复失败，或文件写入与测试结果需要核实时，会话里会出现提示。遇到临时网络故障，如果模型尚未输出、未调用工具且可以安全重试，WorkPai 会尝试自动接续一次。
+- **跟踪后台命令和子任务。** 在会话里可以看到后台任务是否还在运行。Windows x64 上的完全访问会话还能按要求启动本地开发服务、确认端口就绪，并在用完后停止服务。
+- **原样保存之前的回复或代码。** 在同一会话里说「把第一版代码保存为 index.html」，有写入权限时，WorkPai 可以直接取用原文，省去重新生成的等待。
+- **自动生成会话短标题。** 新项目会话和聊天会根据第一条文字消息生成标题，手动改名优先。
+- **Windows 新安装默认仅供当前用户使用。** 默认目录为 `%USERPROFILE%\Programs\WorkPai`，也可以选择其他可写目录。已有安装沿用原位置和安装范围。
+
 ## 0.2.1 for Windows x64
 
 - **Get files from your PC in WeChat.** Ask Marina to “send me the report on my desktop.” She can find files in common folders and ask which one you meant if several match. Link WeChat and keep WorkPai running and online. Images, videos and other files can be up to 24 MiB each.

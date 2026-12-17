@@ -31,6 +31,23 @@ async function fixture(t) {
   return { root, configDir, cwd, file, at, entry, read, write };
 }
 
+test('original reply reading keeps whitespace and omits private and unrelated blocks', async t => {
+  const { entry, read, write } = await fixture(t);
+  const text = '  title\r\n' + 'x'.repeat(31_000) + '  \r\n';
+  await write(entry(1, 'assistant', [{ type: 'thinking', thinking: 'private' }, { type: 'text', text },
+    { type: 'tool_use', name: 'Read', input: { file_path: 'x.txt' } }]),
+    entry(2, 'assistant', 'other', { sessionId: otherSessionId }),
+    entry(3, 'assistant', 'child', { isSidechain: true }),
+    entry(4, 'assistant', 'summary', { isCompactSummary: true }));
+  const original = await read({ forSource: true });
+  assert.equal(original.length, 1);
+  assert.equal(original[0].text, text);
+  assert.equal(original[0].reasoning, undefined);
+  const preview = (await read())[0].text;
+  assert.ok(preview.length <= 30_000);
+  assert.ok(preview.startsWith('title\n'));
+});
+
 test('reads chat and memory records across the former 32 MiB display limit', async t => {
   const { file, entry, read, write } = await fixture(t);
   const early = entry(1, 'user', '最早的工作区决定');
@@ -45,6 +62,29 @@ test('reads chat and memory records across the former 32 MiB display limit', asy
   const rows = await read({ messagesOnly: true, forMemory: true });
   assert.deepEqual(rows.map(row => row.id), ['user:row-1', 'assistant:final']);
   await assert.rejects(read({ messagesOnly: true }), { status: 409 });
+});
+
+test('recovery confirms a large image input by UUID in a long transcript without projecting other rows', async t => {
+  const { file, entry, read } = await fixture(t);
+  const input = entry(1, 'user', [
+    { type: 'text', text: '请看这张图。' },
+    { type: 'image', source: { data: 'a'.repeat(3 * 1024 * 1024) } },
+  ]);
+  const error = entry(2, 'assistant', input.uuid, { isApiErrorMessage: true });
+  await using handle = await open(file, 'w+');
+  await handle.write('\n' + JSON.stringify(input) + '\n' + JSON.stringify(error), 33 * 1024 * 1024);
+  assert.deepEqual(await read({ recoveryInputId: input.uuid }), [{ type: 'user', id: 'user:' + input.uuid }]);
+});
+
+test('recovery rejects uncertain receipts and ignores quoted, nested and foreign user IDs', async t => {
+  const { entry, read, write } = await fixture(t);
+  const options = { recoveryInputId: 'row-1' };
+  await write(entry(1, 'user', 'foreign', { sessionId: otherSessionId }),
+    entry(1, 'user', 'nested', { isSidechain: true }),
+    entry(3, 'assistant', 'row-1'), entry(4, 'user', 'row-1'));
+  assert.deepEqual(await read(options), []);
+  await write('{"uuid":"row-1","type":"user"');
+  await assert.rejects(read(options), { status: 409 });
 });
 
 test('normal conversation replay keeps transcript rows beyond the previous display window', async t => {

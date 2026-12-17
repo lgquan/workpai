@@ -1,6 +1,6 @@
 window.__ModuleLoader__.load({
   id: 'ui', chunk: 'client.wechat.js',
-  factory: require => ({ uiText, useUiLocale }) => {
+  factory: require => ({ uiText, useUiLocale, unattendedReminders }) => {
     const { createElement: h, useEffect, useState } = require('react');
     const { Button, Switch } = require('@deepseek-ai/dsh-client-ui-primitives');
     const labels = {
@@ -20,6 +20,7 @@ window.__ModuleLoader__.load({
       });
       const result = await response.json().catch(() => null);
       if (!response.ok || !result) throw new Error(result?.error || uiText('无法读取微信连接状态，请重试。', 'Could not load WeChat connection status. Try again.'));
+      if (!signal?.aborted) unattendedReminders.set(result.enabled === true && result.unattended === true);
       return result;
     }
 
@@ -38,6 +39,7 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState('');
       const [test, setTest] = useState('');
+      const reminderLabel = uiText('无人值守提醒', 'Reminders while away');
       useEffect(() => {
         if (busy) return;
         const controller = new AbortController();
@@ -86,7 +88,7 @@ window.__ModuleLoader__.load({
           status?.accountId && h('div', { className: 'workpai-wechat-switch' },
             h('span', null, uiText('启用', 'Enable')),
             h(Switch, { checked: status.enabled, label: uiText('启用微信机器人', 'Enable WeChat bot'), disabled: busy,
-              onChange: enabled => void change('enabled', { enabled }) }))),
+              onChange: enabled => void change('enabled', { enabled, bindingVersion: status.bindingVersion }) }))),
         status && h('div', { className: 'workpai-wechat-connection' },
           h('h3', null, uiText('连接', 'Connection')),
           h('div', { className: 'workpai-wechat-card' },
@@ -98,7 +100,17 @@ window.__ModuleLoader__.load({
             status.accountId && h('div', { className: 'workpai-wechat-row' },
               h('div', null, h('div', null, uiText('最近消息', 'Last message')),
                 h('p', null, lastMessage(status.lastReceived))),
-              h(Button, { variant: 'outline', disabled: busy || !status.enabled, onClick: () => void change('test') }, uiText('测试连通性', 'Test connection'))))),
+              h(Button, { variant: 'outline', disabled: busy || !status.enabled, onClick: () => void change('test') }, uiText('测试连通性', 'Test connection'))),
+            status.accountId && h('div', { className: 'workpai-wechat-row' },
+              h('div', { className: 'workpai-wechat-reminder' },
+                h('div', null, reminderLabel),
+                h('p', null, uiText('任务完成后，若电脑持续空闲 3 分钟且你尚未查看结果，Marina 会把会话名和回复预览发到微信。',
+                  'If your computer stays idle for 3 minutes after a task finishes and you haven’t seen the result, Marina will send the chat title and a reply preview to WeChat.')),
+                status.unattended && status.enabled && !status.hasPrivateChat && h('p', null,
+                  uiText('请先在微信里给 Marina 发一条私聊消息。', 'Send Marina a private message on WeChat first.'))),
+              h('div', { className: 'workpai-wechat-switch' },
+                h(Switch, { checked: status.unattended, label: reminderLabel, disabled: busy || !!status.qr || !status.enabled,
+                  onChange: unattended => void change('unattended', { unattended, bindingVersion: status.bindingVersion }) }))))),
         status?.qr && h('div', { className: 'workpai-wechat-qr' },
           h('img', { src: status.qr.image, width: 220, height: 220, alt: uiText('微信机器人绑定二维码', 'WeChat bot QR code') }),
           h('p', { role: 'status' }, status.qr.scanned ? uiText('已扫码，请在手机微信上确认。', 'QR code scanned. Confirm in WeChat on your phone.') : uiText('打开手机微信扫一扫，然后确认绑定。', 'Scan with WeChat on your phone and confirm to link your account.')),

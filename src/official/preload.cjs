@@ -45,6 +45,11 @@ if (process.isMainFrame) {
     desktop.openKnowledgeFolder = (library, kind, id) => ipcRenderer.invoke('official:open-knowledge-folder', library, kind, id);
     desktop.skillFile = (id, action) => ipcRenderer.invoke('official:skill-file', id, action);
     desktop.settings = (action, arg, value) => ipcRenderer.invoke('official:desktop-settings', action, arg, value);
+    desktop.onHostRestarted = listener => {
+      const receive = () => listener();
+      ipcRenderer.on('official:host-restarted', receive);
+      return () => ipcRenderer.removeListener('official:host-restarted', receive);
+    };
     ipcRenderer.on('official:update-available', () => {
       window.dispatchEvent(new Event('workpai-update-changed'));
     });

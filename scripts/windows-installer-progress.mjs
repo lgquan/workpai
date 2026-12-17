@@ -249,7 +249,14 @@ export async function withInstallerProgress(directory, payload, build, { thin = 
     await readFile(new URL('./installer/wizard.nsh', import.meta.url), 'utf8'),
   ].join('\n');
   await updateTemplate(directory, 'installer.nsi', [
-    ['          ${andIf} ${Silent}', '          ${andIf} ${Silent}\n          ${andIf} $wizardHandle == ""'],
+    // NSIS already knows /D= here. SetOutPath would create that folder before validation.
+    ['  SetOutPath $INSTDIR', '  InitPluginsDir\n  SetOutPath $PLUGINSDIR'],
+    // When both scopes exist, silent mode must respect the scope selected in .onInit.
+    ['          ${andIf} ${Silent}', [
+      '          ${andIf} ${Silent}',
+      '          ${andIf} $installMode == "all"',
+      '          ${andIf} $wizardHandle == ""',
+    ].join('\n')],
     ['!include "allowOnlyOneInstallerInstance.nsh"', '!ifndef BUILD_UNINSTALLER\nVar wizardHandle\n!endif\n!include "allowOnlyOneInstallerInstance.nsh"'],
     ['    !insertmacro initMultiUser', '    !insertmacro initMultiUser\n    Call workpaiInit'],
     ['  !include "installUtil.nsh"', '  !include "installUtil.nsh"\n' + header],

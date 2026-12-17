@@ -9,13 +9,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createManagement } from './management.mjs';
 
 const target = { workspaceId: 'project', conversationId: 'chat', runId: 'turn' };
-async function fixture(t, overrides = {}, workspace = { path: '/project', title: '官网', sessionIds: ['chat'] }) {
+async function fixture(t, overrides = {}, workspace = { path: '/project', title: '官网', sessionIds: ['chat'] }, table) {
   const events = new EventEmitter();
   const tools = new Map();
   const agent = { id: 'marina', session: {}, ctx: { tools: { register: tool => tools.set(tool.name, tool) } } };
   const ctx = {
     on(name, fn) { events.on(name, fn); return () => events.off(name, fn); },
-    storageDomain: { open: async () => ({ table: () => ({ get() {}, async put() {} }) }) },
+    storageDomain: { open: async () => ({ table: () => table ?? { get() {}, async put() {} } }) },
     workspaceRegistry: { get: () => workspace, archivedSessionIds: [] }, logger: console,
   };
   const delivered = [];
@@ -23,7 +23,7 @@ async function fixture(t, overrides = {}, workspace = { path: '/project', title:
   const management = await createManagement(ctx, {
     projectRun: (_path, _conversation, id) => id === run.runId ? run : undefined,
     followups: { destination: () => 'mobile', send: (...args) => { delivered.push(args); return 'sent'; } }, ...overrides,
-  }, { accessibleConversationIds: () => workspace.sessionIds }, { current: () => true, originExists: () => true,
+  }, { accessibleConversationIds: () => workspace.sessionIds }, { current: () => true, reportSession: id => id,
     locate: async () => ({ directory: workspace.path, temporary: workspace.temporary, title: workspace.title }) });
   t.after(() => management.close());
   management.register(agent, () => {});
@@ -180,12 +180,232 @@ test('only a claimed Marina request can subscribe, then the original channel rec
   archived.push(target.conversationId);
   claim('继续执行', 2);
   await assert.rejects(execute('control_project_run', { ...target, action: 'resume' }), /请先恢复归档会话/u);
+  archived.pop();
   Object.assign(run, { phase: 'completed', status: 'completed', reply: '已写入首页，待验收' });
   events.emit('workpai/project-worker-changed', 'chat');
   await delay(220);
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0][0], 'mobile');
   assert.match(delivered[0][1], /已写入首页，待验收/u);
+});
+
+function desktopBridge() {
+  const state = { binding: 'private-mobile', sent: [] };
+  const followups = {
+    desktopTarget: () => state.binding,
+    accepts: id => id === 'desktop' || id === state.binding,
+    send(id, text, _key, valid) {
+      assert.equal(valid(), true);
+      state.sent.push({ id, text });
+      return 'sent';
+    },
+  };
+  return { state, followups };
+}
+
+test('a desktop follow-up requires the actual request and matching WeChat binding, then sends only that result', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { state, followups } = desktopBridge();
+  const { claim, execute, run } = await fixture(t, { followups });
+  const follow = channel => execute('follow_project_run', { ...target, action: 'follow', channel });
+  claim('帮我跟进微信项目', 1, 'desktop-1');
+  assert.equal((await follow()).channel, 'desktop');
+  await assert.rejects(follow('wechat'), /明确说明/u);
+  claim('完成后别发微信', 2, 'desktop-2');
+  await assert.rejects(follow('wechat'), /明确说明/u);
+  claim('帮我跟进这个项目的任务，完成后发到我微信上', 3, 'desktop-3');
+  await assert.rejects(follow(), /channel=wechat/u);
+  state.binding = 'replacement';
+  await assert.rejects(follow('wechat'), /微信绑定/u);
+  claim('完成后发微信', 4, 'desktop-4');
+  const result = await follow('wechat');
+  assert.equal(result.channel, 'wechat');
+  assert.ok(!JSON.stringify(result).includes(state.binding));
+  claim('继续帮我跟进', 5, 'desktop-5');
+  assert.equal((await follow()).channel, 'wechat');
+  Object.assign(run, { status: 'completed', reply: '首页已经调整' });
+  t.mock.timers.tick(120);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(state.sent.map(row => row.id), ['replacement']);
+  assert.match(state.sent[0].text, /首页已经调整/u);
+});
+
+test('desktop users can switch or cancel the current reminder without stopping the task', async t => {
+  const { followups } = desktopBridge();
+  const choices = [];
+  followups.onChoice = runId => choices.push(runId);
+  const { claim, execute, run } = await fixture(t, { followups });
+  const update = (action, channel) => execute('follow_project_run', { ...target, action, channel });
+  claim('完成后发微信', 1, 'desktop-1');
+  await update('follow', 'wechat');
+  claim('改成桌面提醒', 2, 'desktop-2');
+  assert.equal((await update('follow', 'desktop')).channel, 'desktop');
+  claim('取消微信提醒', 3, 'desktop-3');
+  assert.equal((await update('cancel')).channel, 'desktop');
+  claim('完成后微信通知我', 4, 'desktop-4');
+  await update('follow', 'wechat');
+  claim('不要再提醒了', 5, 'desktop-5');
+  assert.equal((await update('cancel')).following, false);
+  assert.deepEqual(choices, Array(5).fill(target.runId));
+  assert.equal(run.status, 'running');
+});
+
+test('a desktop answer keeps the active channel and a resumed run can request its own WeChat report', async t => {
+  const { followups, state } = desktopBridge();
+  const delegation = { async control({ action }, request) {
+    if (action === 'answer') return { action, runId: target.runId };
+    const next = { ...target, directory: '/project', runId: 'resumed' };
+    await request.prepareFollowup(next);
+    return { action, runId: next.runId };
+  } };
+  let watches;
+  const table = { get() {}, put(_key, rows) { watches = rows; } };
+  const { claim, execute, run } = await fixture(t, { followups, delegation }, undefined, table);
+  claim('跟进首页测试，结果发微信', 1, 'desktop-1');
+  await execute('follow_project_run', { ...target, action: 'follow', channel: 'wechat' });
+  claim('选第一项', 2, 'desktop-2');
+  assert.equal((await execute('control_project_run', { ...target, action: 'answer' })).channel, 'wechat');
+  Object.assign(run, { status: 'interrupted', resumable: true });
+  claim('继续，完成后发微信', 3, 'desktop-3');
+  const result = await execute('control_project_run', { ...target, action: 'resume', channel: 'wechat' });
+  assert.equal(result.channel, 'wechat');
+  assert.equal(result.runId, 'resumed');
+  assert.equal(watches.find(item => item.runId === result.runId).destination, state.binding);
+});
+
+test('a held WeChat choice survives browsing and a desktop folder clarification but not a reversal or re-pair', async t => {
+  for (const step of ['folder', 'revoke', 'replace']) {
+    const { state, followups } = desktopBridge();
+    let submissions = 0;
+    const delegation = {
+      async browse() { return { entries: [] }; },
+      async delegate(_input, request) {
+        const accepted = { ...target, directory: '/project' };
+        await request.prepareFollowup(accepted);
+        submissions++;
+        return accepted;
+      },
+    };
+    const { claim, execute } = await fixture(t, { followups, delegation });
+    claim('新建项目，完成后发微信', 1, 'desktop-1');
+    await execute('hold_project_request', {});
+    await execute('browse_filesystem', { action: 'drives' });
+    claim(step === 'revoke' ? '不要发微信了，先等一下' : '看看还有哪些盘', 2, 'desktop-2');
+    await execute('hold_project_request', { action: 'keep' });
+    if (step === 'replace') state.binding = 'replacement';
+    claim('就在桌面上建', 3, 'desktop-3');
+    const submit = execute('delegate_project_task', { channel: 'wechat', task: '做主页', title: '主页',
+      directory: '/project', note: '网站', usePreviousRequest: true });
+    if (step === 'folder') assert.equal((await submit).channel, 'wechat');
+    else await assert.rejects(submit, step === 'revoke' ? /明确说明/u : /微信绑定/u);
+    assert.equal(submissions, step === 'folder' ? 1 : 0);
+  }
+});
+
+test('a binding lost during submission leaves the accepted chat intact and never forwards to the replacement', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { state, followups } = desktopBridge();
+  let count = 0;
+  const delegation = { async delegate(_input, request) {
+    const accepted = { ...target, directory: '/project' };
+    await request.prepareFollowup(accepted);
+    count++;
+    state.binding = 'replacement';
+    return accepted;
+  } };
+  const { claim, execute, run } = await fixture(t, { followups, delegation });
+  claim('开个聊天写首页，完成后微信提醒我', 1, 'desktop-1');
+  const submit = () => execute('delegate_project_task', { task: '写首页', title: '首页', temporary: true, channel: 'wechat' });
+  const result = await submit();
+  assert.equal(result.following, false);
+  assert.match(result.notice, /任务已提交/u);
+  assert.equal((await submit()).duplicate, true);
+  assert.equal(count, 1);
+  run.status = 'completed';
+  t.mock.timers.tick(120);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(state.sent, []);
+});
+
+test('archived conversations and replaced WeChat targets lose their subscription before delivery', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const action of ['archive', 'replace']) {
+    let accepts = true;
+    const sent = [];
+    const { claim, execute, run, archived, management } = await fixture(t, {
+      followups: { destination: () => 'mobile', accepts: () => accepts, send: () => sent.push(true) },
+    });
+    claim('帮我跟进');
+    await execute('follow_project_run', { ...target, action: 'follow' });
+    if (action === 'archive') archived.push(target.conversationId);
+    else accepts = false;
+    run.status = 'completed';
+    t.mock.timers.tick(120);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(sent, []);
+    assert.equal(management.isFollowing({ id: 'project', path: '/project' }, 'chat'), false);
+  }
+});
+
+test('missing summaries keep the correct interaction, run state or health warning and verification', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const cases = [
+    [{ phase: 'question', questions: [{ id: 'q', questions: [] }] }, '需要答复'],
+    [{ phase: 'approval', approvalIds: ['approve'] }, '请在桌面审核操作'],
+    [{ phase: 'question', questions: [{ id: 'q', requiresDesktop: true, questions: [] }] }, '请在桌面审核项目规则'],
+    [{ health: { alertId: 'alert-1', message: '进展暂时未知' } }, '本轮仍在进行中。进展暂时未知'],
+    [{ status: 'completed', verification: '测试结果尚待确认', reply: '长'.repeat(2000) }, '本轮已结束'],
+    [{ status: 'failed' }, '执行失败'],
+    [{ status: 'cancelled' }, '已停止'],
+    [{ status: 'interrupted' }, '执行中断'],
+  ];
+  for (const [next, expected] of cases) {
+    const { claim, execute, run, delivered } = await fixture(t);
+    claim('帮我跟进');
+    await execute('follow_project_run', { ...target, action: 'follow' });
+    Object.assign(run, next);
+    t.mock.timers.tick(120);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(delivered.length, 1);
+    const [destination, text, , , , options] = delivered[0];
+    assert.equal(destination, 'mobile');
+    assert.equal(options.status, expected);
+    assert.ok(options.fallback.includes(expected));
+    assert.match(options.fallback, /官网.*\n[\s\S]*在 WorkPai 中查看/u);
+    assert.doesNotMatch(options.fallback, /任务已完成/u);
+    if (next.verification) {
+      assert.match(text, /本轮工具核验：测试结果尚待确认\nWorker 原回复：/u);
+      assert.match(options.fallback, /测试结果尚待确认/u);
+      assert.ok(text.length <= 1700);
+    }
+  }
+});
+
+test('a failed follow-up reservation retries only subscription after acceptance', async t => {
+  for (const canRepair of [true, false]) {
+    let submissions = 0;
+    let writes = 0;
+    const storage = { get() {}, async put() {
+      writes++;
+      if (!canRepair || writes === 1) throw new Error('storage unavailable');
+    } };
+    const delegation = { async delegate(_input, request) {
+      const accepted = { ...target, directory: '/project' };
+      await request.prepareFollowup(accepted);
+      assert.equal(writes, 1);
+      submissions++;
+      return accepted;
+    } };
+    const { claim, execute } = await fixture(t, { delegation }, undefined, storage);
+    claim('帮我做个首页');
+    const send = () => execute('delegate_project_task', { workspaceId: 'project', task: '做一个首页', title: '首页' });
+    const result = await send();
+    assert.equal(result.following, canRepair);
+    if (!canRepair) assert.match(result.notice, /任务已提交，跟进尚未确认/u);
+    assert.equal((await send()).duplicate, true);
+    assert.equal(writes, 2);
+    assert.equal(submissions, 1);
+  }
 });
 
 test('a delegated temporary chat passes the brief once and reports the result to the original channel', async t => {

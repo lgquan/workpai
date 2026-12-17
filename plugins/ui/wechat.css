@@ -49,6 +49,7 @@
 
 .workpai-wechat-row { flex-wrap: wrap; justify-content: space-between; padding: 14px 16px; font-size: 14px; }
 .workpai-wechat-row + .workpai-wechat-row { border-top: 1px solid var(--dsw-alias-settings-card-stroke); }
+.workpai-wechat-reminder { flex: 1; min-width: 0; }
 .workpai-wechat-account { overflow-wrap: anywhere; }
 .workpai-wechat-qr { display: grid; justify-items: center; gap: 8px; text-align: center; }
 .workpai-wechat-qr img { display: block; max-width: 100%; height: auto; }

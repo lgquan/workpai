@@ -112,6 +112,53 @@ async function workerStatus(request, detail, status) {
   assert.fail(`Worker chat did not reach ${status}`);
 }
 
+test('desktop reminders receive one commit per Worker turn and never enroll a Marina assignment', async t => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const fixture = await workerFixture(t, async ({ promptId, prompt, onEvent }) => {
+    await onEvent({ type: 'started', sessionId: sdkSession });
+    await onEvent({ type: 'chat-input', id: promptId });
+    if (prompt === 'first') {
+      started.resolve();
+      await release.promise;
+    }
+    await onEvent({ type: 'chat-turn', inputIds: [promptId], assistantId: prompt, status: 'completed', output: 'Ready' });
+    return { text: 'Ready', sessionId: sdkSession };
+  }, { workerOnly: true });
+  t.after(release.resolve);
+  const { service, workspace } = fixture;
+  const receipts = [];
+  const scope = { workerId: projectWorkerId, conversationId: 'session-main', cwd: workspace, resolveModel: () => selectedModel };
+  const stop = service.onWorkerChanged((conversationId, worker, event) => {
+    if (event && worker === projectWorkerId) receipts.push({ ...event, running: service.projectWorkerRunning(conversationId) });
+  });
+  t.after(stop);
+  const first = { ...scope, id: randomUUID(), fromProjectComposer: true, text: 'first' };
+  const last = { ...first, id: randomUUID(), text: 'last' };
+  await service.createWorkerSession(first);
+  await started.promise;
+  await service.createWorkerSession(last);
+  await service.createWorkerSession(last);
+  release.resolve();
+  async function drain() {
+    for (let i = 0; i < 200 && service.projectWorkerRunning(scope.conversationId); i++) await delay(10);
+    assert.equal(service.projectWorkerRunning(scope.conversationId), false);
+    await service.readWorkerSession(scope);
+  }
+  await drain();
+  const assigned = { ...scope, id: randomUUID(), workspaceId: 'work', text: 'assigned' };
+  await service.delegateProjectMessage(assigned);
+  await drain();
+  assert.deepEqual(receipts, [
+    { type: 'submitted', runId: first.id, running: true, desktop: true, directory: workspace },
+    { type: 'submitted', runId: last.id, running: true, desktop: true, directory: workspace },
+    { type: 'completed', runId: first.id, running: true, messageId: 'assistant:first:' + sdkSession },
+    { type: 'completed', runId: last.id, running: false, messageId: 'assistant:last:' + sdkSession },
+    { type: 'submitted', runId: assigned.id, running: true, desktop: false, directory: workspace },
+    { type: 'completed', runId: assigned.id, running: false, messageId: 'assistant:assigned:' + sdkSession },
+  ]);
+});
+
 test('project composer loads explicit DSH skills per turn and preserves the user text', async t => {
   const lookups = [];
   const runs = [];
@@ -980,6 +1027,265 @@ test('project steering moves only the selected queue row and delivers direct inp
     [['user:' + selected, admittedAt], ['user:' + direct, admittedAt]]);
   assert.deepEqual(entries.filter(row => row.type === 'user').map(row => row.id).sort(),
     [first, waiting, selected, direct, late].map(id => 'user:' + id).sort());
+});
+
+test('direct and subscribed runs publish independent health, clear on progress, and keep the same execution', async t => {
+  const inputs = new Map();
+  const ready = Promise.withResolvers();
+  const fixture = await workerFixture(t, async input => {
+    await input.onEvent({ type: 'started', sessionId: randomUUID() });
+    await input.onEvent({ type: 'execution', stage: 'waiting-model' });
+    inputs.set(input.promptId, input);
+    if (inputs.size === 2) ready.resolve();
+    await once(input.signal, 'abort');
+    input.signal.throwIfAborted();
+  });
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+  const ids = [randomUUID(), randomUUID()];
+  const scope = { cwd: fixture.workspace, workerId: projectWorkerId, resolveModel: () => selectedModel };
+  for (const [index, conversationId] of ['session-main', 'session-unused'].entries()) {
+    await fixture.service.createWorkerSession({ ...scope, conversationId, id: ids[index], text: 'check' });
+  }
+  await ready.promise;
+  for (let i = 0; i < 42; i++) {
+    await inputs.get(ids[1]).onEvent({ type: 'chat-reasoning', id: 'a', text: 'tick ' + i });
+    t.mock.timers.tick(15_000);
+  }
+  const run = () => fixture.service.projectRun(scope.cwd, 'session-main', ids[0]);
+  assert.equal(run().health.code, 'model');
+  assert.equal(run().status, 'running');
+  const current = await fixture.service.readWorkerSession({ ...scope, conversationId: 'session-main' });
+  assert.equal(current.task.health.alertId, run().health.alertId);
+  assert.equal(fixture.service.projectRun(scope.cwd, 'session-unused', ids[1]).health, undefined);
+  await inputs.get(ids[0]).onEvent({ type: 'chat-text', id: 'b', text: 'back' });
+  assert.equal(run().health, undefined);
+  assert.equal(run().status, 'running');
+});
+
+test('a repeated failure clears on successful edits, and only observed delivery evidence survives restart', async t => {
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const diagnostics = [];
+  const fixture = await workerFixture(t, async input => {
+    await input.onEvent({ type: 'started', sessionId: randomUUID() });
+    entered.resolve(input);
+    await Promise.race([finish.promise, once(input.signal, 'abort')]);
+    return { text: 'Everything passed.' };
+  }, { diagnostics: { write: async (_, name, data) => {
+    if (name === 'app.worker.health') diagnostics.push(data);
+  } } });
+  const id = randomUUID();
+  const scope = { cwd: fixture.workspace, conversationId: 'session-main', workerId: projectWorkerId };
+  await fixture.service.createWorkerSession({ ...scope, id, text: '改首页、完成英文适配、跑测试', resolveModel: () => selectedModel });
+  const input = await entered.promise;
+  const read = () => fixture.service.projectRun(scope.cwd, scope.conversationId, id);
+  async function write(target, failure) {
+    const event = { type: 'activity', tool: 'Write', id: randomUUID(), target };
+    await input.onEvent({ ...event, state: 'running' });
+    await input.onEvent({ ...event, state: failure ? 'failed' : 'completed', attempt: { kind: 'write', failure } });
+  }
+  for (let index = 0; index < 3; index++) await write('index.html', 'private_digest');
+  const alertId = read().health.alertId;
+  await write('index.html', 'private_digest');
+  assert.equal(read().health.alertId, alertId);
+  await write('index.html');
+  assert.equal(read().health, undefined);
+  await write('locales/en.json');
+  assert.equal(read().verification, undefined);
+  finish.resolve();
+  for (let count = 0; count < 100 && read().status === 'running'; count++) await delay(10);
+  assert.equal(read().status, 'completed');
+  assert.deepEqual(diagnostics.map(row => row.outcome), ['repeat', 'tool-settled']);
+  assert.ok(diagnostics.every(row => row.modelCalls === 0 && row.batchId === alertId && row.operationId === id));
+  assert.doesNotMatch(JSON.stringify(diagnostics), /private_digest|index\.html/u);
+  assert.match(read().verification, /已写入首页文件 index.html.*已写入英文资源 locales\/en.json.*测试待验证/u);
+  const before = read();
+  await fixture.restart(state => {
+    assert.doesNotMatch(JSON.stringify(state.tasks), /private_digest/u);
+  });
+  assert.equal(read().verification, before.verification);
+  assert.equal((await fixture.service.readWorkerSession(scope)).task.verification, before.verification);
+});
+
+test('a project stays active until dependent background runs settle, persisting each run and only one reply', async t => {
+  const ready = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const fixture = await workerFixture(t, async input => {
+    await input.onEvent({ type: 'started', sessionId: sdkSession });
+    const report = (runId, status, extra) => input.onEvent({ type: 'background', taskId: 'child', taskType: 'local_agent',
+      runId, status, ...extra });
+    await report('one', 'running');
+    await report('one', 'running', { parentTaskId: 'parent', toolUseId: 'tool' });
+    await report('two', 'running');
+    await report('one', 'completed');
+    await report('one', 'running');
+    ready.resolve();
+    await finish.promise;
+    await report('two', 'completed');
+    return { sessionId: sdkSession, text: 'final' };
+  });
+  const runId = randomUUID();
+  const scope = { cwd: fixture.workspace, conversationId: 'session-main', workerId: projectWorkerId };
+  const read = () => fixture.service.projectRun(scope.cwd, scope.conversationId, runId);
+  await fixture.service.createWorkerSession({ ...scope, id: runId, text: 'build', resolveModel: () => selectedModel });
+  await ready.promise;
+  try {
+    assert.equal(read().phase, 'background');
+    assert.equal(read().reply, undefined);
+    assert.deepEqual(read().backgroundTasks.map(task => task.status), ['completed', 'running']);
+    assert.equal(read().backgroundTasks[0].parentTaskId, 'parent');
+  } finally { finish.resolve(); }
+  for (let i = 0; i < 100 && !read().reply; i++) await delay(10);
+  assert.equal(read().reply, 'final');
+  await fixture.restart(state => {
+    const task = state.tasks.find(task => task.id === runId);
+    task.backgroundTasks.push({ taskType: 'local_service', status: 'ready' });
+    state.activeServiceRuns = [runId];
+  });
+  assert.deepEqual(read().backgroundTasks.map(task => task.status), ['completed', 'completed', 'interrupted']);
+  assert.equal(read().reply, 'final');
+});
+
+async function transientFixture(t, scenario) {
+  const id = randomUUID();
+  const calls = [];
+  let report;
+  let closed = 0;
+  let model = selectedModel;
+  const fixture = await workerFixture(t, async input => {
+    assert.equal(calls.length, closed);
+    calls.push(input);
+    const at = new Date().toISOString();
+    await input.onEvent({ type: 'started', sessionId: sdkSession });
+    await input.onEvent({ type: 'chat-input', id: input.promptId });
+    fixture.history.set(sdkSession, calls.map(row => ({
+      type: 'user', id: 'user:' + row.promptId, text: row.prompt, at,
+    })));
+    report({ type: 'start', requestId: 'request', at });
+    if (calls.length > 1 && scenario !== 'exhausted') {
+      const inputIds = [input.promptId];
+      if (scenario === 'steer') {
+        await fixture.service.createWorkerSession({ ...scope, id: randomUUID(), text: 'keep the title', mode: 'steer' });
+        for await (const message of input.messages) {
+          await input.onEvent({ type: 'chat-input', id: message.id, sameTurnAs: input.promptId, admittedAt: at });
+          inputIds.push(message.id);
+          break;
+        }
+      }
+      await input.onEvent({ type: 'chat-turn', inputIds, status: 'completed', output: 'done' });
+      return { sessionId: sdkSession, text: 'done' };
+    }
+    if (scenario === 'write') await input.onEvent({ type: 'activity', state: 'running', id: 'write', tool: 'Write' });
+    if (scenario === 'output') report({ type: 'output', requestId: 'request', at, outputKind: 'text' });
+    if (scenario === 'switch') model = { ...selectedModel, model: 'changed' };
+    report({ type: 'end', requestId: 'request', at, httpStatus: scenario === 'quota' ? 402 : 503 });
+    await input.onEvent({ type: 'chat-turn', status: 'failed', inputIds: [input.promptId] });
+    throw new Error('temporary');
+  }, {
+    resolveProjectModel: () => model,
+    models: { select: async selection => selection, resolve: async selection => ({ ...selection, baseUrl: 'http://localhost:7' }) },
+    async startGateway({ onModelActivity }) {
+      report = onModelActivity;
+      return { async close() { closed++; } };
+    },
+  });
+  const scope = { cwd: fixture.workspace, conversationId: 'session-main', workerId: projectWorkerId,
+    fromProjectComposer: true, resolveModel: () => selectedModel };
+  await fixture.service.createWorkerSession({ ...scope, id, text: 'read this' });
+  const read = () => fixture.service.readWorkerSession(scope);
+  async function until(predicate) {
+    for (let i = 0; i < 300; i++) {
+      const view = await read();
+      if (predicate(view.task)) return view;
+      await delay(15);
+    }
+    assert.fail('Unexpected recovery state: ' + (await read()).task.status);
+  }
+  return { fixture, scope, id, calls, until };
+}
+
+test('safe model recovery is bounded, closes the first query and preserves one visible input and subscription ID', async t => {
+  const { fixture, scope, id, calls, until } = await transientFixture(t, 'resume');
+  await until(task => task.recovery);
+  await assert.rejects(fixture.service.createWorkerSession({ ...scope, id: randomUUID(), resumeFrom: id }), { status: 409 });
+  const { task, entries } = await until(task => task.status === 'completed');
+  assert.equal(calls.length, 2);
+  assert.equal(task.id, id);
+  assert.equal(task.recovery.attemptId, calls[1].promptId);
+  assert.notEqual(calls[1].promptId, id);
+  assert.match(calls[1].prompt, /^继续处理/u);
+  assert.equal(task.recovery.reason, 'HTTP_503');
+  assert.equal(fixture.service.projectRun(scope.cwd, scope.conversationId, id).reply, 'done');
+  assert.deepEqual(entries.filter(row => row.type === 'user').map(row => row.text), ['read this']);
+  await fixture.restart();
+  assert.equal(calls.length, 2);
+});
+
+test('quota, tool dispatch or partial output preclude automatic recovery', async t => {
+  for (const scenario of ['quota', 'write', 'output']) {
+    const { until, calls } = await transientFixture(t, scenario);
+    assert.equal((await until(task => task.status === 'failed')).task.recovery, undefined);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('steering during recovery keeps the visible original input as its parent after restart', { timeout: 7500 }, async t => {
+  const { fixture, scope, id, until } = await transientFixture(t, 'steer');
+  await until(task => task.status === 'completed');
+  await fixture.restart();
+  const { entries, turnMetrics } = await fixture.service.readWorkerSession(scope);
+  const users = entries.filter(row => row.type === 'user');
+  assert.deepEqual(users.map(row => row.text), ['read this', 'keep the title']);
+  assert.equal(users[1].steeredAfter, id);
+  assert.deepEqual(turnMetrics.at(-1).inputIds.map(inputId => 'user:' + inputId), users.map(row => row.id));
+});
+
+test('user stop and shutdown cancel backoff; a crash before claim resumes once and after claim requires review', async t => {
+  const { fixture, scope, calls, until, id } = await transientFixture(t, 'resume');
+  await until(task => task.recovery);
+  await fixture.service.stopProjectRun({ ...scope, runId: id, signal: AbortSignal.timeout(1000) });
+  await until(task => task.status === 'cancelled');
+  await fixture.restart();
+  assert.equal(calls.length, 1);
+  await fixture.restart(state => {
+    const task = state.tasks.find(row => row.id === id);
+    task.status = 'running';
+    task.recovery.retryAt = new Date().toISOString();
+  });
+  fixture.service.recoverFollowUps();
+  await until(task => task.status === 'completed');
+  assert.equal(calls.length, 2);
+  await fixture.restart(state => {
+    state.tasks.find(row => row.id === id).status = 'running';
+  });
+  await until(task => task.status === 'interrupted');
+  assert.equal(calls.length, 2);
+  const closing = await transientFixture(t, 'resume');
+  await closing.until(task => task.recovery);
+  closing.fixture.service.beginShutdown();
+  await closing.until(task => task.status === 'interrupted');
+  await closing.fixture.restart();
+  assert.equal(closing.calls.length, 1);
+  await closing.until(task => task.status === 'interrupted');
+  await closing.fixture.restart(state => {
+    const task = state.tasks.find(row => row.id === closing.id);
+    task.status = 'running';
+    task.recovery.retryAt = new Date().toISOString();
+  });
+  await closing.until(task => task.status === 'queued');
+  // Explicit exit before startup has scheduled the queue invalidates this retry.
+  await closing.fixture.restart();
+  await closing.until(task => task.status === 'interrupted');
+  assert.equal(closing.calls.length, 1);
+});
+
+test('a changed model invalidates the delayed attempt and repeated failures consume only one retry', async t => {
+  const changed = await transientFixture(t, 'switch');
+  const failed = await transientFixture(t, 'exhausted');
+  await changed.until(task => task.status === 'interrupted');
+  await failed.until(task => task.status === 'failed');
+  assert.equal(changed.calls.length, 1);
+  assert.equal(failed.calls.length, 2);
 });
 
 test('a pending Claude project message survives shutdown and starts once after recovery', async t => {

@@ -179,7 +179,8 @@ export function createClaudeProgress(submitted, emit) {
     const runId = identifier(message.run_id);
     const existing = agents.get(id);
     if (message.subtype === 'task_started') {
-      if (message.task_type !== 'local_agent' || message.is_backgrounded || message.ambient || message.skip_transcript) return;
+      if (message.task_type !== 'local_agent' || message.ambient || message.skip_transcript
+          || (message.is_backgrounded && !runId)) return;
       if (existing && (!runId || (existing.runId && runId <= existing.runId))) return;
       const toolUseId = identifier(message.tool_use_id);
       const parentId = identifier(message.parent_task_id);

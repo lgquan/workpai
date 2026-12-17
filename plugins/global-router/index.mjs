@@ -201,13 +201,27 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
     if (event.type === 'turn/end') scheduleSegment(session);
   });
 
+  function recordProgress(session, references) {
+    if (!session || !ensureCurrentReferences(session.id) || !referencesCurrent(references)) throw new Error('项目范围已变化。');
+    memory.recordProjectUses(session, references);
+  }
+
   const management = progress && progressServices.followups && await createManagement(ctx, progressServices, projects, {
     current: id => !closing && isGlobalRouter(id) && ensureCurrentReferences(id),
-    originExists(id) {
+    reportSession(id) {
       const state = readState();
-      return state.sessionId === id || state.history?.some(row => row.sessionId === id);
+      if (state.retiringId && !state.preserveRetiring) return;
+      if (state.sessionId === id) return id;
+      // Natural segments belong to one conversation. A history entry without
+      // a length marks an access-scope reset and ends that continuity.
+      for (const row of state.history ?? []) {
+        if (!row.length) break;
+        if (row.sessionId === id) return state.sessionId;
+      }
     },
     locate: progress.resolveSource,
+    openDesktop: () => enqueue(open),
+    recordDesktop: (id, references) => recordProgress(ctx.sessions.get(id), references),
   });
   const stop = ctx.on('agent/created', ({ agent }) => {
     if (!isGlobalRouter(agent.id)) return;
@@ -352,10 +366,7 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
             ({ title, body, project, day, period, startedOn, endedOn, updatedAt, historical: Boolean(historical) })) }) };
       },
     });
-    management?.register(agent, references => {
-      if (!ensureCurrentReferences(agent.id) || !referencesCurrent(references)) throw new Error('项目范围已变化。');
-      memory.recordProjectUses(agent.session, references);
-    });
+    management?.register(agent, references => recordProgress(agent.session, references));
     browser?.register(agent);
     agent.ctx.tools.restrict({ allow: [] });
     agent.ctx.tools.setExecutor(new NativeToolExecutor(agent.ctx, () => 1));
@@ -632,6 +643,7 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
       return /\/(?:settings|clear|profile-clear)$/u.test(pathname) ? enqueue(fetch) : fetch();
     },
     async handle(request, pathname) {
+      if (pathname === '/api/workpai-followup' && management) return management.handleDesktop(request);
       if (pathname !== sourcePath && pathname !== historyPath && pathname !== openPath && pathname !== resetPath && pathname !== statusPath) return;
       if (request.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'POST' } });
       if (request.headers.get('sec-fetch-site') === 'cross-site') return reply({}, 403);

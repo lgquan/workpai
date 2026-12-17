@@ -31,8 +31,9 @@ const skillDiscoveryGuidance = [
   '比较返回的最多 10 个候选，挑与当前任务最相关的技能，用 use 加载并参考。无合适候选就继续处理当前请求。用户明确要看清单或数量时才用不带 query 的 list。同一意图沿用本轮的查找结果。',
 ].join(' ');
 
-export function skillGuidance(reviewPlan) {
-  return [skillDiscoveryGuidance, reviewPlan ? planSkillGuidance : projectSkillGuidance].join(' ');
+export function skillGuidance(reviewPlan, history) {
+  const exception = history ? '仅将本会话已有回复或代码原样保存时，跳过技能检索，直接用 save_from_history。以下技能查找规则适用于其他任务。' : '';
+  return [exception, skillDiscoveryGuidance, reviewPlan ? planSkillGuidance : projectSkillGuidance].filter(Boolean).join(' ');
 }
 
 export function createSkillAuthorServer({ skillManager, projectSkills, reviewPlan, skillUsageGuidance, useSkill }) {

@@ -17,6 +17,9 @@ import { anySearchGuidance, anySearchInput, anySearchServer, anySearchTool, crea
 import { aihotGuidance, aihotInput, aihotServer, aihotTool, createAihotServer } from './aihot.mjs';
 import { browserCheckApprovalMs, normalizeBrowserCheck } from './browser-check.mjs';
 import { createClaudeProgress } from './claude-progress.mjs';
+import { createClaudeBackground } from './claude-background.mjs';
+import { createEditPreflight, toolAttempt, toolDeliveryEvidence } from './delivery-evidence.mjs';
+import { createClaudeProcessGuard, createServiceTool, serviceServer, serviceTool } from './claude-services.mjs';
 import { clockServerName, clockToolName, createClockServer } from './clock.mjs';
 import { sdkTurnUsage } from './usage.mjs';
 import { providerReportedPrice } from './gateway-chat.mjs';
@@ -32,7 +35,8 @@ import { displayToolArguments, isClaudeNoResponseMarker, recordedToolPreview } f
 import { createSidebarBrowserServer, isSidebarBrowserTool, sidebarBrowserGuidance, sidebarBrowserServer } from '../../../plugins/browser-control/tools.mjs';
 import { createPlaywrightServer, createVisualToolResults, playwrightInput, playwrightServer, playwrightTool, windowScreenshotTool } from '../../../plugins/playwright-check/tools.mjs';
 import { normalizeWindowScreenshot } from '../../../plugins/playwright-check/regions.mjs';
-import { applyPatchTool, createWorkspaceServer, officeToolInput, unavailableOfficeTools, workspaceCommandTool, workspaceServerName, workspaceToolInput } from './workspace-mcp.mjs';
+import { historySaveInput } from './history-save.mjs';
+import { applyPatchTool, createWorkspaceServer, historySaveTool, officeToolInput, unavailableOfficeTools, workspaceCommandTool, workspaceServerName, workspaceToolInput } from './workspace-mcp.mjs';
 
 const readTools = ['Read', 'Glob', 'Grep'];
 const writeTools = ['Edit', 'Write', 'NotebookEdit'];
@@ -40,7 +44,8 @@ const sharedTools = [
   'Agent', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'TodoWrite', 'ToolSearch',
   'WebFetch', 'WebSearch',
 ];
-const toolsOutsideTask = ['ListAgents', 'SendMessage', 'Monitor', 'Workflow'];
+const toolsOutsideTask = ['ListAgents', 'SendMessage'];
+const backgroundTools = ['Monitor', 'Workflow'];
 const unrestrictedExecutionTools = ['Bash', 'PowerShell', 'EnterWorktree', 'ExitWorktree'];
 const projectDirectoryTools = ['EnterWorktree', 'ExitWorktree'];
 const skillNamespace = 'worker-skills';
@@ -286,13 +291,16 @@ async function copySkill(configDir, plugin, name, signal) {
   }
 }
 
-function childEnvironment(configDir, apiKey, baseUrl, gatewayMode) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => childEnvKeys.has(key.toLowerCase())));
+function localEnvironment() {
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => childEnvKeys.has(key.toLowerCase())));
+}
+
+function childEnvironment(configDir, apiKey, baseUrl, gatewayMode, background = false) {
+  const env = localEnvironment();
   env.CLAUDE_CONFIG_DIR = configDir;
   env.ANTHROPIC_API_KEY = apiKey;
   env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
-  // Background agents can report a parent result before the delegated work finishes.
-  env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1';
+  if (!background) env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1';
   env.CLAUDE_CODE_DISABLE_FILE_MENTIONS = '1';
   if (baseUrl) {
     const endpoint = new URL(baseUrl);
@@ -459,8 +467,8 @@ export async function runClaudeWorker({
   configDir, signal, images, files, reasoning, manualCompact = false, requestFileApproval, requestUserQuestions, skillManager, projectSkills, lookupKnowledge, lookupMemory,
   readKnowledge, manageKnowledge, projectKnowledge, proposeProjectInstructions, projectLedger,
   nativeSkills = [], resolveNativeSkill, officePython, diagnoseWindows,
-  beginFileChanges, checkBrowser, checkSite, captureTestWindow, sidebarBrowser, workspaceTools, officeKit, acceptsImages, presentFiles, requestCommandAccess, subscribeModelActivity, connectors,
-  reserveWrite, startParallelWork, continuation, onEvent = () => {},
+  beginFileChanges, checkBrowser, checkSite, captureTestWindow, sidebarBrowser, workspaceTools, historySource, officeKit, acceptsImages, presentFiles, requestCommandAccess, subscribeModelActivity, connectors,
+  reserveWrite, startParallelWork, localServices, continuation, onEvent = () => {},
 }) {
   if (typeof apiKey !== 'string' || !apiKey.trim()) throw new ClaudeWorkerError('请先配置模型服务的 API Key。');
   if (typeof prompt !== 'string' || !prompt.trim()) throw new ClaudeWorkerError('请填写任务内容。');
@@ -487,12 +495,19 @@ export async function runClaudeWorker({
   const useAnySearch = !reviewPlan && (Boolean(projectSkills) || skills.includes(anySearchServer));
   const useAihot = !reviewPlan && (Boolean(projectSkills) || skills.includes(aihotServer));
   const fullAccess = access === 'full-access' && !reviewPlan;
+  const background = projectWorker && promptId && messages && !reviewPlan && !manualCompact
+    && !projectPlanning && !projectReview && !proposeProjectInstructions ? createClaudeBackground(onEvent) : undefined;
+  const guard = background && fullAccess && process.platform === 'win32' && process.arch === 'x64'
+    ? createClaudeProcessGuard(localEnvironment()) : undefined;
+  const services = guard && localServices;
   const askFileApproval = access === 'read-only' && !manualCompact && typeof requestFileApproval === 'function';
   const canAskQuestions = !manualCompact && typeof requestUserQuestions === 'function';
   const canCheckBrowser = !manualCompact && typeof checkBrowser === 'function';
   const visualResults = createVisualToolResults(acceptsImages);
   const playwright = !manualCompact && typeof checkSite === 'function' && createPlaywrightServer(checkSite, browserCheckApprovalMs, captureTestWindow, visualResults);
-  const skillUsageGuidance = projectSkills && skillGuidance(reviewPlan);
+  const history = projectWorker && !reviewPlan && !manualCompact && !proposeProjectInstructions && access !== 'read-only'
+    ? historySource : undefined;
+  const skillUsageGuidance = projectSkills && skillGuidance(reviewPlan, history);
   const projectTools = createProjectTools({
     lookupKnowledge, projectKnowledge, readKnowledge, manageKnowledge, lookupMemory, projectLedger,
   });
@@ -511,6 +526,7 @@ export async function runClaudeWorker({
   const abort = () => {
     // Send the interrupt while the SDK control channel is still open. EOF alone can
     // leave the Windows CLI waiting for the in-flight request during shutdown.
+    background?.stop(run);
     if (projectWorker) void run?.interrupt().catch(() => {});
     abortController.abort(signal.reason);
   };
@@ -542,7 +558,7 @@ export async function runClaudeWorker({
     await captureMutation(path);
   }
   async function beforeMutation(name, input, toolSignal) {
-    if (name === 'Bash' || name === 'PowerShell') return recordMutation(undefined, toolSignal);
+    if (name === 'Bash' || name === 'PowerShell' || name === 'Monitor') return recordMutation(undefined, toolSignal);
     if (!writeTools.includes(name) && name !== 'MultiEdit') return;
     await reserveWrite?.(toolSignal);
     toolSignal.throwIfAborted();
@@ -565,6 +581,8 @@ export async function runClaudeWorker({
   const decisionFor = async (name, input) => {
     if (projectWorker && projectDirectoryTools.includes(name)) return undefined;
     if (abortController.signal.aborted) return undefined;
+    if (name === serviceTool) return services && input;
+    if (backgroundTools.includes(name) && (!background || !fullAccess || input?.persistent)) return undefined;
     if (name === loadOfficeSkillTool || name === diagnoseAclTool || name === readSkillResourceTool) {
       return nativeTools.inputFor(name, input);
     }
@@ -594,6 +612,7 @@ export async function runClaudeWorker({
     if (name === sourceHistoryTool) return continuation && input;
     if (name === sourceImageTool) return continuation?.image && input;
     if (isProjectTool(name)) return projectTools.access.has(name) && input;
+    if (name === historySaveTool) return history && historySaveInput.safeParse(input).data;
     if (name === applyPatchTool || name === workspaceCommandTool) {
       return workspaceToolInput(name, input, access, workspaceServer && workspaceTools, requestCommandAccess);
     }
@@ -601,17 +620,22 @@ export async function runClaudeWorker({
     return toolInput(workspace, hasSkill, skillResources, access, name, input).catch(() => undefined);
   };
   const activeTools = new Map();
-  const finishTool = async ({ tool_use_id: id, tool_name: name, tool_response: response, error, duration_ms: duration }, state) => {
+  const preflight = projectWorker && !manualCompact ? createEditPreflight() : undefined;
+  const finishTool = async ({ tool_use_id: id, tool_name: name, tool_input: input, tool_response: response, error, duration_ms: duration }, state) => {
     const activity = activeTools.get(id);
     if (!activity || activity.tool !== name) return {};
     activeTools.delete(id);
     const visualCheck = name === browserToolName || name === playwrightTool || name === windowScreenshotTool;
     const check = visualCheck ? visualResults.takeResult(response) : undefined;
     const status = check?.state ?? state;
+    const evidence = toolDeliveryEvidence(name, input, response, status);
+    const attempt = toolAttempt(name, input, response, status, error);
     await progress.settleChildTool({ ...activity, state: status });
     const resultPreview = name === 'Read' && !activity.target ? undefined : check?.preview ?? recordedToolPreview(name, response)
       ?? (visualCheck && typeof error === 'string' ? error.slice(0, 500) : undefined);
     await onEvent({ ...activity, state: status, ...(resultPreview && { resultPreview }),
+      ...(evidence && { evidence }),
+      ...(attempt && { attempt }),
       ...(check?.images.length && { resultImages: check.images, resultImagesOnlySaved: !check.viewed }),
       ...(Number.isFinite(duration) && duration >= 0 && { durationMs: duration }) });
     return {};
@@ -645,13 +669,14 @@ export async function runClaudeWorker({
   let executionStage = null;
   let progressed = false;
   let initialized = false;
+  let finished = false;
   let compactBoundary;
   const submitted = new Set();
   const progress = createClaudeProgress(submitted, onEvent);
   const hasWorkspaceEditor = Boolean(workspaceTools && access !== 'read-only' && !manualCompact);
-  const workspaceServer = hasWorkspaceEditor || officeNames.length
+  const workspaceServer = hasWorkspaceEditor || history || officeNames.length
     ? createWorkspaceServer({ workspace, access, tools: workspaceTools, signal: abortController.signal,
-      beforeMutation: recordMutation, requestCommandAccess, officeNames,
+      beforeMutation: recordMutation, requestCommandAccess, officeNames, history,
       office: { kit: officeKit, addFiles: files => {
         for (const file of files) presented.set(process.platform === 'win32' ? file.path.toLowerCase() : file.path, file);
       } } }) : undefined;
@@ -699,6 +724,8 @@ export async function runClaudeWorker({
     }
 
     const guidance = [projectWorker && projectWorkerIdentityGuidance, reviewPlan && planInstructions, systemPrompt, conciseReplyGuidance,
+      background && '委派后台任务后，在收到完成通知时核对结果、继续未完成的步骤，最后汇总答复用户。仅启动任务时说明进度，不能把启动当作完成。',
+      services && '用户明确要求启动并保留本机服务时，用 manage_local_service 的 start 启动前台命令并验证端口，返回 ready 后可汇报地址及停止方式。用 list 查本会话服务，stop 按服务 ID 停止。构建、测试等有限任务用普通工具执行并等到结束。',
       askFileApproval && fileApprovalGuidance, canAskQuestions && userQuestionGuidance, projectWorker && canAskQuestions && projectQuestionGuidance,
       canCheckBrowser && browserGuidance, !fullAccess && (!hasWorkspaceEditor ? restrictedToolGuidance
         : '当前会话和子 Agent 可用 DSH 工作区终端运行命令，删除文件使用 apply_patch。越界受阻时说明所需权限与未完成项。'),
@@ -706,6 +733,7 @@ export async function runClaudeWorker({
       requestedSkills.size && `用户为本轮明确选用了技能 ${[...requestedSkills].map(id => `${skillNamespace}:${id}`).join('、')}。通过 Skill 工具读取并遵循这些技能的说明。需要其他技能时再搜索。`,
       nativeTools.hasResources && '读取本轮斜杠技能引用的文本资料时，可以用 read_skill_resource，传入技能名和资料相对于技能目录的路径。',
       skillUsageGuidance,
+      history && '用户只想把本会话已有内容原样保存时，直接调用 save_from_history，不要重新输出全文。上一条回复只有一个目标时直接 save。保存整份方案或报告用 kind=body。指定早期版本或有多个候选时用 list 按时间、语言和预览选择，只有仍有歧义才询问。每个文件单独保存，成功且 presented 为 true 就已交付。需要修改再用 Edit。',
       mountedCatalog.length && `本会话已挂载的技能，可按 skill 参数直接调用 Skill。\n${JSON.stringify(mountedCatalog)}`,
       useAnySearch && hasSkill(anySearchServer) && anySearchGuidance, useAihot && hasSkill(aihotServer) && aihotGuidance,
       lookupKnowledge && knowledgeGuidance, handoffOpen && handoffGuidance,
@@ -732,6 +760,7 @@ export async function runClaudeWorker({
       options: {
         cwd: workspace,
         pathToClaudeCodeExecutable,
+        ...(guard && { spawnClaudeCodeProcess: guard.spawn }),
         model,
         ...(reasoning?.thinking !== undefined && { thinking: reasoning.thinking }),
         ...(reasoning?.effort !== undefined && { effort: reasoning.effort }),
@@ -744,7 +773,7 @@ export async function runClaudeWorker({
           : projectWorker && { permissionMode: 'default' }),
         abortController,
         env: {
-          ...childEnvironment(configRoot, apiKey, baseUrl, gatewayMode),
+          ...childEnvironment(configRoot, apiKey, baseUrl, gatewayMode, Boolean(background)),
           ...(fullAccess && process.platform === 'win32' && { CLAUDE_CODE_USE_POWERSHELL_TOOL: '1' }),
         },
         persistSession: true,
@@ -758,6 +787,9 @@ export async function runClaudeWorker({
         mcpServers: {
           ...(reviewPlan && createPlanTools(markdown => { proposedPlan = markdown; })),
           ...connectors?.servers,
+          ...(services && { [serviceServer]: createServiceTool(services, {
+            cwd: workspace, env: localEnvironment(), signal: abortController.signal, beforeMutation: recordMutation,
+          }) }),
           ...nativeTools.servers(python),
           [clockServerName]: createClockServer(),
           ...createTaskTools({ continuation, startParallelWork, proposeProjectInstructions, recordMutation }),
@@ -780,8 +812,11 @@ export async function runClaudeWorker({
         tools,
         disallowedTools: [
           ...toolsOutsideTask,
+          ...(background && fullAccess ? [] : backgroundTools),
+          ...(services ? [] : [serviceTool]),
           ...(reviewPlan ? ['ExitPlanMode', 'EnterPlanMode', 'Agent', ...writeTools] : []),
           ...unavailableOfficeTools(officeNames),
+          ...(history ? [] : [historySaveTool]),
           ...(projectWorker && fullAccess ? projectDirectoryTools : []),
           ...(fullAccess ? [] : unrestrictedExecutionTools),
           ...(access === 'read-only' && !askFileApproval ? writeTools : []),
@@ -804,6 +839,7 @@ export async function runClaudeWorker({
             ...((askFileApproval || reserveWrite) && { timeout: fileApprovalTimeoutSeconds, onFailure: 'block' }),
             hooks: [async ({ tool_name: name, tool_input: input, tool_use_id: id, agent_id: agentId }, _toolUseId, hook) => {
               abortController.signal.throwIfAborted();
+              preflight?.handled(id);
               onToolStart?.();
               progressed = true;
               if (name === askUserQuestionTool) return {
@@ -816,6 +852,13 @@ export async function runClaudeWorker({
                 ? await approveFileTool({ workspace, requestFileApproval, reserveWrite, name, input, id, agentId, signal: toolSignal })
                 : await decisionFor(name, input);
               if (updatedInput && name !== handoffToolName) {
+                // A foreground command can become a background job on timeout.
+                // Attach before spawning it so the job also owns its children.
+                if (guard && (backgroundTools.includes(name) || name === 'Bash' || name === 'PowerShell')
+                    && !await guard.ready()) {
+                  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+                    permissionDecisionReason: '无法托管命令进程，请检查 Windows PowerShell 和进程权限。' } };
+                }
                 await beforeMutation(name, updatedInput, toolSignal);
                 if (typeof id !== 'string' || !toolIdentifier.test(id)) {
                   await onEvent({ type: 'progress', tool: name });
@@ -845,6 +888,7 @@ export async function runClaudeWorker({
           }] }),
           PostToolUse: [{ hooks: [async input => {
             recording?.settledTool();
+            background?.finishTool(input);
             await progress.finishTool(input);
             return finishTool(input, 'completed');
           }] }],
@@ -855,14 +899,23 @@ export async function runClaudeWorker({
         },
       },
     });
-    for await (const message of run) {
+    for await (const message of background ? background.messages(run) : run) {
+      await background?.observe(message);
       await progress.observe(message);
+      if (preflight && (message.type === 'assistant' || message.type === 'user')) await preflight.observe(message, onEvent);
+      if (projectWorker && message.type === 'tool_progress' && message.tool_use_id) {
+        await onEvent({ type: 'watchdog-activity', toolId: message.tool_use_id });
+      }
+      if (projectWorker && !baseUrl && message.type === 'stream_event'
+          && message.event?.type === 'content_block_delta' && message.event.delta?.partial_json) {
+        await onEvent({ type: 'watchdog-activity' });
+      }
       const execution = baseUrl && message.type === 'stream_event' ? undefined : sdkExecutionEvent(message, executionStage);
       if (execution) {
         executionStage = execution.stage;
         await onEvent(execution);
       }
-      if (message.type === 'system' && message.subtype === 'init') {
+      if (message.type === 'system' && message.subtype === 'init' && !initialized) {
         initialized = true;
         await onEvent({ type: 'started', sessionId: message.session_id });
         for (const [index, skill] of nativeSkills.entries()) {
@@ -888,10 +941,16 @@ export async function runClaudeWorker({
           && ['content_block_start', 'content_block_delta'].includes(message.event?.type)) {
         progressed = true;
       } else if (message.type === 'result') {
+        const complete = message.subtype === 'success' && !message.is_error;
+        const settled = background ? background.result(message) : { message };
+        if (settled?.ignored) continue;
+        if (!settled) {
+          await onEvent({ type: 'usage', usage: message.usage, complete });
+          continue;
+        }
         handoffForResult = handoffOpen ? handoff : undefined;
         handoffOpen = false;
-        result = message;
-        const complete = message.subtype === 'success' && !message.is_error;
+        result = settled.message;
         filesForResult = complete && [...presented.values()];
         presented.clear();
         fileChangesForResult = await finishFileChanges(complete);
@@ -908,9 +967,12 @@ export async function runClaudeWorker({
         if (complete) progressed = true;
         const refusal = sessionFailure();
         if (refusal?.canRetryFreshSession) throw refusal;
+        if (chat) await chat(result, settled.usage);
+        continue;
       }
       if (chat) await chat(message);
     }
+    finished = result?.subtype === 'success' && !result.is_error && !abortController.signal.aborted;
   } catch (error) {
     abortController.signal.throwIfAborted();
     if (error instanceof ClaudeWorkerError) throw error;
@@ -919,6 +981,8 @@ export async function runClaudeWorker({
     stopModelActivity?.();
     inputLifetime.abort();
     signal?.removeEventListener('abort', abort);
+    if (services && !finished) await services.cancel().catch(() => {});
+    await background?.close(run).catch(() => {});
     run?.close();
     await workspaceServer?.close();
     await finishFileChanges(false);

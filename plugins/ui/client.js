@@ -31,6 +31,7 @@ window.__ModuleLoader__.load({
     const projectTaskView = 'workpai-project-tasks';
     const memoryView = 'workpai-workspace-memory';
     const historicalMemorySource = createSnapshotStore(null);
+    const unattendedReminders = createSnapshotStore(window.workPaiUnattendedEnabled === true);
     const emptySource = { subscribe: () => () => {}, getSnapshot: () => undefined };
     const isClaudeSession = id => id?.startsWith('workpai-claude-');
     const route = '/api/worker';
@@ -1626,7 +1627,19 @@ window.__ModuleLoader__.load({
       return Object.hasOwn(modelFailureEnglish, code) ? uiText(message, modelFailureEnglish[code]) : message;
     }
 
-    function ProcessingStatus({ startTime, paused, holding, waitingForWrite, modelRetry }) {
+    function healthLabel(code) {
+      switch (code) {
+        case 'background': return uiText('后台任务运行中', 'Background task running');
+        case 'repeat': return uiText('同一操作连续失败，可尝试调整做法', 'Repeated failures. Consider a different approach');
+        case 'model': return uiText('模型长时间没有新输出', 'No recent model output');
+        case 'tool': return uiText('工具长时间没有报告新进展', 'No recent tool progress');
+        case 'child': return uiText('请查看子任务进度', 'Check subagent progress');
+        case 'compacting': return uiText('压缩长时间没有新进展', 'No recent compaction progress');
+        default: return uiText('长时间没有新进展，请检查会话', 'No recent progress. Check this chat');
+      }
+    }
+
+    function ProcessingStatus({ startTime, paused, holding, waitingForWrite, modelRetry, health }) {
       useUiLocale();
       const [now, setNow] = useState(Date.now);
       const mountedAt = useRef(now);
@@ -1645,7 +1658,8 @@ window.__ModuleLoader__.load({
           processingCellDelays.map((animationDelay, index) => h('span', { key: index, style: { animationDelay } }))),
         h('span', { className: 'workpai-processing-label', role: holding ? undefined : 'status' },
           waitingForWrite ? uiText('等待工作区写入', 'Waiting for workspace write access')
-            : modelRetry ? modelRetryLabel(modelRetry) : 'Processing'),
+            : modelRetry ? modelRetryLabel(modelRetry)
+            : health ? healthLabel(health) : 'Processing'),
         h('span', { className: 'workpai-processing-elapsed' }, elapsed));
     }
 
@@ -1660,7 +1674,69 @@ window.__ModuleLoader__.load({
       });
     }
 
+    function completedProjectReply(rows) {
+      for (let index = rows.length - 1; index >= 0; index--) {
+        const row = rows[index];
+        if (row.key === 'running') return;
+        const { nodeStore, nodeKey, groupPart } = row.props;
+        const node = nodeStore?.get(nodeKey);
+        const turn = node?.location.turn;
+        if (!turn) continue;
+        if (turn.status !== 'closed' || turn.end?.data.reason.kind !== 'completed' || node.kind === 'turn-process') return;
+        if (node.kind !== 'assistant-step' || groupPart === 'reasoning') continue;
+        // The closing message stays unambiguous after steering or resuming without a user bubble.
+        const messageId = turn.data.get('turn-tail')?.closing?.finalNode.messageId;
+        if (messageId && node.data.finalNode?.messageId === messageId) return { nodeKey, messageId };
+      }
+    }
+
+    function observeProjectReply(conversationId, { nodeKey, messageId }, acknowledged, opening) {
+      if (acknowledged.get(conversationId) === messageId) return;
+      const answer = document.querySelector(`[data-project-session="${CSS.escape(conversationId)}"] `
+        + `[data-workpai-worker-turn][data-chat-turn] [data-chat-node-key="${CSS.escape(nodeKey)}"]:not([data-chat-group-part="reasoning"])`);
+      const scroll = answer?.closest('[data-conversation-scroll]');
+      if (!scroll) return;
+      const controller = new AbortController();
+      let timer;
+      let pending = false;
+      const focused = () => !document.hidden && document.hasFocus();
+      async function check() {
+        timer = undefined;
+        if (!focused() || !answer.isConnected) return;
+        const box = answer.getBoundingClientRect();
+        const viewport = scroll.getBoundingClientRect();
+        const top = Math.max(0, box.top, viewport.top);
+        const bottom = Math.min(innerHeight, box.bottom, viewport.bottom);
+        // A few lines suffice for a long answer. Exclude clipped edges and content behind a dialog.
+        if (!box.height || bottom - top < Math.min(48, box.height / 2)
+            || !answer.contains(document.elementFromPoint((box.left + box.right) / 2, (top + bottom) / 2))) return;
+        pending = true;
+        try {
+          const response = await fetch('/api/workpai-wechat/unattended-read', {
+            method: 'POST', headers: { 'x-workpai-wechat': '1', 'content-type': 'application/json' },
+            body: JSON.stringify({ conversationId, messageId }),
+          });
+          if (!response.ok) return;
+          controller.abort();
+          acknowledged.set(conversationId, messageId);
+          if (acknowledged.size > 128) acknowledged.delete(acknowledged.keys().next().value);
+        } catch { /* Retry on the next user gesture after the host reconnects. */ }
+        finally { pending = false; }
+      }
+      function schedule(event) {
+        if (event && (!event.isTrusted || (event.type === 'pointermove' && !event.movementX && !event.movementY))) return;
+        if (!pending && timer === undefined && focused()) timer = setTimeout(check, 100);
+      }
+      for (const type of ['pointerdown', 'pointermove', 'wheel', 'keydown']) {
+        document.addEventListener(type, schedule, { capture: true, passive: true, signal: controller.signal });
+      }
+      // Opening from the sidebar can finish mounting after the click that opened the chat.
+      if (opening && navigator.userActivation?.isActive) schedule();
+      return () => { clearTimeout(timer); controller.abort(); };
+    }
+
     function installChatFlow(slots) {
+      const acknowledged = new Map();
       return wrapSlotEntries(slots, 'conversation.chat.flow', (_options, original) => {
         const useNativeRows = original?.type;
         if (typeof useNativeRows !== 'function') return;
@@ -1669,12 +1745,22 @@ window.__ModuleLoader__.load({
           const project = useContext(DirectProjectContext);
           const waitingForWrite = props.useProjection('workPaiWorkspaceWriteWait');
           const modelRetry = props.useProjection('workPaiModelRetry');
+          const health = props.useProjection('workPaiRunHealth');
           const nativeRows = useNativeRows(props);
+          const conversationId = project && !project.archived && project.viewId === props.sessionId && project.sessionId;
+          const remindersEnabled = useSyncExternalStore(unattendedReminders.subscribe, unattendedReminders.getSnapshot);
+          const reply = remindersEnabled && conversationId && completedProjectReply(nativeRows);
+          const mountedChat = useRef();
+          useEffect(() => {
+            const opening = mountedChat.current !== conversationId;
+            if (nativeRows.length) mountedChat.current = conversationId;
+            if (reply) return observeProjectReply(conversationId, reply, acknowledged, opening);
+          }, [conversationId, reply?.nodeKey, reply?.messageId, nativeRows.length > 0]);
           const rows = nativeRows.flatMap(row => {
             if (row.key !== 'running') return [row];
             if (project && !row.props.holding && !hasCurrentTurn(nativeRows, row.props.startTime)) return [];
             return [h(ProcessingStatus, { ...row.props, waitingForWrite: Boolean(project && waitingForWrite),
-              modelRetry: project && modelRetry, key: row.key })];
+              modelRetry: project && modelRetry, health, key: row.key })];
           });
           return project || (mainSession && mainSession === props.sessionId) ? groupRouterTurnRows(rows, Boolean(project),
             turn => props.renderFactorySlot('workPai.voice.liveReplyActions', { sessionId: props.sessionId, turn, useChat: props.useChat })) : rows;
@@ -2316,7 +2402,7 @@ window.__ModuleLoader__.load({
       const views = uiConversation.binding(reference.binding).snapshot;
       return h('div', { className: 'workpai-direct-project-chat', 'data-project-session': sessionId,
         'data-claude-session': reference.sessionId },
-        h(DirectProjectContext.Provider, { value: { sessionId, owner, ...assistant, openWorktreeReview: () => setReviewOpen(true) } },
+        h(DirectProjectContext.Provider, { value: { sessionId, viewId: reference.sessionId, owner, ...assistant, openWorktreeReview: () => setReviewOpen(true) } },
           h(WorkerControlsContext.Provider, { value: true },
             h(props.SessionProvider, { session: reference },
               h(MainPanel, {
@@ -2656,7 +2742,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'uiConversation', 'conversation', 'uiWorkspace', 'workspaces', 'sessions', 'sidebarRight', 'commandUi', 'inputTriggers', 'locale', 'remote', 'remote.session'],
+      inject: ['slots', 'uiConversation', 'conversation', 'uiWorkspace', 'workspaces', 'sessions', 'sidebarRight', 'commandUi', 'inputTriggers', 'locale', 'remote', 'remote.session', 'connection'],
       async apply(ctx) {
         uiLocale = ctx.locale;
         if (new URLSearchParams(location.hash.slice(1)).has('screenVoiceNative')) return;
@@ -2669,8 +2755,8 @@ window.__ModuleLoader__.load({
         const { MemoryPage, GlobalMemoryPage, MemoryStatusMonitor, MemoryTabStatus, MemoryToggle, MemorySettings, MemorySettingsBoundary } =
           await loadUi('./client.memory.js');
         const { ProjectManagementToggle, ProjectTaskBoard } = await loadUi('./client.project-tasks.js');
-        const WechatSettings = await loadUi('./client.wechat.js')
-          .then(module => module.WechatSettings)
+        const WechatSettings = await require.async('./client.wechat.js')
+          .then(create => create({ uiText, useUiLocale, unattendedReminders }).WechatSettings)
           .catch(error => {
             console.error('WorkPai WeChat settings failed to load', error);
             return () => h('p', { role: 'alert' }, uiText('机器人设置暂时无法加载，请重启 WorkPai。', 'Could not load bot settings. Restart WorkPai.'));
@@ -2991,7 +3077,11 @@ window.__ModuleLoader__.load({
           }, GroupWorkerInteractions)),
           disposeChatLayout,
         ];
+        const stopReconnect = window.officialDesktop?.onHostRestarted?.(() => {
+          if (!ctx.connection.generation.getSnapshot()) ctx.connection.reconnect();
+        });
         return () => {
+          stopReconnect?.();
           taskJump?.abort();
           for (const dispose of disposers.reverse()) dispose();
         };

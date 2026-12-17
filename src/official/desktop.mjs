@@ -2,7 +2,7 @@ import { createShellTray, shellIcon } from './shell-icons.mjs';
 import { desktopSettings } from './desktop-settings.mjs';
 import { sources } from './updates.mjs';
 import { isMetered, restartWithUpdate } from './application-update.mjs';
-import { app, Notification, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, protocol, safeStorage, screen, session, shell } from 'electron';
+import { app, Notification, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, powerMonitor, protocol, safeStorage, screen, session, shell } from 'electron';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { readFile, stat, writeFile, rm } from 'node:fs/promises';
@@ -18,6 +18,7 @@ import { createDiagnostics } from './diagnostics.mjs';
 import { createBrowserControl } from '../../plugins/browser-control/desktop.mjs';
 import { captureOpenWindow, createWindowFrameCapture } from '../../plugins/playwright-check/window-capture.mjs';
 import { startHostProcess } from './process-bridge.mjs';
+import { superviseHost } from './host-health.mjs';
 import { skillFile } from './worker/skill-files.mjs';
 
 const require = createRequire(import.meta.url);
@@ -58,6 +59,8 @@ const mime = new Map([
 const streams = new Map();
 const documentPreviews = createDocumentPreviews();
 let host;
+let hostNotice;
+let desktopLanguage;
 let window;
 let sidebarBrowser;
 const sidebarBrowserHistory = createSidebarBrowserHistory(join(dataRoot, 'browser', 'history.json'),
@@ -66,6 +69,7 @@ let browserControl;
 let voiceCall;
 let tray;
 let quitting = false;
+let installing = false;
 let mayQuit = false;
 let settings;
 let manualLaunch = false;
@@ -115,17 +119,23 @@ async function updateIdle() {
 }
 
 async function installUpdate(file) {
-  if (!await updateIdle()) return 'busy';
-  const failure = await shell.openPath(file);
-  if (failure) return 'installError';
-  app.quit();
-  return 'ready';
+  installing = true;
+  try {
+    if (!await updateIdle()) return 'busy';
+    const failure = await shell.openPath(file);
+    if (failure) return 'installError';
+    app.quit();
+    return 'ready';
+  } finally { installing = false; }
 }
 
 async function restartApplication(archive, update) {
   const state = { bounds: window.getNormalBounds(), maximized: window.isMaximized(), session: currentSession };
-  await writeFile(restoreFile, JSON.stringify(state));
-  return restartWithUpdate({ root: app.getAppPath(), archive, update, idle: updateIdle, quit: () => app.quit() });
+  installing = true;
+  try {
+    await writeFile(restoreFile, JSON.stringify(state));
+    return await restartWithUpdate({ root: app.getAppPath(), archive, update, idle: updateIdle, quit: () => app.quit() });
+  } finally { installing = false; }
 }
 
 async function surfaceReady() {
@@ -139,11 +149,32 @@ async function surfaceReady() {
   return restore?.session;
 }
 
+function reportHostHealth(state) {
+  if (quitting) return;
+  const healthy = state === 'connected';
+  void diagnostics.write(healthy ? 'info' : 'warn', 'app.desktop.host-health', { category: 'app', outcome: state });
+  try {
+    hostNotice?.close();
+    hostNotice = undefined;
+    if (healthy || state === 'recovering' || !Notification.isSupported()) return;
+    const zh = (desktopLanguage || app.getPreferredSystemLanguages()[0] || app.getSystemLocale()).startsWith('zh');
+    const body = state === 'unresponsive'
+      ? (zh ? '本地服务暂时没有响应，正在等待恢复。' : 'Waiting for the local service to respond.')
+      : (zh ? '本地服务已断开，请重新启动 WorkPai。' : 'The local service disconnected. Please restart WorkPai.');
+    hostNotice = new Notification({ title: productName, body });
+    hostNotice.on('click', showWindow);
+    hostNotice.show();
+  } catch {
+    void diagnostics.write('warn', 'app.desktop.host-notice', { category: 'app', outcome: 'failed' });
+  }
+}
+
 function registerIpc() {
   ipcMain.handle('official:desktop-settings', async (event, action, arg, value) => {
     if (!window || senderWindow(event) !== window) throw new Error('Invalid settings request');
     if (action === 'surface') return surfaceReady();
     if (action === 'idle') return updateIdle();
+    if (action === 'locale' && typeof arg === 'string') desktopLanguage = arg;
     if (action === 'install') currentSession = typeof arg === 'string' && arg.length < 256 ? arg : undefined;
     return settings.command(action, arg, value);
   });
@@ -582,6 +613,7 @@ export function startOfficialDesktop() {
     event.preventDefault();
     if (quitting) return;
     quitting = true;
+    hostNotice?.close();
     settings?.close();
     voiceCall?.browser.destroy();
     if (window && !window.isDestroyed()) window.destroy();
@@ -632,7 +664,7 @@ async function start() {
     for (const name of ['desktop', 'downloads', 'documents', 'pictures', 'videos', 'music']) {
       try { systemPaths[name] = app.getPath(name); } catch { /* Unsupported system folders remain unavailable. */ }
     }
-    host = startHostProcess(dataRoot, credentialCrypto, bundledNode, (request, signal, confirmAction) => {
+    const handleBrowser = (request, signal, confirmAction) => {
       if (request.windowScreenshot && captureFrame) {
         return captureOpenWindow(options => desktopCapturer.getSources(options), captureFrame,
           request.windowScreenshot, signal, confirmAction);
@@ -640,12 +672,20 @@ async function start() {
       if (!request.control) return checkBrowser(request, signal);
       if (!browserControl) throw new Error('右侧浏览器当前不可用。');
       return browserControl.handle(request.control, signal, confirmAction);
-    }, text => {
+    };
+    const notifyProject = text => {
       if (!Notification.isSupported()) return;
       const notice = new Notification({ title: 'WorkPai · Marina', body: text.slice(0, 240) });
       notice.on('click', showWindow);
       notice.show();
-    }, systemPaths);
+    };
+    host = superviseHost({
+      start: onChange => startHostProcess(dataRoot, credentialCrypto, bundledNode, handleBrowser, notifyProject,
+        systemPaths, { powerMonitor, onChange }),
+      canRestart: () => windowReady && !quitting && !installing && !voiceCall,
+      onChange: reportHostHealth,
+      onRestart: () => sendWindowState('official:host-restarted'),
+    });
     const keyFile = join(app.getAppPath(), 'update-public.pem');
     const key = app.isPackaged && existsSync(keyFile) ? await readFile(keyFile, 'utf8') : undefined;
     const entry = app.isPackaged && JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'));

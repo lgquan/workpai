@@ -141,14 +141,32 @@ test('project chat opening failures use session wording and preserve specific er
   assert.deepEqual(logged, [failure, failure]);
 });
 
-test('a saved Claude prompt activates the registered project conversation in the native sidebar', async () => {
+function sidebarFixture(organizerModel) {
   const parent = Session.create(scope.conversationId, [], {
     version: SESSION_FORMAT_VERSION, id: scope.conversationId, createdAt: 0, isSeeded: false, cwd: scope.cwd,
   });
   const entries = [];
   const notifications = [];
+  const calls = [];
+  const answer = Promise.withResolvers();
   const ctx = {
+    llm: {
+      async prepareCall(config, signal, configure) {
+        const info = { reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } };
+        return {
+          config: configure(config, info),
+          async *stream(request) {
+            calls.push(request);
+            const text = await answer.promise;
+            signal.throwIfAborted();
+            yield { type: 'text-delta', index: 0, text };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          },
+        };
+      },
+    },
     sessions: {
+      get: id => id === parent.id ? parent : undefined,
       prepare: (id, { meta }) => Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false, ...meta }),
       enter: () => () => {}, announce() {}, flush: async () => true,
     },
@@ -173,9 +191,15 @@ test('a saved Claude prompt activates the registered project conversation in the
     async createWorkerSession({ id, text, fromProjectComposer, mode }) {
       assert.equal(fromProjectComposer, true);
       assert.equal(mode, entries.length ? 'steer' : 'queue');
-      entries.push({ id: `user:${id}`, type: 'user', text, state: 'queued', at: '2026-12-07T01:02:03.000Z' });
+      entries.push({ id: `user:${id}`, type: 'user', text, state: 'queued',
+        at: entries.length ? '2026-12-07T01:02:04.000Z' : '2026-12-07T01:02:03.000Z' });
     },
-  }, async () => model);
+  }, async () => model, undefined, () => organizerModel);
+  return { worker, parent, entries, notifications, calls, answer, ctx };
+}
+
+test('a saved Claude prompt activates the registered project conversation in the native sidebar', async () => {
+  const { worker, parent, entries, notifications, calls, answer } = sidebarFixture();
   const direct = { ...scope, direct: true };
   try {
     const { sessionId } = await worker.prepare(direct);
@@ -201,9 +225,92 @@ test('a saved Claude prompt activates the registered project conversation in the
       sessionId, requestId: randomUUID(), mode: 'steer', content: [{ type: 'text', text: 'Follow up' }],
     } }));
     assert.equal((await followUp.json()).result.ok, true);
+    await worker.prepare(direct);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].model, model.model);
+    assert.equal(calls[0].reasoningEffort, 'low');
+    assert.equal(calls[0].purpose, 'session-title');
+    assert.deepEqual(JSON.parse(calls[0].messages[0].content[0].text), { firstMessage: 'First project message' });
+    answer.resolve('“Project setup”');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(notifications.at(-1)[1].projections.values.title, 'Project setup');
+    assert.equal(notifications.at(-1)[1].updatedAt, Date.parse(entries[1].at));
+    const titles = parent.snapshotEvents().filter(event => event.type === 'session/title');
+    assert.equal(titles.length, 2);
+    for (const { data } of titles) {
+      assert.deepEqual(data.messageSeqs, []);
+      assert.equal(data.source.kind, 'user', 'DSH requires explicit titles for logs without local user messages');
+    }
+    await worker.disposeConversation(scope.conversationId);
+    await worker.prepare(direct);
+    assert.equal(calls.length, 1);
+    assert.equal(notifications.findLast(([name]) => name === 'api-session/added')[1].projections.values.title, 'Project setup');
     assert.ok(parent.snapshotEvents().every(event => !['user/message', 'turn/start'].includes(event.type)));
   } finally {
+    answer.resolve('');
     await worker.close();
+  }
+});
+
+test('a title timeout preserves the initial title and subsequent messages do not retry', async t => {
+  const { worker, entries, answer, calls, ctx, parent } = sidebarFixture();
+  const direct = { ...scope, direct: true };
+  const timeout = new AbortController();
+  const original = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => ms === 60_000 ? timeout.signal : original(ms));
+  const warning = t.mock.method(ctx.logger, 'warn', () => {});
+  try {
+    await worker.prepare(direct);
+    entries.push({ id: 'user:one', type: 'user', text: 'First message', at: '2026-12-16T12:00:00Z' });
+    await worker.prepare(direct);
+    timeout.abort(new DOMException('Timed out', 'TimeoutError'));
+    assert.equal(calls[0].signal.aborted, true);
+    answer.resolve('Delayed response');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(warning.mock.callCount(), 1);
+    entries.push({ id: 'user:two', type: 'user', text: 'Second message', at: '2026-12-16T12:01:00Z' });
+    await worker.prepare(direct);
+    assert.equal(calls.length, 1);
+    assert.equal(parent.snapshotEvents().findLast(event => event.type === 'session/title').data.title, 'First message');
+  } finally {
+    answer.resolve('');
+    await worker.close();
+  }
+});
+
+test('a delayed title respects manual renames, archive, and cancellation', async t => {
+  const organizer = { provider: 'second', model: 'organizer' };
+  for (const action of ['rename', 'archive', 'dispose', 'invalid', 'named', 'restored']) {
+    await t.test(action, async () => {
+      const { worker, parent, ctx, entries, answer, calls } = sidebarFixture(organizer);
+      const direct = { ...scope, direct: true };
+      const text = '创建一个 HTML，绘制鹈鹕骑自行车';
+      const rename = () => parent.append('session/title', { title: text, messageSeqs: [], source: { kind: 'user' } });
+      try {
+        if (action === 'named') rename();
+        if (action !== 'restored') await worker.prepare(direct);
+        entries.push({ id: 'user:one', type: 'user', text, at: '2026-12-16T12:00:00Z' });
+        await worker.prepare(direct);
+        if (action === 'named' || action === 'restored') {
+          assert.equal(calls.length, 0);
+          return;
+        }
+        assert.equal(calls[0].provider, organizer.provider);
+        assert.equal(calls[0].model, organizer.model);
+        if (action === 'rename') rename();
+        if (action === 'archive') ctx.workspaceRegistry.archivedSessionIds.push(parent.id);
+        const disposing = action === 'dispose' && worker.disposeConversation(scope.conversationId);
+        answer.resolve(action === 'invalid' ? '好的\n这是标题' : '鹈鹕骑自行车动画');
+        await disposing;
+        await new Promise(resolve => setImmediate(resolve));
+        const titles = parent.snapshotEvents().filter(event => event.type === 'session/title');
+        assert.equal(titles.at(-1).data.title, text);
+        assert.equal(titles.length, action === 'rename' ? 2 : 1);
+      } finally {
+        answer.resolve('');
+        await worker.close();
+      }
+    });
   }
 });
 

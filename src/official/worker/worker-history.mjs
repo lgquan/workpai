@@ -17,8 +17,9 @@ const entryId = (row, sessionId) => row.type === 'user' ? row.id : `${row.id}:${
 export async function readWorkerEntries(records, { readTranscript, configDir, workspace, signal, live, runtime,
   view = 'chat', compactRecovery, transcriptCache }) {
   const forMemory = view === 'memory';
-  const messagesOnly = forMemory || view === 'branch';
-  const liveEntries = forMemory ? [] : [...(runtime?.entries.values() ?? [])];
+  const forSource = view === 'source';
+  const messagesOnly = forMemory || forSource || view === 'branch';
+  const liveEntries = forMemory || forSource ? [] : [...(runtime?.entries.values() ?? [])];
   const liveSession = runtime?.sessionId ?? live?.sessionId ?? live?.id;
   const rows = new Map();
   const histories = new Map();
@@ -28,7 +29,7 @@ export async function readWorkerEntries(records, { readTranscript, configDir, wo
         compactRecovery.usedTokens = sample.usedTokens;
       }
     });
-    const history = await readTranscript({ configDir, workspace, sessionId, signal, onManualCompact, messagesOnly, forMemory,
+    const history = await readTranscript({ configDir, workspace, sessionId, signal, onManualCompact, messagesOnly, forMemory, forSource,
       cache: transcriptCache });
     histories.set(sessionId, history);
     for (const row of history) {
@@ -53,6 +54,7 @@ export async function readWorkerEntries(records, { readTranscript, configDir, wo
 }
 
 function mergeTask(rows, task, history, live) {
+  if (task.recovery?.attemptId) rows.delete('user:' + task.recovery.attemptId);
   const sessionKey = task.sessionId ?? task.id;
   const inputs = task.chatInputs ?? [];
   const compact = inputs.find(input => input.manualCompact === true);
@@ -216,6 +218,32 @@ export function projectMemoryHistory(records, rows) {
   }
   return { entries: rows.filter(row => included.has(row.id)),
     turns: [...turns.values()].sort((a, b) => a.settledAt.localeCompare(b.settledAt)), complete: pending.length === 0 };
+}
+
+// A missing final reply occupies its turn, so a request for the last answer cannot silently save an older one.
+export function completedReplies(records, rows, inherited = []) {
+  const replies = [];
+  function fromSnapshot({ id, at, text }) {
+    // Display snapshots and stored task results may have been cut off at 30,000 characters.
+    return { id, at, text: text?.length < 30_000 ? text : undefined };
+  }
+  let last;
+  for (const row of inherited) {
+    if (row.type === 'user') {
+      if (last) replies.push(last);
+      last = undefined;
+    } else if (row.type === 'assistant') last = fromSnapshot(row);
+  }
+  if (last) replies.push(last);
+  const { turns } = projectMemoryHistory(records, rows);
+  for (const turn of turns) {
+    if (turn.outcome !== 'completed') continue;
+    const answer = turn.entries.find(row => row.type === 'assistant');
+    if (!answer) replies.push({ id: turn.id, at: turn.settledAt });
+    else if (answer.id.startsWith('result:')) replies.push(fromSnapshot(answer));
+    else replies.push({ id: answer.id, at: answer.at, text: answer.text });
+  }
+  return replies.reverse();
 }
 
 export function snapshotHistory(inherited, entries, messageId) {

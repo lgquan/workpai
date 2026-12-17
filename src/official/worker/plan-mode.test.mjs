@@ -134,7 +134,7 @@ for (const protocol of ['openai-completions', 'anthropic-messages']) {
       if (!alreadyUsedTool && request.model === route.model) {
         assert.ok(toolNames.includes(authorized ? 'Write' : toolName), toolNames.join(', '));
         if (!authorized) {
-          for (const denied of ['Write', 'Edit', 'Bash', 'PowerShell', 'Agent', 'ExitPlanMode']) assert.ok(!toolNames.includes(denied), denied);
+          for (const denied of ['Write', 'Edit', 'Bash', 'PowerShell', 'Agent', 'ExitPlanMode', 'mcp__workpai_workspace__save_from_history']) assert.ok(!toolNames.includes(denied), denied);
         }
       }
       const id = `toolu_fixture_${requests.length}`;

@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { prepareWorkerDataDirectory } from '../data-directory.mjs';
 import { loadOfficeSkillTool, readSkillResourceTool, runClaudeWorker } from './claude.mjs';
 import { parseSkillMarkdown } from './skill-files.mjs';
 import { startWorkerGateway } from './gateway.mjs';
 import { applyPatchTool, workspaceCommandTool } from './workspace-mcp.mjs';
 import { anySearchTool } from './anysearch.mjs';
+import { createChatInput } from './chat-input.mjs';
+import { readClaudeTranscript } from './transcript.mjs';
+import { serviceTool } from './claude-services.mjs';
 
 function reply(response, body, id, content) {
   const stopReason = content.some(block => block.type === 'tool_use') ? 'tool_use' : 'end_turn';
@@ -41,6 +46,119 @@ function toolUse(id, name, input) {
 function toolResults(messages) {
   return (messages ?? []).flatMap(message => message.content).filter(block => block?.type === 'tool_result');
 }
+
+test('Windows attaches the SDK job before a foreground shell can spawn a background child',
+  { timeout: 30_000, skip: process.platform !== 'win32' || process.arch !== 'x64' }, async t => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-shell-')));
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+    const cwd = join(root, 'work');
+    await mkdir(cwd);
+    await writeFile(join(cwd, 'fixture.cjs'), `
+      const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'],
+        { windowsHide: true, stdio: 'ignore' });
+      require('node:fs').writeFileSync('child.pid', String(child.pid));
+      child.unref();
+    `);
+    const model = createServer(async (request, response) => {
+      if (!request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
+      const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+      if (body.tools?.length && !toolResults(body.messages).length) {
+        const command = `& '${process.execPath.replaceAll("'", "''")}' fixture.cjs`;
+        return reply(response, body, 'msg_shell', [toolUse('toolu_shell', 'PowerShell', { command })]);
+      }
+      reply(response, body, 'msg_done', [{ type: 'text', text: 'Done.' }]);
+    });
+    model.listen(0, '127.0.0.1');
+    await once(model, 'listening');
+    t.after(() => {
+      model.closeAllConnections();
+      return new Promise(resolve => model.close(resolve));
+    });
+    const promptId = randomUUID();
+    const messages = createChatInput({ id: promptId }, [], t.signal);
+    await runClaudeWorker({
+      prompt: 'Run the local fixture.', promptId, messages, cwd, configDir: join(root, 'claude'), signal: t.signal,
+      projectWorker: true, access: 'full-access', model: 'claude-sonnet-4-6', apiKey: 'fixture-key',
+      baseUrl: 'http://127.0.0.1:' + model.address().port, gatewayMode: true,
+      onEvent(event) {
+        if (event.type === 'chat-turn') messages.settle(event.inputIds);
+      },
+    });
+    const pid = Number(await readFile(join(cwd, 'child.pid'), 'utf8'));
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try { process.kill(pid, 0); }
+      catch { break; }
+      await delay(50);
+    }
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  });
+
+test('the real SDK joins concurrent background agents after their parent result and hides notification prompts',
+  { timeout: 30_000 }, async t => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-background-')));
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+    const cwd = join(root, 'work');
+    const configDir = join(root, 'claude');
+    await mkdir(cwd);
+    const gate = Promise.withResolvers();
+    const events = [];
+    const promptId = randomUUID();
+    const messages = createChatInput({ id: promptId }, [], t.signal);
+    const prompt = 'Run the two checks and report the final result.';
+    let requests = 0;
+    let advertised = [];
+    let parentReturned = false;
+    const model = createServer(async (request, response) => {
+      if (!request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
+      const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+      if (!body.tools?.length) return reply(response, body, 'msg_other', [{ type: 'text', text: 'Ok.' }]);
+      const id = `msg_background_${++requests}`;
+      if (requests === 1) {
+        advertised = body.tools.map(t => t.name);
+        return reply(response, body, id, ['a', 'b'].map(name => toolUse(`toolu_${name}`, 'Agent', {
+          description: `Check ${name}`, subagent_type: 'general-purpose', run_in_background: true, prompt: `Fixture child ${name}`,
+        })));
+      }
+      const child = JSON.stringify(body.messages[0]?.content).includes('Fixture child');
+      if (child) await gate.promise;
+      const text = child ? 'Child finished.' : parentReturned ? 'Checks finished.' : 'Checks started.';
+      reply(response, body, id, [{ type: 'text', text }]);
+    });
+    model.listen(0, '127.0.0.1');
+    await once(model, 'listening');
+    t.after(() => {
+      gate.resolve();
+      model.closeAllConnections();
+      return new Promise(resolve => model.close(resolve));
+    });
+    const output = await runClaudeWorker({
+      prompt, promptId, messages, cwd, configDir, signal: t.signal, projectWorker: true,
+      model: 'claude-sonnet-4-6', apiKey: 'fixture-key', baseUrl: 'http://127.0.0.1:' + model.address().port,
+      access: 'workspace-write', verbatimPrompt: true, gatewayMode: true,
+      onEvent(event) {
+        events.push(event);
+        if (event.type === 'usage') {
+          parentReturned = true;
+          gate.resolve();
+        }
+        if (event.type === 'chat-turn') messages.settle(event.inputIds);
+      },
+    });
+    for (const tool of ['Bash', 'PowerShell', 'Monitor', 'Workflow', serviceTool]) assert.ok(!advertised.includes(tool));
+    const terminal = events.filter(e => e.type === 'background' && e.status === 'completed');
+    assert.deepEqual(terminal.map(e => e.toolUseId).sort(), ['toolu_a', 'toolu_b']);
+    assert.equal(new Set(terminal.map(e => e.runId)).size, 2);
+    assert.equal(events.filter(e => e.type === 'subagent' && e.state === 'completed').length >= 2, true);
+    const turns = events.filter(e => e.type === 'chat-turn');
+    assert.equal(turns.length, 1);
+    assert.deepEqual(turns[0].inputIds, [promptId]);
+    assert.equal(turns[0].output, 'Checks finished.');
+    assert.equal(output.text, 'Checks finished.');
+    assert.ok(turns[0].usage.inputTokens >= 60);
+    assert.ok(events.indexOf(turns[0]) > events.indexOf(terminal.at(-1)));
+    const transcript = await readClaudeTranscript({ configDir, workspace: cwd, sessionId: output.sessionId, signal: t.signal });
+    assert.deepEqual(transcript.filter(entry => entry.type === 'user').map(entry => entry.text), [prompt]);
+  });
 
 test('project and plan runs enforce the registered knowledge, memory and ledger access', { timeout: 35_000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-project-tools-')));

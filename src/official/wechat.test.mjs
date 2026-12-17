@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { createCipheriv, createDecipheriv } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import test from 'node:test';
-import { createWechatApi, trustedWechatOrigin } from './wechat-api.mjs';
+import { createWechatApi, trustedWechatOrigin, WechatApiError } from './wechat-api.mjs';
 import { createWechatBridge } from './wechat.mjs';
 import { decodeWechatAudio } from './wechat-audio.mjs';
 
@@ -205,7 +205,9 @@ test('only replies to accepted WeChat turns and restores the binding without sto
       sent.push({ user: binding.userId, name: media.name, bytes: media.data.length, contextToken: media.contextToken });
     },
   };
+  let resets = 0;
   const settings = { dataRoot, crypto, router, api,
+    onUnattendedReset() { resets++; },
     diagnostics: { async write(...event) { diagnosticEvents.push(event); } },
     sleep: (_, value, options) => wait(5, value, options),
     async prepareTranscription() {
@@ -234,8 +236,16 @@ test('only replies to accepted WeChat turns and restores the binding without sto
   }
   try {
     assert.equal((await action('status')).state, 'unbound');
+    assert.equal(bridge.desktopFollowupDestination(), undefined);
+    assert.equal(bridge.unattendedDestination(), undefined);
     await action('qr');
     await until(async () => (await action('status')).state === 'connected');
+    assert.equal(bridge.desktopFollowupDestination(), undefined);
+    const linked = await action('status');
+    assert.equal(linked.unattended, false);
+    assert.equal(linked.hasPrivateChat, false);
+    await action('unattended', { unattended: true, bindingVersion: linked.bindingVersion });
+    assert.equal(bridge.unattendedDestination(), undefined);
     assert.equal((await action('test')).test, true);
     batches.push({ msgs: [message('1', 'stranger'), message('2'), message('2')], get_updates_buf: 'next' });
     await until(async () => (await action('status')).lastReceived);
@@ -243,6 +253,9 @@ test('only replies to accepted WeChat turns and restores the binding without sto
     assert.equal(sent.length, 0);
     const target = bridge.followupDestination(submitted[0].requestId);
     assert.ok(target);
+    assert.equal(bridge.desktopFollowupDestination(), target);
+    assert.equal(bridge.unattendedDestination(), target);
+    assert.equal((await action('status')).hasPrivateChat, true);
     complete(first, 1, '微信回复');
     await until(() => sent.length);
     assert.deepEqual(sent, [{ user: 'owner', text: '微信回复', contextToken: 'ctx-2' }]);
@@ -251,15 +264,34 @@ test('only replies to accepted WeChat turns and restores the binding without sto
     const raw = await readFile(join(dataRoot, 'wechat', 'binding.json'), 'utf8');
     assert.ok(!raw.includes(secret));
     assert.equal(JSON.parse(raw).token, undefined);
+    assert.equal(JSON.parse(raw).unattended, true);
+    assert.ok(!raw.includes(linked.bindingVersion));
     assert.ok(!raw.includes('ctx-2'));
     await action('enabled', { enabled: false });
     assert.equal((await action('status')).state, 'disabled');
+    assert.equal(bridge.desktopFollowupDestination(), undefined);
+    assert.equal(bridge.unattendedDestination(), undefined);
+    assert.equal(resets, 1);
+    assert.equal(bridge.isFollowupTarget(target), true);
+    assert.equal(await bridge.sendFollowup(target, '已暂停', 'paused', () => true), 'retry');
     await bridge.close();
     bridge = await createWechatBridge(ctx, settings);
     assert.equal((await action('status')).state, 'disabled');
     await action('enabled', { enabled: true });
     await until(async () => (await action('status')).state === 'connected');
+    assert.equal(bridge.desktopFollowupDestination(), target);
+    assert.equal(bridge.unattendedDestination(), target);
+    assert.equal(bridge.isFollowupTarget(target), true);
+    assert.equal(bridge.isFollowupTarget('old'), false);
+    assert.equal(await bridge.sendFollowup(target, '已撤销', 'skip', () => true, AbortSignal.abort()), 'retry');
+    assert.equal(sent.length, 1);
+    const send = api.send;
+    api.send = async () => { throw new Error('unknown receipt'); };
+    assert.equal(await bridge.sendFollowup(target, '后台结果', 'test', () => true), 'retry');
+    assert.equal(diagnosticEvents.at(-1)[2].outcome, 'unknown');
+    api.send = send;
     assert.equal(await bridge.sendFollowup(target, '后台结果', 'test', () => true), 'sent');
+    assert.equal(diagnosticEvents.at(-1)[2].outcome, 'acknowledged');
     assert.deepEqual(sent.pop(), { user: 'owner', text: '后台结果', contextToken: 'ctx-2' });
     assert.equal(await bridge.sendFileFollowup('desktop', { name: '报告.pdf', bytes: Buffer.from('file bytes') }, 'send-file', () => true), 'sent');
     assert.deepEqual(sent.pop(), { user: 'owner', name: '报告.pdf', bytes: 10, contextToken: 'ctx-2' });
@@ -339,13 +371,175 @@ test('only replies to accepted WeChat turns and restores the binding without sto
     assert.deepEqual(sent.slice(10).map(entry => entry.contextToken), ['ctx-16']);
     assert.match(sent[10].text, /超过大小限制/u);
 
+    const beforeMix = submitted.length;
+    batches.push({ msgs: [message('17')] });
+    await until(() => submitted.length === beforeMix + 1);
+    const request = submitted.at(-1);
+    events.emit('session/event', request.session, { type: 'user/message',
+      data: { source: { kind: 'user', rpcId: request.requestId } } });
+    events.emit('session/event', request.session, { type: 'user/message',
+      data: { source: { kind: 'user', rpcId: 'desktop-steer' } } });
+    complete(request.session, submitted.length, '桌面插话的私有回复');
+    await until(() => sent.at(-1)?.contextToken === 'ctx-17');
+    assert.match(sent.at(-1).text, /WorkPai/u);
+    assert.doesNotMatch(sent.at(-1).text, /私有回复/u);
+
+    api.send = async () => { throw new WechatApiError(-14); };
+    assert.equal(await bridge.sendFollowup(target, '授权过期', 'expired', () => true), 'retry');
+    assert.equal((await action('status')).state, 'expired');
+    assert.equal(bridge.desktopFollowupDestination(), undefined);
+    assert.equal(bridge.unattendedDestination(), undefined);
+    assert.equal(resets, 2);
     await action('unbind');
     assert.equal((await action('status')).accountId, undefined);
+    assert.equal(bridge.desktopFollowupDestination(), undefined);
+    assert.equal(bridge.isFollowupTarget(target), false);
+    assert.equal(await bridge.sendFollowup(target, '已解绑', 'removed', () => true), 'expired');
     await assert.rejects(readFile(join(dataRoot, 'wechat', 'binding.json')), { code: 'ENOENT' });
   } finally {
     await bridge.close();
     await rm(dataRoot, { recursive: true, force: true });
   }
+});
+
+test('unattended read receipts forward only the conversation and reply IDs from a valid local POST', async t => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'workpai-wechat-read-'));
+  const reads = [];
+  const bridge = await createWechatBridge({ on: () => () => {} }, {
+    dataRoot, api: {}, onUnattendedRead: (...ids) => reads.push(ids),
+  });
+  t.after(async () => {
+    await bridge.close();
+    await rm(dataRoot, { recursive: true, force: true });
+  });
+  const path = '/api/workpai-wechat/unattended-read';
+  const headers = { 'x-workpai-wechat': '1' };
+  const receipt = { conversationId: 'chat', messageId: 'assistant:final' };
+  async function request(body, options) {
+    const response = await bridge.handle(new Request('https://test.invalid' + path,
+      { method: 'POST', headers, body: JSON.stringify(body), ...options }), path);
+    return response.status;
+  }
+  assert.equal(await request(receipt, { headers: {} }), 403);
+  assert.equal(await request(receipt, { headers: { ...headers, 'sec-fetch-site': 'cross-site' } }), 403);
+  assert.equal(await request(receipt, { method: 'PUT' }), 403);
+  for (const invalid of [null, { conversationId: 'chat' }, { ...receipt, messageId: 1 },
+    { ...receipt, conversationId: '' }, { ...receipt, conversationId: 'a'.repeat(513) },
+    { ...receipt, messageId: 'b'.repeat(1025) }]) {
+    assert.equal(await request(invalid), 400);
+  }
+  assert.deepEqual(reads, []);
+  assert.equal(await request(receipt), 204);
+  assert.deepEqual(reads, [['chat', 'assistant:final']]);
+});
+
+test('desktop follow-ups retain a legacy private chat on reconnect and expire during a same-account rebind', async t => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'workpai-wechat-followup-'));
+  let resume = Promise.withResolvers();
+  let bridge;
+  t.after(async () => {
+    resume.resolve();
+    await bridge?.close();
+    await rm(dataRoot, { recursive: true, force: true });
+  });
+  const directory = join(dataRoot, 'wechat');
+  await mkdir(directory);
+  const encode = value => Buffer.from(value).toString('base64');
+  const secret = encode(JSON.stringify(['bot', 'owner', 'fixture']));
+  const legacy = createHash('sha256').update(secret).digest('hex');
+  await writeFile(join(directory, 'binding.json'), JSON.stringify({
+    accountId: 'bot', userId: 'owner', origin: 'https://ilinkai.weixin.qq.com',
+    secret, followupContext: encode('saved'), enabled: true, cursor: '', seen: [],
+  }));
+  const sent = [];
+  let online = false;
+  let decrypting = false;
+  let seen = [];
+  const batches = [];
+  const crypto = {
+    encrypt: async value => encode(value),
+    async decrypt(value) {
+      if (value === encode('private')) {
+        decrypting = true;
+        await resume.promise;
+      }
+      return Buffer.from(value, 'base64').toString();
+    },
+  };
+  const api = {
+    startQr: async () => ({ code: 'code', image: 'qr' }),
+    pollQr: async () => ({ status: 'confirmed', ilink_bot_id: 'bot', ilink_user_id: 'owner', bot_token: 'fixture' }),
+    async updates(binding) {
+      if (!online) throw new Error('offline');
+      seen = binding.seen;
+      return { msgs: batches.splice(0) };
+    },
+    async send(_binding, message) { sent.push(message.contextToken); },
+  };
+  let resets = 0;
+  bridge = await createWechatBridge({ on: () => () => {} }, {
+    onUnattendedReset() { resets++; },
+    dataRoot, crypto, api, router: { async submitWechat() {} }, sleep: () => wait(5),
+  });
+  async function action(name, body) {
+    const path = '/api/workpai-wechat/' + name;
+    const response = await bridge.handle(new Request('https://test.invalid' + path,
+      { method: 'POST', headers: { 'x-workpai-wechat': '1' }, body: JSON.stringify(body) }), path);
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  await until(async () => (await action('status')).state === 'reconnecting');
+  assert.equal(bridge.desktopFollowupDestination(), legacy);
+  assert.equal(bridge.unattendedDestination(), undefined);
+  online = true;
+  await until(async () => (await action('status')).state === 'connected');
+  assert.equal(await bridge.sendFollowup(legacy, '完成', 'first', () => true), 'sent');
+  assert.deepEqual(sent, ['saved']);
+  const previous = await action('status');
+  assert.equal(previous.unattended, false);
+  assert.ok(!JSON.stringify(previous).includes(legacy));
+  const optIn = { unattended: true, bindingVersion: previous.bindingVersion };
+  await action('unattended', optIn);
+  assert.equal(bridge.unattendedDestination(), legacy);
+  await action('qr');
+  await until(() => !bridge.isFollowupTarget(legacy));
+  assert.equal(bridge.desktopFollowupDestination(), undefined);
+  assert.equal(resets, 1);
+  const rebound = await action('unattended', optIn);
+  assert.notEqual(rebound.bindingVersion, previous.bindingVersion);
+  assert.equal(rebound.unattended, false);
+  const message = { from_user_id: 'owner', item_list: [{ type: 1, text_item: { text: 'Hi' } }] };
+  batches.push({ ...message, message_id: 1, context_token: 'private' }, { ...message, message_id: 2 });
+  await until(() => seen.includes('2'));
+  const target = bridge.desktopFollowupDestination();
+  assert.ok(target);
+  assert.equal(bridge.unattendedDestination(), undefined);
+  const { bindingVersion } = rebound;
+  await action('unattended', { unattended: true, bindingVersion });
+  const controller = new AbortController();
+  const read = bridge.sendFollowup(target, '已查看', 'read', () => true, controller.signal);
+  const reminder = bridge.sendFollowup(target, '已完成', 'reminder', () => bridge.unattendedDestination() === target);
+  await until(() => decrypting);
+  controller.abort();
+  await action('unattended', { unattended: false, bindingVersion });
+  assert.equal(resets, 2);
+  resume.resolve();
+  assert.equal(await read, 'retry');
+  assert.equal(await reminder, 'retry');
+  assert.deepEqual(sent, ['saved']);
+  assert.equal(bridge.desktopFollowupDestination(), target);
+  decrypting = false;
+  resume = Promise.withResolvers();
+  const delivery = bridge.sendFollowup(target, '已换绑', 'second', () => true);
+  await until(() => decrypting);
+  await action('qr');
+  await until(() => !bridge.isFollowupTarget(target));
+  resume.resolve();
+  assert.equal(await delivery, 'expired');
+  assert.deepEqual(sent, ['saved']);
+  await action('unbind');
+  assert.equal(resets, 4);
+  assert.equal(bridge.unattendedDestination(), undefined);
 });
 
 test('keeps the native WeChat typing indicator during a claimed turn and clears it before the next one', async t => {

@@ -11,7 +11,8 @@ window.__ModuleLoader__.load({
       return values.length ? text.replace(/\{(\d+)\}/gu, (_, index) => String(values[Number(index)])) : text;
     }
     const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
-    const { Switch, Button, IconBranchOutlineRegular, IconCloseOutlineRegular, IconEditOutlineRegular, IconFolderOpenOutlineRegular, IconGlobeOutlineRegular, IconListPenOutlineRegular, IconNewChatOutlineRegular, IconPanelLeftOutlineRegular,
+    const { Switch, Button, IconAlarmClockOutlineRegular, IconBranchOutlineRegular, IconCheckOutlineRegular,
+      IconCloseOutlineRegular, IconEditOutlineRegular, IconFolderOpenOutlineRegular, IconGlobeOutlineRegular, IconListPenOutlineRegular, IconNewChatOutlineRegular, IconPanelLeftOutlineRegular,
       IconSearchOutlineRegular, IconTrashOutlineRegular, IconUploadOutlineRegular, IconUserOutlineRegular, LinkIconMedium, Modal, Tooltip } = require('@deepseek-ai/dsh-client-ui-primitives');
     const homePanel = 'workpai-home';
     const newChatIcon = 'workpai.chat.new';
@@ -288,6 +289,72 @@ window.__ModuleLoader__.load({
         }, target?.error && h('p', { role: 'alert' }, target.error));
       }));
       return () => { stopDialog(); stopMenu(); stopIcon(); };
+    }
+
+    function installFollowupMenu(ctx, lifetime) {
+      const id = 'workpai.session.followup';
+      const endpoint = '/api/workpai-followup';
+      const checkIcon = id + '.selected';
+      const stopIcon = ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
+        name: 'contextMenu.icon', key: id,
+      }, IconAlarmClockOutlineRegular));
+      const stopCheck = ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
+        name: 'contextMenu.icon', key: checkIcon,
+      }, IconCheckOutlineRegular));
+      const unavailable = () => ctx.contextMenus.notify(uiText(
+        '请在「设置 → 机器人」检查微信绑定，从微信给 Marina 发一条消息后重新打开菜单。',
+        'Check your WeChat link in Settings → Bots, message Marina on WeChat, then reopen this menu.'), false);
+
+      async function resolve({ sessionId }, signal) {
+        if (window.isWorkPaiGlobalRouter?.(sessionId)) return [];
+        const response = await fetch(`${endpoint}?conversationId=${encodeURIComponent(sessionId)}`, { signal, cache: 'no-store' });
+        if (!response.ok) return [];
+        // The header uses a projected session ID. Keep the resolved owner and run fixed until selection.
+        const { conversationId, runId, channel, wechatAvailable, bindingVersion } = await response.json();
+        if (!runId || !conversationId || ctx.workspaces.list.getSnapshot().archivedSessionIds.includes(conversationId)) return [];
+
+        async function change(next, notice) {
+          if (next === 'wechat' && !wechatAvailable) return unavailable();
+          const result = await fetch(endpoint, {
+            method: 'POST', headers: { 'content-type': 'application/json' }, signal: lifetime,
+            body: JSON.stringify({ conversationId, runId, channel: next, ...(next === 'wechat' && { bindingVersion }) }),
+          });
+          const data = await result.json();
+          if (lifetime.aborted) return;
+          if (!result.ok) {
+            if (data.code === 'wechat_unavailable') return unavailable();
+            if (data.code === 'run_unavailable') return ctx.contextMenus.notify(uiText(
+              '本轮任务已结束或发生变化，请重新打开菜单。', 'This run ended or changed. Reopen the menu.'), false);
+            throw new Error('Could not change follow-up');
+          }
+          ctx.contextMenus.notify(notice, true);
+        }
+
+        function action(next, label, notice) {
+          const selected = next === channel;
+          return { id: next, label, disabled: selected, icon: selected ? { key: checkIcon } : undefined,
+            separatorBefore: next === 'cancel', run: () => change(next, notice),
+            failureLabel: uiText('无法更新本轮跟进，请重试。', 'Could not update this follow-up. Try again.') };
+        }
+        const children = [
+          action('desktop', uiText('在桌面提醒我', 'Notify me on desktop'),
+            uiText('Marina 将在桌面提醒你', 'Marina will notify you on desktop')),
+          action('wechat', uiText('通过微信提醒我', 'Notify me on WeChat'),
+            uiText('Marina 将通过微信提醒你', 'Marina will notify you on WeChat')),
+        ];
+        if (channel) children.push(action('cancel', uiText('取消跟进', 'Cancel follow-up'),
+          uiText('已取消本轮跟进', 'Follow-up canceled for this run')));
+        return [{ id: 'follow', label: uiText('交给 Marina 跟进', 'Ask Marina to follow up'), icon: { key: id }, children }];
+      }
+
+      const menus = ['session', 'sessionHeader'].map(target => ctx.contextMenus.register({
+        id, target, order: 275, observe: () => [ctx.locale], resolve,
+      }));
+      return () => {
+        for (const stop of menus) stop();
+        stopCheck();
+        stopIcon();
+      };
     }
 
     async function canCreateWorktree(workspaceId, signal) {
@@ -1067,6 +1134,7 @@ window.__ModuleLoader__.load({
           });
         } : openHome;
         const stopGlobalHistory = globalId && installGlobalHistoryReset(ctx);
+        const stopFollowups = desktop && globalId && installFollowupMenu(ctx, lifetime.signal);
         const stopProjectNotes = desktop && installProjectNotes(ctx);
         const stopChatBranches = desktop && installChatBranches(ctx);
         const stopWorkspaceFolderIcon = ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
@@ -1170,6 +1238,7 @@ window.__ModuleLoader__.load({
           stopHeatmap();
           stopProfileIcon?.();
           stopProfile?.();
+          stopFollowups?.();
           stopGlobalHistory?.();
           stopFeedbackIcon();
           stopFeedback();

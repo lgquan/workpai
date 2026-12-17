@@ -112,7 +112,7 @@ export function createSdkChatTranscript(submitted, emit, takeHandoff, assistantI
     stream = undefined;
   }
 
-  return async message => {
+  return async (message, combinedUsage) => {
     if (message.parent_tool_use_id) return;
     if (message.type === 'assistant' && isClaudeNoResponseMarker(message.message)) return;
     const requesting = projectPromptId && message.type === 'system' && message.subtype === 'status' && message.status === 'requesting';
@@ -136,7 +136,7 @@ export function createSdkChatTranscript(submitted, emit, takeHandoff, assistantI
         await emit({ type: 'chat-turn', inputIds, status: complete ? 'completed' : 'failed',
           assistantIds: [...assistantIds], ...(assistantId && { assistantId }),
           ...(handoff && { handoff }),
-          ...(message.usage && { usage: sdkTurnUsage(message.usage, complete) }),
+          ...((combinedUsage || message.usage) && { usage: combinedUsage ?? sdkTurnUsage(message.usage, complete) }),
           ...(complete && typeof message.result === 'string' && { output: message.result.slice(0, maxChatText) }) });
         assistantIds.clear();
         assistantId = undefined;

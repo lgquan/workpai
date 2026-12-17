@@ -57,6 +57,48 @@ test('backward pages cross segments once, never crossing a project permission re
   assert.equal(logs.get('new')[0].seq, 0);
 });
 
+test('restored follow-ups reach the active segment only across uninterrupted natural history', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const active = globalRouterId + '-11111111-1111-4111-8111-111111111111';
+  const intermediate = globalRouterId + '-22222222-2222-4222-8222-222222222222';
+  for (const scenario of ['rotated', 'cleared', 'resetting', 'permission', 'rebound']) {
+    const state = { sessionId: active, history: [
+      { sessionId: intermediate, length: 4100 }, { sessionId: globalRouterId, length: 4000 },
+    ] };
+    if (scenario === 'cleared') state.history = [];
+    if (scenario === 'resetting') state.retiringId = intermediate;
+    if (scenario === 'permission') delete state.history[0].length;
+    const stored = new Map([['current', state], ['active', [
+      { runId: 'run', workspaceId: 'workspace', directory: '/project', conversationId: 'chat',
+        origin: globalRouterId, destination: 'original' },
+    ]]]);
+    const ctx = {
+      storageDomain: { open: async () => ({ table: () => ({ get: key => stored.get(key), put: (key, rows) => stored.set(key, rows) }) }) },
+      workspaceRegistry: { get: () => ({ path: '/project', sessionIds: ['chat'] }) },
+      on: () => () => {}, logger: console,
+    };
+    const memory = { projectUses: () => [] };
+    const projects = { onGlobalChange: () => () => {}, globalReferencesCurrent: () => true, accessibleConversationIds: () => ['chat'] };
+    const deliveries = [];
+    const router = await createGlobalRouter(ctx, tmpdir(), undefined, memory, projects, undefined, undefined, {
+      projectRun: () => ({ status: 'completed', reply: 'done' }),
+      followups: {
+        accepts: target => target === 'original' && scenario !== 'rebound',
+        send(target, _text, _key, valid, item) {
+          deliveries.push([target, item.origin, valid()]);
+          return 'sent';
+        },
+      },
+    });
+    try {
+      t.mock.timers.tick(120);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(deliveries, scenario === 'rotated' ? [['original', active, true]] : [], scenario);
+      assert.deepEqual(stored.get('active'), [], scenario);
+    } finally { await router.close(); }
+  }
+});
+
 test('cold rotation never resolves the old agent, restores after restart and clears all segments', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'workpai-marina-history-'));
   const state = new Map();

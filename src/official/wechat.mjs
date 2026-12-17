@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { createWechatApi, trustedWechatOrigin, wechatOrigin } from './wechat-api.mjs';
+import { createWechatApi, trustedWechatOrigin, WechatApiError, wechatOrigin } from './wechat-api.mjs';
 import { decodeWechatAudio } from './wechat-audio.mjs';
 import { wechatRequestPrefix } from './wechat-request.mjs';
 import { maxFileBytes } from './worker/attachments.mjs';
@@ -15,6 +15,7 @@ const identifier = z.string().trim().min(1).max(256);
 const storedBinding = z.object({
   accountId: identifier, userId: identifier, origin: z.string().transform(trustedWechatOrigin),
   followupContext: z.string().optional(),
+  unattended: z.boolean().default(false),
   secret: z.string().min(1), enabled: z.boolean(), cursor: z.string(),
   seen: z.array(z.string()).max(seenLimit), lastReceived: z.number().optional(),
 });
@@ -51,7 +52,7 @@ function incoming(message, binding) {
 }
 
 export async function createWechatBridge(ctx, { dataRoot, crypto, router, api = createWechatApi(), sleep = delay,
-  prepareTranscription, diagnostics }) {
+  prepareTranscription, diagnostics, onUnattendedReset, onUnattendedRead }) {
   const directory = join(dataRoot, 'wechat');
   const file = join(directory, 'binding.json');
   let binding;
@@ -98,15 +99,25 @@ export async function createWechatBridge(ctx, { dataRoot, crypto, router, api = 
   }
 
   function stopRunner() {
-    runner?.controller.abort();
-    runner = undefined;
+    if (runner) {
+      runner.controller.abort();
+      runner = undefined;
+      onUnattendedReset?.();
+    }
     activeTyping?.abort();
     activeTyping = undefined;
     pending.clear();
   }
 
+  function expireBinding() {
+    state = 'expired';
+    error = reason.expired;
+    stopRunner();
+  }
+
   function status() {
     return { state, enabled: binding?.enabled === true, accountId: binding?.accountId,
+      bindingVersion: binding?.version, unattended: binding?.unattended === true, hasPrivateChat: Boolean(binding?.followupContext),
       lastReceived: binding?.lastReceived, error,
       qr: attempt?.image ? { image: attempt.image, scanned: attempt.scanned } : undefined };
   }
@@ -164,13 +175,8 @@ export async function createWechatBridge(ctx, { dataRoot, crypto, router, api = 
       }
     } catch (failure) {
       if (!current(entry.run)) return;
-      if (failure.expired) {
-        state = 'expired';
-        error = reason.expired;
-        stopRunner();
-      } else {
-        error = reason.reply;
-      }
+      if (failure.expired) expireBinding();
+      else error = reason.reply;
     }
   }
 
@@ -269,7 +275,7 @@ export async function createWechatBridge(ctx, { dataRoot, crypto, router, api = 
       }
       await serial(async () => {
         if (!current(run)) return;
-        const followupContext = message.contextToken ? await crypto.encrypt(message.contextToken) : undefined;
+        const followupContext = message.contextToken?.trim() ? await crypto.encrypt(message.contextToken) : binding.followupContext;
         if (!current(run)) return;
         const next = { ...binding, followupContext, seen: [...binding.seen, message.id].slice(-seenLimit), lastReceived: Date.now() };
         await save(next);
@@ -306,12 +312,7 @@ export async function createWechatBridge(ctx, { dataRoot, crypto, router, api = 
         await sleep(250, undefined, { signal: run.signal });
       } catch (failure) {
         if (!current(run)) return;
-        if (failure.expired) {
-          state = 'expired';
-          error = reason.expired;
-          stopRunner();
-          return;
-        }
+        if (failure.expired) return expireBinding();
         state = 'reconnecting';
         error = reason.network;
         await sleep(Math.min(30_000, 1000 * 2 ** Math.min(++failures, 5)), undefined,
@@ -343,16 +344,17 @@ export async function createWechatBridge(ctx, { dataRoot, crypto, router, api = 
         const accountId = identifier.parse(result.ilink_bot_id);
         const userId = identifier.parse(result.ilink_user_id);
         const token = z.string().trim().min(1).max(2048).parse(result.bot_token);
-        const secret = await crypto.encrypt(JSON.stringify([accountId, userId, token]));
+        // Keep a distinct follow-up destination even if a new scan returns the same account and token.
+        const secret = await crypto.encrypt(JSON.stringify([accountId, userId, token, randomUUID()]));
         await serial(async () => {
           if (!currentQr(qr)) return;
           const sameAccount = binding?.accountId === accountId && binding.userId === userId;
-          const next = { accountId, userId, secret, enabled: true, origin: trustedWechatOrigin(result.baseurl || origin),
+          const next = { accountId, userId, secret, enabled: true, unattended: false, origin: trustedWechatOrigin(result.baseurl || origin),
             cursor: sameAccount ? binding.cursor : '', seen: sameAccount ? binding.seen : [],
             lastReceived: sameAccount ? binding.lastReceived : undefined };
           await save(next);
           if (closed) return;
-          binding = { ...next, token };
+          binding = { ...next, token, version: randomUUID() };
           cancelQr();
           error = undefined;
           startRunner();
@@ -399,7 +401,7 @@ export async function createWechatBridge(ctx, { dataRoot, crypto, router, api = 
     if (accountId !== saved.accountId || userId !== saved.userId || typeof token !== 'string' || !token) {
       throw new Error('invalid-wechat-binding');
     }
-    binding = { ...saved, token };
+    binding = { ...saved, token, version: randomUUID() };
     state = 'disabled';
   } catch (failure) {
     if (failure.code !== 'ENOENT') error = reason.record;
@@ -419,11 +421,19 @@ export async function createWechatBridge(ctx, { dataRoot, crypto, router, api = 
     }),
     ctx.on('session/event', (session, event) => {
       for (const entry of pending.values()) {
-        if (entry.session !== session || entry.turn !== event.data?.turn) continue;
+        if (entry.session !== session) continue;
+        // DSH appends user/message without a turn number between claim and turn/end.
+        if (event.type === 'user/message') {
+          const source = event.data.source;
+          if (['user', 'agent-message'].includes(source?.kind) && source.rpcId !== entry.requestId) entry.mixed = true;
+          continue;
+        }
+        if (entry.turn !== event.data?.turn) continue;
         if (event.type === 'assistant/message' && !event.data.interrupted) {
           entry.reply = event.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('');
         } else if (event.type === 'turn/end') {
           discardPending(entry.requestId);
+          if (entry.mixed) entry.reply = '本轮还有其他消息，请在 WorkPai 中查看完整回复。';
           if (['completed', 'max-tokens'].includes(event.data.reason.kind)) background(deliver(entry));
         }
       }
@@ -431,9 +441,13 @@ export async function createWechatBridge(ctx, { dataRoot, crypto, router, api = 
   ];
   startRunner();
 
-  // The encrypted binding changes on re-pairing, even for the same user.
+  // Existing subscriptions still use the original saved binding, including older three-field records.
   function destination() {
     return binding && createHash('sha256').update(binding.secret).digest('hex');
+  }
+
+  function desktopFollowupDestination() {
+    if (runner && current(runner) && binding.followupContext) return destination();
   }
 
   return {
@@ -441,17 +455,38 @@ export async function createWechatBridge(ctx, { dataRoot, crypto, router, api = 
       const entry = pending.get(requestId);
       if (entry && canReply(entry)) return destination();
     },
-    async sendFollowup(target, text, clientId, valid) {
-      if (target !== destination()) return 'expired';
+    desktopFollowupDestination,
+    get unattendedEnabled() { return Boolean(binding?.enabled && binding.unattended); },
+    unattendedDestination() {
+      if (binding?.unattended) return desktopFollowupDestination();
+    },
+    isFollowupTarget(target) { return Boolean(target) && target === destination(); },
+    async sendFollowup(target, text, clientId, valid, signal) {
+      if (!target || target !== destination()) return 'expired';
       const run = runner;
-      if (!run || !current(run)) return 'retry';
+      if (!run || !current(run) || signal?.aborted) return 'retry';
       const contextToken = binding.followupContext && await crypto.decrypt(binding.followupContext);
-      if (!current(run) || target !== destination() || !valid()) return 'retry';
+      if (target !== destination()) return 'expired';
+      if (!current(run) || signal?.aborted || !valid()) return 'retry';
+      async function record(outcome) {
+        try {
+          await diagnostics?.write('info', 'wechat.follow-up', {
+            category: 'feature', operationId: clientId, stage: 'send', outcome,
+          });
+        } catch {}
+      }
       try {
-        await api.send(binding, { clientId, text, contextToken, signal: run.signal });
+        const deliverySignal = signal ? AbortSignal.any([run.signal, signal]) : run.signal;
+        void record('sending');
+        await api.send(binding, { clientId, text, contextToken, signal: deliverySignal });
+        void record('acknowledged');
         return 'sent';
-      } catch {
-        if (current(run)) error = reason.reply;
+      } catch (failure) {
+        void record(failure instanceof WechatApiError ? 'rejected' : 'unknown');
+        if (current(run) && !signal?.aborted) {
+          if (failure.expired) expireBinding();
+          else error = reason.reply;
+        }
         return 'retry';
       }
     },
@@ -495,15 +530,32 @@ export async function createWechatBridge(ctx, { dataRoot, crypto, router, api = 
           case 'status': break;
           case 'qr': await startQr(); break;
           case 'cancel': cancelQr(); break;
+          case 'unattended-read': {
+            const body = await request.json().catch(() => null);
+            if (typeof body?.conversationId !== 'string' || !body.conversationId || body.conversationId.length > 512
+              || typeof body.messageId !== 'string' || !body.messageId || body.messageId.length > 1024) {
+              return new Response(null, { status: 400 });
+            }
+            onUnattendedRead?.(body.conversationId, body.messageId);
+            return new Response(null, { status: 204 });
+          }
+          case 'unattended':
           case 'enabled': {
             const body = await request.json().catch(() => null);
-            if (typeof body?.enabled !== 'boolean') return new Response(null, { status: 400 });
+            if (typeof body?.[action] !== 'boolean' || (action === 'unattended' && typeof body.bindingVersion !== 'string')) {
+              return new Response(null, { status: 400 });
+            }
             await serial(async () => {
-              if (!binding || closed || binding.enabled === body.enabled) return;
-              const { token, ...stored } = binding;
-              const next = { ...stored, enabled: body.enabled };
+              if (!binding || closed || binding[action] === body[action]) return;
+              // A scan can finish between displaying the switch and applying the change.
+              if (body.bindingVersion !== undefined && body.bindingVersion !== binding.version) return;
+              const next = { ...binding, [action]: body[action] };
               await save(next);
-              binding = { ...next, token };
+              binding = next;
+              if (action === 'unattended') {
+                if (!next.unattended) onUnattendedReset?.();
+                return;
+              }
               error = undefined;
               state = 'disabled';
               startRunner();

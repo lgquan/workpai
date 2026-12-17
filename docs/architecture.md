@@ -7,6 +7,12 @@
 3. 宿主根据项目权限和本轮执行上限接入文件补丁和受限终端。对应工具在 [DSH 工作区工具](../src/official/worker/dsh-workspace-tools.mjs) 中实现。运行状态、轨迹、审批和交付结果通过[桌面 UI 插件](../plugins/ui/)展示。
 4. 开启项目记录时，Worker 可将进度、方案和证据写入[项目任务表](../plugins/project-tasks/)。同一工作区的会话共用任务表，项目助手在本工作区内查阅原文和任务。
 
+## 任务跟进与恢复
+
+[Worker 服务](../src/official/worker/service.mjs)按执行编号跟踪本轮进度和[后台任务](../src/official/worker/claude-background.mjs)，把停滞和核验提示留在原会话。临时故障发生后，确认原执行已结束、尚无输出和工具调用且权限仍有效时，才可自动接续一次。[宿主健康检查](../src/official/host-health.mjs)在确认进程意外退出后尝试恢复连接。
+
+用户指定的跟进通过 [Marina](../src/official/marina-relay.mjs) 汇报。用户开启[无人值守提醒](../src/official/unattended.mjs)后，[桌面空闲检测](../src/official/desktop-idle.mjs)结合操作、锁屏和媒体状态判断是否发送未读结果预览。手动跟进优先。发送前复核原执行、会话归属和微信绑定。
+
 ## Windows 应用更新
 
 离线版根目录的 WorkPai.exe 读取 current，启动 r/<运行版本> 下的 Electron。应用代码位于该目录内的 resources/app/v/<应用版本>。[桌面更新](../src/official/desktop-settings.mjs)验证签名并按运行指纹选择轻量包或完整包。完整包在可写目录预展开，受保护目录在授权后完成写入。[独立更新器](../scripts/installer/update/)复验内容，以原用户身份试启。主界面就绪后原子提交应用版本或运行版本。启动失败则重开旧版。0.1.7 起，完整运行包内含与安装器相同的启动器。提交后由新版本在安装锁内检查当前目录和启动器摘要，原子替换根目录入口并通知 Windows 刷新图标。文件持续占用时保留旧入口，下次更新重试。新旧版本共用用户资料，数据迁移需兼容回退。

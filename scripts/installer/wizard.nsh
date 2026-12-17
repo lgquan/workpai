@@ -37,7 +37,6 @@ Function extractProgress
 FunctionEnd
 
 Function workpaiInit
-  InitPluginsDir
   File /oname=$PLUGINSDIR\WorkPaiSetup.exe "${WIZARD_EXE}"
   StrCpy $lastProgress 0
   StrCpy $6 "current"
@@ -68,6 +67,9 @@ Function workpaiInit
   StrCpy $2 0
   ${If} $R0 != ""
     StrCpy $2 1
+  ${ElseIf} $installMode == "CurrentUser"
+  ${AndIf} $previousInstall == ""
+    StrCpy $INSTDIR "$PROFILE\Programs\${APP_FILENAME}"
   ${EndIf}
   StrCpy $desktopChoice 0
   ${If} $1 != ""

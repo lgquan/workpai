@@ -8,6 +8,7 @@ const host = createHost({
   dataRoot: process.argv[2],
   systemPaths: JSON.parse(process.argv[3] || '{}'),
   notifyProject: text => process.send({ type: 'project-followup', text }),
+  watchIdle: (id, enabled) => reply(id, 'desktop-idle-watch', { enabled }),
   checkBrowser,
   controlBrowser: (control, signal, requestApproval) => checkBrowser({ control }, signal, requestApproval),
   captureTestWindow: process.platform === 'win32' ? (input, signal, requestApproval) => checkBrowser({ windowScreenshot: input }, signal, requestApproval) : undefined,
@@ -123,6 +124,8 @@ async function handle(message) {
   const { id, type } = message;
   if (type === 'shutdown') return stop();
   if (stopping) return;
+  if (type === 'desktop-idle-result') return (await host).idleResult(id, message.idle === true);
+  if (type === 'host-ping') return reply(id, 'host-pong');
 
   const operation = active.get(id);
   if (type === 'cancel') return cancel(id);

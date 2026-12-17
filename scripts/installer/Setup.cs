@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -15,6 +16,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using Path = System.IO.Path;
 
 internal sealed class Setup {
@@ -72,7 +74,7 @@ internal sealed class Setup {
         maxPath = int.Parse(args[3]);
         string[] config = File.ReadAllLines(Local("location.txt"), Encoding.Unicode);
         initial = config[0];
-        registered = config[1];
+        registered = config[1].TrimEnd('\\');
         perUser = config[4] == "current";
         exact = args[0] == "check" || config[2] == "1";
         folder = Get<TextBox>("Folder");
@@ -105,7 +107,7 @@ internal sealed class Setup {
         folder.LostKeyboardFocus += delegate { Preview(true); };
         folder.Text = initial;
         window.ContentRendered += delegate { RevealEnd(); };
-        Preview(true);
+        if (args[0] != "check") Preview(true);
         primary.Content = Text("开始安装", "Install");
         primary.Click += delegate { Start(); };
         dismiss.Click += delegate { window.Close(); };
@@ -183,8 +185,19 @@ internal sealed class Setup {
         return value;
     }
     string Destination(string input) { return Normalize(input, registered, exact && input == initial); }
+    static bool Under(string path, Environment.SpecialFolder folder) {
+        string root = Environment.GetFolderPath(folder);
+        return root.Length > 0 && (path.Equals(root, StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith(root + @"\", StringComparison.OrdinalIgnoreCase));
+    }
+    static IOException LocationDenied() {
+        return new IOException(Text("该目录需要管理员权限，请选择其他安装位置。", "Choose a folder you can write to without admin rights."));
+    }
     string Inspect(string input) {
         string path = Destination(input);
+        if (perUser && !path.Equals(registered, StringComparison.OrdinalIgnoreCase) &&
+            (Under(path, Environment.SpecialFolder.ProgramFiles) ||
+            Under(path, Environment.SpecialFolder.ProgramFilesX86))) throw LocationDenied();
         if (path.Length > maxPath) throw new IOException(Text("路径过长，请选择更短的目录", "Choose a shorter installation path"));
         var drive = new DriveInfo(path.Substring(0, 3));
         if (drive.AvailableFreeSpace < required) throw new IOException(Text("安装磁盘空间不足", "Not enough disk space"));
@@ -200,24 +213,80 @@ internal sealed class Setup {
     }
     void Preview(bool commit) {
         try {
-            string path = Inspect(folder.Text);
+            string path = commit ? Validate(folder.Text) : Inspect(folder.Text);
             if (commit) { folder.Text = path; RevealEnd(); }
             primary.IsEnabled = true;
-        } catch (Exception error) { hint.Text = error.Message; primary.IsEnabled = false; }
+        } catch (Exception error) { ShowError(error); }
+    }
+    void ShowError(Exception error) {
+        hint.Text = error.Message;
+        hint.ToolTip = error.Message;
+        primary.IsEnabled = false;
+    }
+
+    [DllImport("advapi32.dll")]
+    static extern bool GetTokenInformation(IntPtr token, int info, out int value, int size, out int length);
+    [DllImport("advapi32.dll")]
+    static extern bool GetTokenInformation(IntPtr token, int info, out SafeAccessTokenHandle value, int size, out int length);
+
+    // A manually elevated setup must test new personal locations with the same
+    // user's ordinary rights, as used by subsequent updates.
+    static void CheckUserLocation(string path) {
+        const int tokenElevationType = 18, tokenLinkedToken = 19, elevationFull = 2;
+        using (var identity = WindowsIdentity.GetCurrent()) {
+            int elevation, length;
+            if (!GetTokenInformation(identity.Token, tokenElevationType, out elevation, sizeof(int), out length))
+                throw LocationDenied();
+            if (elevation == elevationFull) {
+                SafeAccessTokenHandle limited;
+                if (!GetTokenInformation(identity.Token, tokenLinkedToken, out limited, IntPtr.Size, out length))
+                    throw LocationDenied();
+                using (limited) WindowsIdentity.RunImpersonated(limited, () => CheckDirectory(path, false));
+                return;
+            }
+        }
+        CheckDirectory(path, false);
     }
     string Validate(string input) {
-        string path = Inspect(input);
-        var target = new DirectoryInfo(path);
-        if (target.Exists && ((target.Attributes & FileAttributes.ReparsePoint) != 0 ||
-            (!path.Equals(registered, StringComparison.OrdinalIgnoreCase) && target.EnumerateFileSystemInfos().Any())))
-            throw new IOException(Text("请选择空目录，避免覆盖已有文件", "Select an empty application directory"));
-        DirectoryInfo parent = target;
-        while (!parent.Exists) {
-            if (File.Exists(parent.FullName)) throw new IOException(Text("路径被文件占用", "A file occupies this path"));
-            parent = parent.Parent;
+        try {
+            string path = Inspect(input);
+            bool existingInstall = path.Equals(registered, StringComparison.OrdinalIgnoreCase);
+            if (perUser && !existingInstall) CheckUserLocation(path);
+            else CheckDirectory(path, existingInstall);
+            return path;
+        } catch (UnauthorizedAccessException) { throw LocationDenied(); }
+          catch (System.Security.SecurityException) { throw LocationDenied(); }
+    }
+    static DirectoryInfo ExistingParent(DirectoryInfo target) {
+        // DirectoryInfo.Exists also returns false for access denied.
+        for (var dir = target; dir != null; dir = dir.Parent) {
+            FileAttributes attributes;
+            try { attributes = File.GetAttributes(dir.FullName); }
+            catch (DirectoryNotFoundException) { continue; }
+            catch (FileNotFoundException) { continue; }
+            if ((attributes & FileAttributes.Directory) == 0)
+                throw new IOException(Text("路径被文件占用", "A file occupies this path"));
+            return dir;
         }
-        using (File.Create(Path.Combine(parent.FullName, Path.GetRandomFileName()), 4096, FileOptions.DeleteOnClose)) { }
-        return path;
+        throw LocationDenied();
+    }
+    static void ProbeFile(DirectoryInfo directory) {
+        string file = Path.Combine(directory.FullName, Path.GetRandomFileName());
+        using (new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.DeleteOnClose)) { }
+    }
+    static void CheckDirectory(string path, bool existingInstall) {
+        var target = new DirectoryInfo(path);
+        var parent = ExistingParent(target);
+        if (parent == target) {
+            if ((target.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                (!existingInstall && target.EnumerateFileSystemInfos().Any()))
+                throw new IOException(Text("请选择空目录，避免覆盖已有文件", "Select an empty application directory"));
+            ProbeFile(target);
+        }
+        // Check subdirectory creation separately. A drive root may allow only folders.
+        var probe = parent.CreateSubdirectory(Path.GetRandomFileName());
+        try { ProbeFile(probe); }
+        finally { probe.Delete(); }
     }
     static void Reply(string result) {
         File.WriteAllText(Local("choice.tmp"), result, new UnicodeEncoding(false, false));
@@ -294,7 +363,7 @@ internal sealed class Setup {
             Get<Border>("Fill").BeginAnimation(UIElement.OpacityProperty, activity);
             hint.Text = path;
             Progress(0);
-        } catch (Exception error) { hint.Text = error.Message; }
+        } catch (Exception error) { ShowError(error); }
     }
     void Update() {
         if (installer.HasExited) {

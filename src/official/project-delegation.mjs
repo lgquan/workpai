@@ -107,6 +107,10 @@ export function createProjectDelegation(ctx, { dataRoot, workspaceProjects, work
     const previous = workers.projectRun(workspace.path, sessionId, id);
     if (!previous && !input.conversationId) await ctx.sessionController.rename({ sessionId, title });
     request.check();
+    if (!previous && request.prepareFollowup) {
+      await request.prepareFollowup({ workspaceId, conversationId: sessionId, directory: workspace.path, runId: id });
+      request.check();
+    }
     const submitted = await workers.delegateProjectMessage({ workspaceId, conversationId: sessionId, cwd: workspace.path,
       id, text: request.task, ...projectAttachments(request.content), access, model, resolveModel, signal: request.signal });
     let modelSaved = true;
@@ -140,8 +144,13 @@ export function createProjectDelegation(ctx, { dataRoot, workspaceProjects, work
     const id = requestUuid(request.requestId, 'message');
     if (action === 'resume') {
       if (!run.resumable) throw new Error('该轮当前无法继续。');
+      if (request.prepareFollowup) {
+        await request.prepareFollowup({ workspaceId, conversationId, directory: source.directory, runId: id });
+        request.check();
+      }
       await workers.createWorkerSession({ ...scope, workerId: projectWorkerId, id, resumeFrom: runId,
-        resumeLanguage: /\p{Script=Han}/u.test(request.text) ? 'zh' : 'en', fromProjectComposer: true, resolveModel });
+        resumeLanguage: /\p{Script=Han}/u.test(request.text) ? 'zh' : 'en', fromProjectComposer: true, resolveModel,
+        delegation: { workspaceId } });
       return { runId: id, action };
     }
     if (run.phase === 'question' || run.phase === 'approval') throw new Error('请先处理正在等待的提问或审批。');

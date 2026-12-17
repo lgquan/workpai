@@ -4,7 +4,7 @@
 
 WorkPai is a local-first AI workspace for software projects on Windows. Write and review code with WorkPai Worker, find past decisions with the project assistant, or talk to Marina, your personal assistant, by voice or through WeChat.
 
-**Source v0.2.1** · [Download latest Windows release](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js 24.9.0 or later for source builds · Requires your own API key
+**Source v0.2.2** · [Download latest Windows release](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js 24.9.0 or later for source builds · Requires your own API key
 
 ## Quick start
 
@@ -45,6 +45,9 @@ Create the provider and select the model in a project conversation. Your provide
 | Organize the sidebar | Right-click a project or chat to add it to **Favorites**. Pin items independently in **Favorites**, **Projects** and **Chats**. |
 | Manage archived chats | Search or filter **Archive** to read past conversations. Unarchive one to continue, or select multiple chats for permanent deletion. |
 | Check daily usage | Hover over a day on the home screen for tokens and model requests. You can hide the 53-week heatmap in General settings. |
+| Follow a running task | Open the conversation menu and select **Ask Marina to follow up**. Choose desktop or WeChat for this run. |
+| Get a preview while away | Link WeChat and message Marina once. Enable **Settings → Bots → WeChat → Reminders while away** for new desktop tasks. WorkPai can send an unread result preview after three idle minutes following completion. |
+| Save a reply exactly as written | In a conversation with write access, ask “Save the first code block from your previous reply as index.html.” |
 | Get a file in WeChat | With WorkPai running and online, ask Marina to send a file from your PC to your linked WeChat account. The limit is 24 MiB per file. |
 | Start a temporary chat | Press **Ctrl+Alt+N** or select **Chats** and click the new chat button at the top right. Each chat has its own working folder, permissions and memory. New folders are grouped by creation year and month under `%USERPROFILE%\WorkPai\Chats\YYYY\MM\`. |
 | Write and review code | Choose a model for each conversation and set file permissions once per project. Ask WorkPai Worker to propose a change, implement it, and run tests. |

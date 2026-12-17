@@ -278,9 +278,9 @@ try {
 
   const installerOptions = {
     oneClick: false,
-    // Keep both scopes available for upgrades. Fresh installs use 64-bit Program Files.
+    // Keep both scopes for upgrades. New installs use the current user's profile.
     perMachine: false,
-    selectPerMachineByDefault: true,
+    selectPerMachineByDefault: false,
     allowToChangeInstallationDirectory: true,
     // Offline updates use WorkPaiUpdater in the active slot. The generic
     // electron-updater helper assumes resources/ beside the root executable.

@@ -22,6 +22,7 @@ const traceArgumentKeys = {
   Agent: ['description', 'subagent_type'], Task: ['description', 'subagent_type'], Skill: ['skill'],
   Read: ['offset', 'limit', 'pages'], Glob: ['pattern'], Grep: ['pattern', 'glob'],
   mcp__workpai_skill_author__manage_skills: ['action', 'query', 'nextStep', 'id', 'offset', 'limit'],
+  mcp__workpai_workspace__save_from_history: ['action', 'ref', 'kind', 'language', 'block', 'path', 'offset'],
   mcp__workpai_workspace__office_render: ['input', 'pages', 'sheet', 'range'],
   mcp__workpai_workspace__office_convert: ['input', 'output', 'format', 'sheet'],
   mcp__workpai_workspace__office_recalculate: ['input', 'output', 'format'],
@@ -64,6 +65,12 @@ function cleanText(value, limit) {
     .trim();
   if (!text) return undefined;
   return text.length > limit || value.length > limit * 2 ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+function sourceText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text).join('\n\n');
 }
 
 function textContent(content, limit, kind = 'text') {
@@ -137,6 +144,7 @@ function conversationEntry(row, sessionId, workspace) {
   return (row?.type === 'user' || row?.type === 'assistant') && row.message?.role === row.type
     && isId(row.uuid) && row.sessionId === sessionId && typeof row.cwd === 'string' && isAbsolute(row.cwd)
     && relative(workspace, row.cwd) === '' && !row.isSidechain && !row.isMeta && !row.isCompactSummary
+    && !(row.type === 'user' && row.origin?.kind === 'task-notification')
     && !row.isVisibleInTranscriptOnly && !row.isApiErrorMessage && !row.parentToolUseId;
 }
 
@@ -149,7 +157,10 @@ function displayRows(bytes, sessionId, workspace, signal, messagesOnly, state) {
     const newline = bytes.indexOf(10, offset);
     const end = newline === -1 ? bytes.length : newline;
     offset = end + 1;
-    if (end - start > maxLineBytes) continue;
+    if (end - start > maxLineBytes) {
+      if (state.forSource) throw new WorkerError('会话包含超长记录，无法确认原文完整。', 409);
+      continue;
+    }
     let row;
     try { row = JSON.parse(bytes.toString('utf8', start, end)); } catch { continue; }
     if (manualCompactions && row?.type === 'system' && row.subtype === 'compact_boundary'
@@ -170,7 +181,8 @@ function displayRows(bytes, sessionId, workspace, signal, messagesOnly, state) {
     if (type === 'user' && row.rowSource === 'harness' && blocks.length === 1 && blocks[0]?.type === 'text'
         && (blocks[0].text === '[Request interrupted by user]' || blocks[0].text === '[Request interrupted by user for tool use]')) continue;
     const providerId = type === 'assistant' && isId(message.id) ? message.id : row.uuid;
-    const possibleText = textContent(type === 'user' && Array.isArray(message.content)
+    const original = state.forSource && type === 'assistant';
+    const possibleText = original ? sourceText(message.content) : textContent(type === 'user' && Array.isArray(message.content)
       ? blocks.filter(block => block?.type !== 'text' || !/^<skill_content name="[a-z0-9-]+">\n[\s\S]*\n<\/skill_content>$/u.test(block.text))
       : message.content, maxMessageChars);
     // The app reconstructs /compact from its own command lifecycle.
@@ -185,9 +197,10 @@ function displayRows(bytes, sessionId, workspace, signal, messagesOnly, state) {
       if (!value || shownBlocks.has(blockId)) continue;
       shownBlocks.add(blockId);
       const previous = rows.get(id);
-      if (previous) previous[field] = previous[field]
-        ? cleanText(`${previous[field]}\n\n${value}`, field === 'reasoning' ? Infinity : maxMessageChars) : value;
-      else rows.set(id, { id, type, [field]: value, at });
+      if (previous) {
+        const combined = previous[field] ? `${previous[field]}\n\n${value}` : value;
+        previous[field] = original || !previous[field] ? combined : cleanText(combined, field === 'reasoning' ? Infinity : maxMessageChars);
+      } else rows.set(id, { id, type, [field]: value, at });
     }
     if (messagesOnly) continue;
     for (const block of blocks) {
@@ -229,12 +242,45 @@ async function scanTranscript(file, size, sessionId, cwd, signal, messagesOnly, 
     }
     remainder = complete >= start ? chunk.subarray(complete + 1) : Buffer.concat([remainder, chunk.subarray(start)]);
     if (remainder.length > maxLineBytes) {
+      if (state.forSource) throw new WorkerError('会话包含超长记录，无法确认原文完整。', 409);
       remainder = Buffer.alloc(0);
       skipping = true;
     }
   }
   state.remainder = remainder;
   state.skipping = skipping;
+}
+
+// The last submitted UUID is usually near EOF. Base64 images alone can take 8 MiB
+// in a user row, so the display line limit cannot establish whether it was saved.
+async function recoveryReceipt(file, size, sessionId, cwd, inputId, signal) {
+  const uncertain = () => new WorkerError('无法确认上次请求是否已写入会话，请检查后继续。', 409);
+  let remainder = Buffer.alloc(0);
+  let position = size;
+  while (position > 0) {
+    signal?.throwIfAborted();
+    const chunk = Buffer.allocUnsafe(Math.min(position, 1024 * 1024));
+    position -= chunk.length;
+    const { bytesRead } = await file.read(chunk, 0, chunk.length, position);
+    if (bytesRead !== chunk.length) throw uncertain();
+    const bytes = remainder.length ? Buffer.concat([chunk, remainder]) : chunk;
+    let end = bytes.length;
+    while (end > 0) {
+      const start = bytes.lastIndexOf(10, end - 1) + 1;
+      if (!start && position) break;
+      const line = bytes.subarray(start, end);
+      end = start - 1;
+      if (!line.includes(inputId)) continue;
+      let row;
+      try { row = JSON.parse(line.toString('utf8')); } catch { throw uncertain(); }
+      if (row?.type === 'user' && row.uuid === inputId && conversationEntry(row, sessionId, cwd)) {
+        return [{ type: 'user', id: 'user:' + inputId }];
+      }
+    }
+    if (end > 12 * 1024 * 1024) throw uncertain();
+    remainder = bytes.subarray(0, Math.max(0, end));
+  }
+  return [];
 }
 
 async function boundary(file, offset) {
@@ -244,8 +290,9 @@ async function boundary(file, offset) {
   return bytes.subarray(0, bytesRead);
 }
 
-export async function readClaudeTranscript({ configDir, workspace, sessionId, signal, onManualCompact, messagesOnly = false, forMemory, cache }) {
+export async function readClaudeTranscript({ configDir, workspace, sessionId, signal, onManualCompact, messagesOnly = false, forMemory, forSource, cache, recoveryInputId }) {
   signal?.throwIfAborted();
+  if (forSource) messagesOnly = true;
   if (typeof sessionId !== 'string' || !sessionIdPattern.test(sessionId)
     || typeof configDir !== 'string' || !isAbsolute(configDir)
     || typeof workspace !== 'string' || !isAbsolute(workspace)) return [];
@@ -261,18 +308,19 @@ export async function readClaudeTranscript({ configDir, workspace, sessionId, si
     await using file = await open(path, 'r');
     const entry = await file.stat();
     if (!entry.isFile() || entry.nlink !== 1 || entry.dev !== fileEntry.dev || entry.ino !== fileEntry.ino) return [];
-    if (messagesOnly && !forMemory && entry.size > maxBranchTranscriptBytes) {
+    if (recoveryInputId) return await recoveryReceipt(file, entry.size, sessionId, cwd, recoveryInputId, signal);
+    if (messagesOnly && !forMemory && !forSource && entry.size > maxBranchTranscriptBytes) {
       throw new WorkerError('来源会话的运行日志过大，请将需要续接的内容整理为附件后新建工作树会话。', 409);
     }
     // A projection owns and serializes its cache. Only reuse a verified append to the same log.
-    const views = !messagesOnly && !forMemory ? cache : undefined;
+    const views = !messagesOnly && !forMemory && !forSource ? cache : undefined;
     const previous = views?.get(path);
     views?.delete(path);
     const matches = previous && previous.dev === entry.dev && previous.ino === entry.ino
       && previous.birthtimeMs === entry.birthtimeMs && previous.offset <= entry.size
       && (previous.offset < entry.size || previous.mtimeMs === entry.mtimeMs)
       && (await boundary(file, previous.offset)).equals(previous.boundary);
-    const state = matches ? previous : { offset: 0, rows: new Map(), seen: new Set(), shownBlocks: new Set(),
+    const state = matches ? previous : { forSource, offset: 0, rows: new Map(), seen: new Set(), shownBlocks: new Set(),
       remainder: Buffer.alloc(0), skipping: false, manualCompactions: views || onManualCompact ? [] : undefined };
     await scanTranscript(file, entry.size, sessionId, cwd, signal, messagesOnly || forMemory, state);
     signal?.throwIfAborted();

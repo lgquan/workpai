@@ -2,8 +2,10 @@ import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { watchHost } from './host-health.mjs';
+import { createDesktopIdleWatch } from './desktop-idle.mjs';
 
-export function startHostProcess(dataRoot, credentialCrypto, execPath = process.env.WORKPAI_NODE_PATH || 'node', checkBrowser, notifyProject, systemPaths) {
+export function startHostProcess(dataRoot, credentialCrypto, execPath = process.env.WORKPAI_NODE_PATH || 'node', checkBrowser, notifyProject, systemPaths, health) {
   const child = fork(fileURLToPath(new URL('./host-process.mjs', import.meta.url)), [dataRoot, JSON.stringify(systemPaths ?? {})], {
     execPath,
     execArgv: [],
@@ -18,9 +20,15 @@ export function startHostProcess(dataRoot, credentialCrypto, execPath = process.
   let failure;
   let closing;
   const closed = new Promise(resolve => child.once('close', resolve));
+  const monitor = health && watchHost({ ...health, probe: id => send({ type: 'host-ping', id }) });
+  const idleWatch = createDesktopIdleWatch(health?.powerMonitor, (id, idle) => {
+    if (!failure && child.connected) send({ type: 'desktop-idle-result', id, idle });
+  });
 
   function fail(error) {
     failure ??= error;
+    idleWatch.close();
+    monitor?.disconnect();
     for (const { controller } of browserChecks.values()) controller.abort();
     for (const [id, operation] of operations) {
       operations.delete(id);
@@ -32,6 +40,12 @@ export function startHostProcess(dataRoot, credentialCrypto, execPath = process.
   child.on('error', error => fail(new Error(`无法启动 Harness 的 Node.js 进程。${error.message}`)));
   child.on('disconnect', () => fail(new Error('Harness 本地进程已断开。')));
   child.on('message', message => {
+    if (message.type === 'host-pong') return monitor?.acknowledge(message.id);
+    if (message.type === 'desktop-idle-watch') {
+      if (message.enabled) idleWatch.start(message.id);
+      else idleWatch.cancel(message.id);
+      return;
+    }
     if (message.type === 'project-followup') {
       notifyProject?.(message.text);
       return;
@@ -237,8 +251,10 @@ export function startHostProcess(dataRoot, credentialCrypto, execPath = process.
   }
 
   return {
-    boot, fetch, openStream,
+    boot, fetch, openStream, closed,
     close() {
+      idleWatch.close();
+      monitor?.close();
       closing ??= (async () => {
         for (const { controller } of browserChecks.values()) controller.abort();
         if (child.connected) child.send({ type: 'shutdown' }, () => {});
