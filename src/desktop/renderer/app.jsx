@@ -2,9 +2,8 @@ import {
   Button, IconCloseOutlineRegular, IconFolderOpenOutlineRegular,
   IconNewChatOutlineRegular, IconPlusOutlineRegular, IconSendOutlineRegular, IconSettingsOutlineRegular,
   MarkdownDelegateProvider, MarkdownText, Modal, Tag, TextShimmer, UserMessageBubble,
-} from '@deepseek-ai/dsh-client-ui-primitives';
-import { initializeTheme } from '@seekbuddy/dsh-ui/theme';
-import '@seekbuddy/dsh-ui/tokens.css';
+} from '@deepseek-ai/dsh-client-ui-primitives/src/client/index.ts';
+import '@deepseek-ai/dsh-client-ui-theme/src/client/styles.ts';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import appIcon from '../../../assets/branding/workpai/WorkPai-App.png';
@@ -16,7 +15,12 @@ import './app.css';
 const desktop = window.workpai;
 const slots = createSlots();
 const markdownLabels = { code: { copyLabel: '复制代码', copiedLabel: '已复制' }, footnotes: '脚注' };
-initializeTheme();
+const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
+function applyTheme() {
+  document.body.toggleAttribute('data-ds-dark-theme', systemTheme.matches);
+}
+applyTheme();
+systemTheme.addEventListener('change', applyTheme);
 mountIconSprite();
 registerBuiltInContributions(slots);
 

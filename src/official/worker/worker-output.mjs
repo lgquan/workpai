@@ -22,6 +22,7 @@ export function workerTurnMetrics(event, requests, sessionId, translated) {
     ...(matched.length && { requests: matched }),
     ...(event.fileChanges && { fileChanges: event.fileChanges }),
     ...(event.presentedFiles?.length && { presentedFiles: event.presentedFiles }),
+    ...(assistantId && event.status === 'completed' && event.replyImages?.length && { replyImages: event.replyImages }),
   };
 }
 

@@ -1,4 +1,4 @@
-import { SlotCore } from '@deepseek-ai/dsh-client-ui-slots'
+import { SlotCore } from '@deepseek-ai/dsh-client-ui-slots/src/client/index.ts'
 import { createElement, useCallback, useSyncExternalStore } from 'react'
 
 export function createSlots() {

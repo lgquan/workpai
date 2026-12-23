@@ -207,7 +207,7 @@ function createRuntimeProxy(dataRoot) {
 
     child.on('error', error => {
       const message = error.code === 'ENOENT'
-        ? '无法启动 Node.js。请安装 Node.js 24.9.0 或更新版本，或用 WORKPAI_NODE_PATH 指定可执行文件。'
+        ? '无法启动 Node.js。请安装兼容的 Node.js 24.22.3 或 26.13.1 及以上版本，或用 WORKPAI_NODE_PATH 指定可执行文件。'
         : `无法启动 Harness 的 Node.js 进程。${error.message}`;
       rejectPending(new Error(message));
     });
@@ -292,8 +292,9 @@ export function createRuntime({ dataRoot }) {
 
 if (process.argv[2] === workerFlag && process.send) {
   const runtime = createNodeRuntime({ dataRoot: process.argv[3] });
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  const versionSupported = major > 24 || (major === 24 && minor >= 9);
+  const [major, minor, patch] = process.versions.node.split('.').map(Number);
+  const versionSupported = major > 26 || (major === 26 && (minor > 13 || (minor === 13 && patch >= 1)))
+    || (major === 24 && (minor > 22 || (minor === 22 && patch >= 3)));
 
   function send(message) {
     if (process.connected) process.send(message, () => {});
@@ -313,7 +314,7 @@ if (process.argv[2] === workerFlag && process.send) {
     }
 
     try {
-      if (!versionSupported) throw new Error(`当前 Node.js 版本为 ${process.versions.node}，需要 24.9.0 或更新版本。`);
+      if (!versionSupported) throw new Error(`当前 Node.js 版本为 ${process.versions.node}，需要 ^24.22.3 或 >=26.13.1。`);
       const result = await runtime.send(request, text => send({ type: 'chunk', text }));
       send({ type: 'result', result });
     } catch (error) {

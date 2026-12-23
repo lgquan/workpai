@@ -1,0 +1,127 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Marina</title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; pointer-events: none; }
+  #edge {
+    position: fixed;
+    inset: 0;
+    --mint: #4ae6b4;
+    --blue: #40bcf9;
+    background: linear-gradient(120deg, var(--mint), var(--blue) 48%, var(--mint), var(--blue));
+    background-size: 230% 100%;
+    mask-image:
+      linear-gradient(to right, #000, #0006 4px, transparent 16px),
+      linear-gradient(to left, #000, #0006 4px, transparent 16px),
+      linear-gradient(to top, #000, #0006 4px, transparent 16px),
+      linear-gradient(to bottom, #000, #0006 4px, transparent 16px);
+    opacity: 0;
+    transition: opacity 220ms ease;
+  }
+  body[data-state="connecting"] #edge { opacity: .25; }
+  body[data-state="waiting"] #edge { opacity: .48; }
+  body[data-state="thinking"] #edge { opacity: .58; animation: flow 3.6s ease-in-out infinite alternate; }
+  body[data-state="yielding"] #edge,
+  body[data-state="interacting"] #edge { opacity: .18; }
+  body[data-pointing] #edge { opacity: .8; }
+  @keyframes flow { to { background-position: 100% 0; } }
+  #pointer {
+    position: fixed;
+    width: 0;
+    height: 0;
+    transform-origin: 0 0;
+    display: none;
+  }
+  body[data-pointing] #pointer { display: block; }
+  #pointer::before {
+    content: "";
+    position: absolute;
+    width: 120px;
+    height: 120px;
+    left: -52px;
+    top: -52px;
+    background: radial-gradient(circle closest-side,
+      #8af6ffcc, #24caffaa 23%, #18baff66 44%, #1ebaef26 69%, #1ebaff00);
+  }
+  #arrow {
+    position: absolute;
+    left: -2px;
+    top: -2px;
+    fill: #101318;
+    stroke: #fffdf6;
+    stroke-width: 2.7;
+    stroke-linejoin: round;
+    filter: drop-shadow(0 1px 1.4px #09253980);
+  }
+  body[data-pointing="halo"] #arrow { display: none; }
+  body[data-pointing="halo"] #pointer::before {
+    width: 88px;
+    height: 88px;
+    left: -44px;
+    top: -44px;
+    background: radial-gradient(circle closest-side,
+      transparent 8%, #77e8ff80 22%, #1ebaff52 41%, #1ebaff00);
+  }
+  #pulse {
+    position: absolute;
+    inset: -14px;
+    border-radius: 50%;
+    border: 1.5px solid #e3fcff;
+    box-shadow: 0 0 5px #009edf99;
+    opacity: 0;
+  }
+  #annotation, #label {
+    position: fixed;
+    box-sizing: border-box;
+    display: none;
+  }
+  #annotation[data-shape] {
+    display: block;
+    border: 3px solid #5cf2ce;
+    border-radius: 8px;
+    box-shadow: 0 0 0 1.5px #113b4de6, inset 0 0 0 1.5px #113b4de6, 0 0 12px #1ebaff75;
+  }
+  #annotation[data-shape="circle"], #annotation[data-shape="label"] { border-radius: 50%; }
+  #annotation[data-shape="point"] {
+    transform-origin: 0 0;
+    border: none;
+    box-shadow: none;
+    filter: drop-shadow(0 2px 4px #09253980);
+  }
+  #annotation svg { display: none; }
+  #annotation[data-shape="point"] svg { display: block; }
+  #annotation[data-shape="label"] + #label {
+    display: block;
+    font: 600 14px/1.45 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    width: max-content;
+    max-width: min(270px, calc(100vw - 12px));
+    overflow-wrap: anywhere;
+    color: #fffdf6;
+    padding: 6px 11px;
+    border: 1.5px solid #5cf2ce;
+    border-radius: 10px;
+    background: #102b32f5;
+    box-shadow: 0 3px 10px #09253952;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #edge { transition: none; animation: none !important; }
+  }
+</style>
+<body aria-hidden="true">
+  <div id="edge"></div>
+  <div id="annotation">
+    <svg width="42" height="42" viewBox="0 0 42 42">
+      <path fill="#5cf2ce" stroke="#113b4d" stroke-width="2" stroke-linejoin="round"
+        d="M1 1 L25 5 L19 11 L40 32 L32 40 L11 19 L5 25 Z"/>
+    </svg>
+  </div>
+  <div id="label" dir="auto"></div>
+  <div id="pointer">
+    <div id="pulse"></div>
+    <svg id="arrow" width="26" height="26" viewBox="0 0 26 26">
+      <path d="M2.1 5.3 Q1 1 5.3 2.1 L22 7.6 Q25.6 8.9 22.2 11 L15.6 14.2
+        Q14.6 14.6 14.2 15.6 L11 22.2 Q8.9 25.6 7.6 22 Z"/>
+    </svg>
+  </div>
+</body>

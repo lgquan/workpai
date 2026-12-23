@@ -1,11 +1,10 @@
 import { readFileSync } from 'node:fs';
+import { adaptClientModule, replaceClientAnchors } from '../../src/official/client-module.mjs';
 
-const workspaceFactory = 'window.__ModuleLoader__.load({id:`@deepseek-ai/dsh-client-ui-workspace`,';
-const pickerFactory = 'window.__ModuleLoader__.load({id:`@deepseek-ai/dsh-client-ui-directory-picker-native`,';
 const projectDialog = readFileSync(new URL('./project-dialog.js', import.meta.url), 'utf8');
 let glassTabsBundle;
 
-// DSH 0.2.2-rc.5 exposes workspace menu contributions, but the grouped tree
+// DSH exposes workspace menu contributions, but the grouped tree
 // has no row-layout slot. Adapt the published tree without replacing its rows
 // or writing into node_modules. Recheck these anchors when upgrading DSH.
 const changes = [
@@ -26,9 +25,10 @@ const changes = [
       { type: 'label', id: 'order-by', text: t('orderBy.label') },
       ...(window.workPaiArchive?.sorts ?? []), { type: 'separator', id: 'archived-filter-separator' },
     ] : [${sorting}]),`],
-  [/IconQueueOutlineRegular,\{\}\)\},\{id:`only-archived`.*?\],selectedIds:\[groupBy,orderBy,.*?\],onSelect:id=>/u,
+  [/IconQueueOutlineRegular,\{\}\)\},\{id:`only-archived`.*?\],selectedIds:\[groupBy,orderBy,.*?\],onSelect:selectOption/u,
     `IconArchiveCheckOutlineRegular,{})}],
-      selectedIds: [groupBy, workspacePins.activeColumn === 'archive' ? archiveSort : orderBy, workspacePins.archiveVisible ? 'show-archived' : 'hide-archived'],onSelect:id=>`],
+      selectedIds: [groupBy, workspacePins.activeColumn === 'archive' ? archiveSort : orderBy, workspacePins.archiveVisible ? 'show-archived' : 'hide-archived'],onSelect:selectOption`],
+  ['[onArchivedFilterPick,onGroupPick,onOrderPick]', '[workspacePins.activeColumn,setArchiveSort,onGroupPick,onOrderPick]'],
   ['else if(id===`manual`||id===`updated`)onOrderPick(id);',
     `else if (workspacePins.activeColumn === 'archive' && window.workPaiArchive?.sorts.some(item => item.id === id)) setArchiveSort(id);
     else if (id === 'manual' || id === 'updated') onOrderPick(id);`],
@@ -39,23 +39,22 @@ const changes = [
   ['在侧栏筛选“全部对话（显示已归档）”中恢复会话', '在侧栏「归档」中取消归档'],
   ['the “All conversations (show archived)” filter in the sidebar', 'Archive in the sidebar'],
   ['筛选已归档会话', '查看归档'],
-  ['const guardedOpen=sessionId=>{if(archivedSessionIds.includes(sessionId)){notifyArchivedNotOpenable();return}open(sessionId)};',
+  ['const guardedOpen=(0,react.useCallback)(sessionId=>{if(archivedSessionIds.includes(sessionId)){notifyArchivedNotOpenable();return}open(sessionId)},[archivedSessionIds,notifyArchivedNotOpenable,open]);',
     'const guardedOpen = open;'],
   ['row.archived?t(`toast.archivedNotOpenable`)', 'row.archived?t(`row.archived`)'],
   ['result.archived?t(`toast.archivedNotOpenable`)', 'result.archived?t(`row.archived`)'],
   ['if(!useSessionAccess(sessionId,archived?`workspace/unarchiveSession`:`workspace/archiveSession`))return null;',
     'if(!useSessionAccess(sessionId,archived?`workspace/unarchiveSession`:`workspace/archiveSession`)||archived)return null;'],
   [/result\.archived&&canUnarchive&&.*?IconUnarchiveOutlineRegular,\{size:14\}\)\}\)\}\)\}\)/u, 'null'],
-  ['icon:{key:`workspace.copy`},separatorBefore:true,run:()=>actions.copySessionId',
-    'icon:{key:`workspace.copy`},separatorBefore:!archived(target),run:()=>actions.copySessionId'],
+  ['copyId(target.sessionId,true)', 'copyId(target.sessionId,!archived(target))'],
   ['const renamable=useSessionAccess(node.id,`session/rename`);',
     'const renamable=useSessionAccess(node.id,`session/rename`) && !row.archived;'],
   ['target=>allowed(target,`session/rename`)?', 'target=>!archived(target)&&allowed(target,`session/rename`)?'],
   // An explicit archive preview survives feed updates. Archiving a live chat still closes it.
-  ['this.mainReference=reference;previous?.release();',
+  ['this.mainReference=reference;this.recentViews.show(reference.sessionId);',
     `this.mainReference = reference;
     this.archivePreview = this.workspaces.list.getSnapshot().archivedSessionIds.includes(reference.sessionId);
-    previous?.release();`],
+    this.recentViews.show(reference.sessionId);`],
   ['clearArchivedCurrent(){const current=this.mainReference?.sessionId;',
     `closeArchivePreview(id) {
       if (this.mainReference?.sessionId === id && this.workspaces.list.getSnapshot().archivedSessionIds.includes(id)) this.clearMain();
@@ -119,7 +118,7 @@ const changes = [
   ['"aria-label":t(`workspace.add`),"aria-keyshortcuts":addShortcut?.aria',
     '"aria-label":workspacePins.addProjectLabel,"aria-keyshortcuts":addShortcut?.aria'],
   [
-    '{id:`flat`,label:t(`groupBy.flat`),icon:(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconFlatListOutlineRegular,{})},',
+    '{id:`flat`,label:t(`groupBy.flat`),icon:(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives_client.IconFlatListOutlineRegular,{})},',
     '',
   ],
   [
@@ -190,7 +189,7 @@ const changes = [
     'const[flowOpen,setFlowOpen]',
   ],
   [
-    /const closeModal=\(\)=>\{setErrorOpen\(false\);setModalError\(null\)\};const adoptDirectory=.*?(?=const listSettled=addOnly)/u,
+    /const closeModal=\(0,react\.useCallback\)\(\(\)=>\{setErrorOpen\(false\);setModalError\(null\)\},\[\]\);const adoptDirectory=.*?(?=const listSettled=addOnly)/u,
     `const openDirectoryFlow = react.useCallback(() => {
       onClose();
       setFlowOpen(true);
@@ -214,12 +213,13 @@ const changes = [
     };`,
   ],
   [
-    /renderDirectoryFlow\(flowOwner\),\(0,react_jsx_runtime\.jsx\)\(_deepseek_ai_dsh_client_ui_primitives\.Modal,\{open:errorOpen.*?children:modalError\}\)\}\)(?=\]\}\)\}function surfaceFlow)/u,
+    /renderDirectoryFlow\(flowOwner\),\(0,react_jsx_runtime\.jsx\)\(_deepseek_ai_dsh_client_ui_primitives_client\.Modal,\{open:errorOpen.*?children:modalError\}\)\}\)(?=\]\}\)\}function surfaceFlow)/u,
     'renderDirectoryFlow(flowOwner)',
   ],
   [
-    'function sessionVisible(session,current,archived,archivedFilter){if(session.origin===`subagent`)return false;',
-    'function sessionVisible(session,current,archived,archivedFilter){if(window.isWorkPaiGlobalRouter?.(session.id)||session.origin===`subagent`||/^workpai-(?:standard-executor|worker|claude|task-question)-/u.test(session.id))return false;',
+    'function sessionVisible(session,current,archived,archivedFilter){',
+    `function sessionVisible(session,current,archived,archivedFilter){
+      if(window.isWorkPaiGlobalRouter?.(session.id)||/^workpai-(?:standard-executor|worker|claude|task-question)-/u.test(session.id))return false;`,
   ],
   [
     'register(`fork`,300,[`session/fork`],target=>allowed(target,`session/fork`)?[{id:`fork`,label:t(`menu.fork`),icon:{key:`workspace.fork`},commandId:`session.fork`,run:()=>{actions.forkSession(target.sessionId)}}]:[]);',
@@ -240,21 +240,18 @@ const changes = [
       const pinnedIds = favorites ? workspacePins.favoriteProjectPins : workspacePins.ids;
       const workspaces = react.useMemo(() => {
         if (activeColumn === 'chats' || activeColumn === 'archive') return [];
-        const projects = allWorkspaces.filter(row => !standaloneIds.has(row.workspaceId));
-        if (!favorites) return projects;
-        // An individually saved conversation has its own row, even with its parent collapsed.
-        return projects.filter(row => favoriteProjects.has(row.workspaceId)).map(row => ({
-          ...row, sessionIds: row.sessionIds.filter(id => !favoriteSessions.has(id)),
-        }));
-      }, [allWorkspaces, standaloneIds, activeColumn, favorites, favoriteProjects, favoriteSessions]);
+        return allWorkspaces.filter(row => !standaloneIds.has(row.workspaceId)
+          && (!favorites || favoriteProjects.has(row.workspaceId)));
+      }, [allWorkspaces, standaloneIds, activeColumn, favorites, favoriteProjects]);
       const panelActive=`,
   ],
   [
     'const[storedWatermarks,setStoredWatermarks]',
     `const standalone = react.useMemo(() => {
       if (activeColumn === 'projects' || activeColumn === 'archive') return [];
-      const ids = favorites ? favoriteSessions : new Set(allWorkspaces
+      const chatIds = new Set(allWorkspaces
         .filter(row => standaloneIds.has(row.workspaceId)).flatMap(row => row.sessionIds));
+      const ids = favorites ? chatIds.intersection(favoriteSessions) : chatIds;
       return deriveFlat(list, orderedFlatSessionIds.filter(id => ids.has(id)), rowState, statuses);
     }, [activeColumn, favorites, favoriteSessions, allWorkspaces, standaloneIds, orderedFlatSessionIds, list, rowState, statuses]);
     const[storedWatermarks,setStoredWatermarks]`,
@@ -327,7 +324,7 @@ const changes = [
       if (archive?.selectRow) return archive.selectRow(node);
       return react.createElement(SessionNodeItem, {
         key: node.id, node, currentId: current, now, onOpen: archiveQuery ? openSearchResult : open, onRenameRequest: onSessionRenameRequest,
-        renderSlot, renderFactorySlot, useContextMenu, useContextMenuTarget, home, useSessionAccess, t,
+        renderSlot, renderFactorySlot, useContextMenu, useContextMenuOpener, home, useSessionAccess, t,
         drag: sessionRowDrag(node, FLAT_SESSION_ORDER_KEY),
         onReveal: node.id === revealSessionId ? () => onSessionRevealed(node.id) : undefined,
       });
@@ -345,7 +342,7 @@ const changes = [
             react.createElement(ProjectRow, {
               group: { key, workspaceId: group.workspaceId, label: group.title, expanded,
                 containsCurrent: group.nodes.some(node => node.id === current) },
-              useContextMenu, useContextMenuTarget, t, actions: { reorder: false },
+              renderFactorySlot, useContextMenu, useContextMenuOpener, t, actions: { reorder: false },
               onToggle: toggle,
             }), expanded && group.nodes.map(renderChat)));
           continue;
@@ -353,7 +350,7 @@ const changes = [
         rowKeys.push(key);
         groupRows.push(react.createElement('details', { key, 'data-row-key': key, open: expanded, className: 'workpai-archive-group' },
           react.createElement('summary', { onClick(event) { event.preventDefault(); toggle(); } },
-            react.createElement(_deepseek_ai_dsh_client_ui_primitives.IconChevronDownOutlineRegular, { size: 14, 'aria-hidden': true }),
+            react.createElement(_deepseek_ai_dsh_client_ui_primitives_client.IconChevronDownOutlineRegular, { size: 14, 'aria-hidden': true }),
             react.createElement('span', null, group.title)), expanded && group.nodes.map(renderChat)));
       }
     }
@@ -395,19 +392,23 @@ const changes = [
     'children:normalizedQuery!==``?t(`section.sessions`):null}),wide&&',
   ],
   [
-    'onClose:()=>{closeAddWorkspace()}})]}),!wide&&',
-    `onClose:()=>{closeAddWorkspace()}})]}),
+    'onPick:pickWorkspace,onClose:closePicker})]}),!wide&&',
+    `onPick:pickWorkspace,onClose:closePicker})]}),
     wide && normalizedQuery === '' && react.createElement(WorkspaceColumnTabs, { preferences: workspacePins }), !wide&&`,
   ],
   [
-    'directoryFlowAvailable&&(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Tooltip,{label:workspacePins.addProjectLabel',
+    'directoryFlowAvailable&&(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives_client.Tooltip,{label:workspacePins.addProjectLabel',
     `wide && workspacePins.activeColumn === 'chats' && !wsPickerOpen
       ? newTemporaryChat(shortcuts, startSession, t)
-      : workspacePins.activeColumn !== 'archive' && directoryFlowAvailable&&(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Tooltip,{label:workspacePins.addProjectLabel`,
+      : workspacePins.activeColumn !== 'archive' && directoryFlowAvailable&&(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives_client.Tooltip,{label:workspacePins.addProjectLabel`,
   ],
   [
     'closeAddWorkspace();startSession(workspaceId,{clearPreviousDraft:false})',
     "closeAddWorkspace();window.workPaiWorkspacePins?.setActiveColumn('projects');startSession(workspaceId,{clearPreviousDraft:false})",
+  ],
+  [
+    '[archivedSessionIds,changeSearchExpanded,notifyArchivedNotOpenable,open]',
+    '[actions,archivedSessionIds,changeSearchExpanded,open,workspaces,workspacePins.standaloneIds]',
   ],
   [
     'if(archivedSessionIds.includes(sessionId)){notifyArchivedNotOpenable();return}setRevealSessionId(sessionId);setQuery(``);',
@@ -505,12 +506,12 @@ function WorkspaceColumnTabs({ preferences }) {
 }
 function newTemporaryChat(shortcuts, startSession, t) {
   const shortcut = shortcuts.find(row => row.id === 'session.new');
-  return react.createElement(_deepseek_ai_dsh_client_ui_primitives.Tooltip, {
+  return react.createElement(_deepseek_ai_dsh_client_ui_primitives_client.Tooltip, {
     label: t('actions.newSession'), shortcutKeys: shortcut?.keys, side: 'bottom', delayMs: 500, portal: true,
   }, react.createElement('button', {
     type: 'button', className: WorkspaceBrowser_module_css_default.iconButton,
     'aria-label': t('actions.newSession'), 'aria-keyshortcuts': shortcut?.aria, onClick: () => startSession(),
-  }, react.createElement(_deepseek_ai_dsh_client_ui_primitives.IconNewChatOutlineRegular, { size: 16 })));
+  }, react.createElement(_deepseek_ai_dsh_client_ui_primitives_client.IconNewChatOutlineRegular, { size: 16 })));
 }
 function readWorkspacePins() {
   return window.workPaiWorkspacePins?.getSnapshot() ?? emptyWorkspacePins;
@@ -532,41 +533,33 @@ function subscribeWorkspacePins(onChange) {
 `;
 
 export function withPinnedWorkspaceTree(source) {
-  const start = source.indexOf(workspaceFactory);
-  if (start === -1) return source;
-  const end = source.indexOf('return module.exports}});', start);
-  if (end === -1) throw new Error('DSH workspace client factory changed.');
-  let factory = source.slice(start, end);
-  for (const [anchor, replacement] of changes) {
-    const matches = typeof anchor === 'string' ? factory.split(anchor).length - 1
-      : [...factory.matchAll(new RegExp(anchor.source, 'gu'))].length;
-    if (matches !== 1) {
-      throw new Error(`DSH workspace tree anchor changed: ${String(anchor).slice(0, 60)}`);
-    }
-    factory = factory.replace(anchor, typeof replacement === 'function' ? replacement : () => replacement);
-  }
-  glassTabsBundle ??= readFileSync(new URL('./glass-tabs.bundle.js', import.meta.url), 'utf8');
-  factory = factory.replace('function SessionTree(', () => `${glassTabsBundle}\n${pinsBridge}\nfunction SessionTree(`);
+  const adapted = adaptClientModule(source, '@deepseek-ai/dsh-client-ui-workspace', module => {
+    const factory = replaceClientAnchors(module, changes, 'DSH workspace tree anchor changed');
+    glassTabsBundle ??= readFileSync(new URL('./glass-tabs.bundle.js', import.meta.url), 'utf8');
+    return factory.replace('function SessionTree(', () => `${glassTabsBundle}\n${pinsBridge}\nfunction SessionTree(`);
+  }, { optional: true });
   // The upstream source map no longer matches this combined response.
-  return (source.slice(0, start) + factory + source.slice(end)).replace(/^\/\/# sourceMappingURL=.*$/mu, '');
+  return adapted === source ? source : adapted.replace(/^\/\/# sourceMappingURL=.*$/mu, '');
 }
 
-// Keep DSH's slot installation in all picker surfaces. The desktop occupant
-// submits a structured project and uses the original native picker on demand.
+// The web host's auto picker normally wires these slots to a provider. Electron
+// always uses the native provider, with the same access gate for all three slots.
 export function withProjectDialog(source) {
-  const factory = source.indexOf(pickerFactory);
-  if (factory === -1) return source;
-  const start = source.indexOf('function NativeDirectoryFlow(', factory);
-  const end = source.indexOf('const inject=[`slots`,`uiWorkspace`,`remoteAccess`];', start);
-  const injected = 'const injected=()=>({pick});';
-  const tail = source.indexOf('return module.exports}});', factory);
-  const insert = source.indexOf(injected, end);
-  if (start === -1 || end === -1 || tail === -1 || insert === -1 || insert > tail) {
-    throw new Error('DSH native directory picker anchors changed.');
-  }
-  return (source.slice(0, start) + projectDialog + source.slice(end, insert)
-    + 'const injected=()=>({pick,text:(zh,en)=>ctx.locale.resolveText({zh,en})});'
-    + source.slice(insert + injected.length))
-    .replace('const inject=[`slots`,`uiWorkspace`,`remoteAccess`];', 'const inject=[`slots`,`uiWorkspace`,`remoteAccess`,`locale`];')
-    .replace(/^\/\/# sourceMappingURL=.*$/mu, '');
+  const adapted = adaptClientModule(source, '@deepseek-ai/dsh-client-ui-directory-picker-native', module =>
+    replaceClientAnchors(module, [
+      [/function NativeDirectoryFlow\(props\).*?(?=const inject=)/u, projectDialog],
+      ['const inject=[`slots`,`uiWorkspace`,`remoteAccess`];', 'const inject=[`slots`,`uiWorkspace`,`remoteAccess`,`locale`];'],
+      ['const injected=()=>({pick});', 'const injected=()=>({pick,text:(zh,en)=>ctx.locale.resolveText({zh,en})});'],
+      ['()=>ctx.slots.registerFactory({name:`directory.browser.native`,scope:`root`,inject:injected},NativeDirectoryFlow)',
+        `function* registerProjectDialog() {
+          yield ctx.slots.registerFactory({ name: 'directory.browser.native', scope: 'root', inject: injected }, NativeDirectoryFlow);
+          function ProjectDialogOutlet({ renderFactorySlot, open, busy, onPicked, onCancel }) {
+            return renderFactorySlot('directory.browser.native', { open, busy, onPicked, onCancel }, { fallback: null });
+          }
+          for (const name of ['conversation.hero.workspace.directoryFlow', 'sidebar.workspaces.directoryFlow', 'workspace.picker.directoryFlow']) {
+            yield ctx.slots.inject(name, () => ctx.slots.register({ name }, ProjectDialogOutlet));
+          }
+        }`],
+    ], 'DSH native directory picker anchors changed'), { optional: true });
+  return adapted === source ? source : adapted.replace(/^\/\/# sourceMappingURL=.*$/mu, '');
 }

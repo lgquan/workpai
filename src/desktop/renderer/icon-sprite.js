@@ -1,4 +1,4 @@
-import { ICON_SYMBOLS } from '@deepseek-ai/dsh-client-ui-primitives';
+import { ICON_SYMBOLS } from '@deepseek-ai/dsh-client-ui-primitives/src/client/index.ts';
 
 const svgNamespace = 'http://www.w3.org/2000/svg';
 const instanceAttributes = new Set(['width', 'height', 'xmlns', 'class', 'aria-hidden']);

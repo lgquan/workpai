@@ -5,8 +5,11 @@ import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { sidebarBrowserHandoffMs } from '../../../plugins/browser-control/tools.mjs';
-import { playwrightApproval, playwrightInput, playwrightRunMs, windowScreenshotApproval } from '../../../plugins/playwright-check/tools.mjs';
+import { operateWindowTool, playwrightApproval, playwrightInput, playwrightRunMs, presentScreenshotsTool,
+  windowCheckApproval, windowCheckTool, windowScreenshotApproval, windowScreenshotTool } from '../../../plugins/playwright-check/tools.mjs';
 import { runPlaywrightCheck } from '../../../plugins/playwright-check/run.mjs';
+import { verifyWindowScreenshot } from '../../../plugins/playwright-check/screenshots.mjs';
+import { createWindowCheck } from './window-check.mjs';
 import { workerDataDirectory } from '../data-directory.mjs';
 import { advanceAutomaticProject, applyProjectAction, nextAutomaticProject, prepareProjectDraft, projectExecutionDetails, projectExecutionSnapshot } from '../project-execution.mjs';
 import { createExecutionStatus } from './execution-status.mjs';
@@ -58,6 +61,8 @@ const activityLimit = 20;
 const fileApprovalTools = new Set(['Write', 'Edit', 'NotebookEdit']);
 const approvalCollection = 'fileApprovals';
 const sidebarBrowserApproval = 'SidebarBrowser';
+const windowOperationApproval = 'WindowOperation';
+const windowHandoff = 'WindowHandoff';
 const questionCollection = 'userQuestions';
 const maxWorkerImageBytes = 6 * 1024 * 1024;
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu;
@@ -460,6 +465,7 @@ async function readState(path, workerOnly) {
 }
 
 export async function createWorkerService({ dataRoot, credentials, workspaceRegistry, models, attachments, beginFileChanges, checkBrowser, controlBrowser, captureTestWindow, workspaceTools, officeKit, presentFiles, openConnectors, readProjectSkill, officePython,
+  windowDriver = () => import('../window-session.mjs'), windowTasks = false, isStandalone,
   profilePrompt = () => '',
   knowledge, lookupMemory, openProjectLedger, resolveProjectModel, workerOnly = false,
   defaultProjectPermission = () => 'workspace-write',
@@ -619,7 +625,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     }
   }
 
-  function transaction(change, committed, prepareBackgroundSave) {
+  function transaction(change, committed, prepareBackgroundSave, checkAdmission) {
     const operation = writeTail.then(async () => {
       const draft = { ...structuredClone(settings), tasks: store.editTasks() };
       const value = await change(draft);
@@ -639,6 +645,9 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         return value;
       }
       if (beforeSave) await beforeSave(draft);
+      // Recheck the live Marina turn after async model selection and any
+      // pending save. Once committed, the run owns its own cancellation.
+      checkAdmission?.();
       store.commit(nextSettings, changes);
       invalidateActivity(changes);
       settings = nextSettings;
@@ -1090,7 +1099,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     }
   }
 
-  async function requestWindowScreenshot(task, runtime, lifetime, input, toolSignal) {
+  async function requestWindowScreenshot(task, runtime, lifetime, input, toolSignal, windowCheck) {
     const policy = interactionPolicy(state, getTask(state, task.id));
     if (!policy) return { status: 'skipped', reason: '当前项目会话的截图授权已失效。' };
     const controller = new AbortController();
@@ -1099,16 +1108,27 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     const activeApprovals = runtime.activeApprovals ??= new Map();
     activeApprovals.set(controller, { policy, getPolicy: interactionPolicy });
     try {
-      const { png, ...result } = await captureTestWindow(input, signal, async ({ title, region }, approvalSignal) => {
-        const approved = runtime.access === 'full-access' || await requestWorkerInteraction(task, runtime, lifetime, {
-          toolUseId: `window-screenshot:${browserFingerprint(JSON.stringify(input))}`,
-          signal: AbortSignal.any([signal, approvalSignal, AbortSignal.timeout(browserCheckApprovalMs)]),
-        }, approvalCollection, { tool: windowScreenshotApproval, path: title, region }, interactionPolicy);
-        return approved === true && !signal.aborted && policy === interactionPolicy(state, getTask(state, task.id));
-      });
+      const controlled = windowCheck?.controlled;
+      const readFrame = (expectedHwnd, live, verifyBeforeCapture) => captureTestWindow({ ...input, expectedHwnd }, live,
+        async ({ title, region }, approvalSignal) => {
+          const approved = (!controlled && runtime.access === 'full-access') || await requestWorkerInteraction(task, runtime, lifetime, {
+            toolUseId: 'window-screenshot:' + (controlled ? randomUUID() : browserFingerprint(JSON.stringify(input))),
+            signal: AbortSignal.any([live, approvalSignal, AbortSignal.timeout(browserCheckApprovalMs)]),
+          }, approvalCollection, { tool: windowScreenshotApproval, path: title, region, ...(controlled && { controlled }) }, interactionPolicy);
+          if (approved !== true || live.aborted || policy !== interactionPolicy(state, getTask(state, task.id))) return false;
+          // Fail closed on the IPC approval channel. The driver reports the
+          // original failure locally, including sensitive-window handoffs.
+          try { await verifyBeforeCapture?.(); } catch { return false; }
+          return !live.aborted && policy === interactionPolicy(state, getTask(state, task.id));
+        });
+      const { png, ...result } = controlled ? await windowCheck.capture(input.title, signal, readFrame)
+        : await readFrame(windowCheck?.screenshotTarget(input.title), signal);
       if (!png) return result;
       signal.throwIfAborted();
       const data = Buffer.from(png, 'base64');
+      await verifyWindowScreenshot(data, result.width, result.height, input.region);
+      signal.throwIfAborted();
+      windowCheck?.screenshotTarget(input.title);
       const mediaType = 'image/png';
       const attachment = await attachments.saveImage({ data, mediaType, name: `测试窗口-${result.width}x${result.height}.png` });
       signal.throwIfAborted();
@@ -1206,13 +1226,17 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
 
   function liveFileApprovals(task, groupOnly = false) {
     return liveInteractions(task, approvalCollection, groupOnly).map(({ id, taskId, workerId, workerName, tool, path, createdAt, overwrite, widths,
-      command, justification, browserAction, browserTitle, browserLabel, viewports, stepCount, screenshot, region, scope }) => ({
+      command, justification, browserAction, browserTitle, browserLabel, viewports, stepCount, screenshot, region, scope,
+      controlled, windowAction, access, uncertain, windowAppId }) => ({
       id, taskId, workerId, workerName, tool, path, createdAt, ...(typeof overwrite === 'boolean' && { overwrite }),
       ...(Array.isArray(widths) && { widths }),
       ...(tool === playwrightApproval && { viewports, stepCount, screenshot }),
       ...(tool === windowScreenshotApproval && region && { region }),
+      ...(tool === windowScreenshotApproval && controlled && { controlled }),
+      ...(tool === windowOperationApproval && { scope, windowAppId, windowAction, access, preview: pendingWorkerInteractions.get(id)?.preview }),
+      ...(tool === windowHandoff && { uncertain }),
       ...(tool === workspaceCommandApproval && { command, justification }),
-      ...(tool === windowsDiagnosisApproval && { scope }),
+      ...((tool === windowsDiagnosisApproval || tool === windowCheckApproval) && { scope }),
       ...(tool === sidebarBrowserApproval && { browserAction, browserTitle, browserLabel, preview: pendingWorkerInteractions.get(id)?.preview }),
     }));
   }
@@ -1539,6 +1563,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     const { controller } = runtime;
     const signal = controller.signal;
     const interactionLifetime = new AbortController();
+    let windowCheck;
     let attemptUsage;
     let gateway;
     let translated = false;
@@ -1799,7 +1824,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         for (const name of slashSkillNames(runtime.prompt)) {
           if (['plan', 'compact', 'init-project'].includes(name)) continue;
           const skill = await resolveNativeSkill(name, signal);
-          if (skill) nativeSkills.push(skill);
+          if (skill && !nativeSkills.some(item => item.name === skill.name)) nativeSkills.push(skill);
         }
       }
       const diagnosis = nativeSkills.find(skill => skill.name === windowsDiagnosisSkill && skill.provider === 'dsh-windows-acl');
@@ -1817,7 +1842,52 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         },
       } : undefined;
       const canDiagnose = diagnosis && process.platform === 'win32' && !reviewPlan && access !== 'read-only';
-      const usesOfficeSkill = nativeSkills.some(skill => isOfficeSkill(skill.name));
+      const canVerify = projectChat && !reviewPlan && !analysisOnly && !projectPlanning && !(collectHandoff && task.projectReview)
+        && !manualCompact && !initializeInstructions && Boolean(attachments?.saveImage);
+      const canCaptureWindow = canVerify && Boolean(captureTestWindow);
+      const controlled = canCaptureWindow && windowTasks && !isStandalone?.(registeredWorkspace(workspace));
+      const canTestWindow = canCaptureWindow && !controlled && access === 'full-access';
+      function openWindowCheck() {
+        const policy = interactionPolicy(state, getTask(state, task.id));
+        if (!policy) throw new WorkerError('当前会话的窗口授权已失效。');
+        const controller = new AbortController();
+        const approvals = runtime.activeApprovals ??= new Map();
+        approvals.set(controller, { policy, getPolicy: interactionPolicy });
+        const live = AbortSignal.any([signal, interactionLifetime.signal, controller.signal]);
+        const valid = () => !live.aborted && policy === interactionPolicy(state, getTask(state, task.id));
+        return createWindowCheck({
+          signal: live, driver: windowDriver, controlled,
+          onClose: () => approvals.delete(controller),
+          async approve(target, approvalSignal, step, control) {
+            if (!valid()) return false;
+            const approved = await requestWorkerInteraction(task, runtime, interactionLifetime.signal, {
+              toolUseId: 'window:' + randomUUID(), signal: approvalSignal,
+              // Only the pending card needs the value. Do not copy it to the approval log.
+              preview: control && { target: step.target, role: control.role, name: control.name, automationId: control.automationId,
+                value: step.value, direction: step.direction },
+            }, approvalCollection, { tool: controlled ? windowOperationApproval : windowCheckApproval,
+              path: target.title, scope: target.path, ...(controlled && { windowAppId: target.windowAppId, windowAction: step.action, access }) }, interactionPolicy);
+            return approved === true && !approvalSignal.aborted && valid();
+          },
+          async handoff(target, waiting, uncertain) {
+            if (valid()) await requestWorkerInteraction(task, runtime, interactionLifetime.signal, {
+              toolUseId: 'window-handoff:' + randomUUID(), signal: waiting,
+            }, approvalCollection, { tool: windowHandoff, path: target.title, uncertain }, interactionPolicy);
+          },
+          record(target, action, outcome, durationMs) {
+            const identity = target && [target.windowAppId, target.appId, target.path, target.pid, target.started, target.hwnd];
+            void diagnostics?.write('info', 'app.worker.window', {
+              category: 'feature', sessionId: task.conversationId, workspaceId: runtime.workspaceId, operationId: task.id,
+              stage: action, outcome, durationMs, ...(identity && { artifactId: browserFingerprint(JSON.stringify(identity)) }),
+            });
+          },
+        });
+      }
+      async function runWindow(input, toolSignal) {
+        windowCheck ??= openWindowCheck();
+        return windowCheck.run(input, toolSignal);
+      }
+      const usesOfficeSkill = nativeSkills.some(isOfficeSkill);
       translated = route.protocol === 'openai-completions';
       if (route.baseUrl) {
         // Claude resume may advertise previous MCP schemas even when the SDK now denies those tools.
@@ -1826,6 +1896,10 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         gateway = await startGateway({
           ...route, signal, onReceipt, onModelActivity: execution.onModelActivity, reasoning: reasoning.gateway, reasoningReplay: messages.reasoningReplay,
           excludedTools: new Set([...unavailableOfficeTools(officeNames),
+            ...(canTestWindow ? [] : [windowCheckTool]),
+            ...(controlled ? [] : [operateWindowTool]),
+            ...(canCaptureWindow ? [] : [windowScreenshotTool]),
+            ...(canVerify && attachments.readImage ? [] : [presentScreenshotsTool]),
             ...(historySource ? [] : [historySaveTool]),
             ...(!canDiagnose ? [diagnoseAclTool] : []),
             ...(!usesOfficeSkill ? [loadOfficeSkillTool] : []),
@@ -2048,9 +2122,15 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         ...(!reviewPlan && !manualCompact && !initializeInstructions && typeof checkBrowser === 'function' && {
           checkBrowser: (input, toolSignal) => requestBrowserCheck(task, runtime, interactionLifetime.signal, input, toolSignal),
         }),
-        ...(projectChat && !reviewPlan && !analysisOnly && !projectPlanning && !manualCompact && !initializeInstructions && attachments?.saveImage && {
+        ...(canVerify && {
           checkSite: (input, toolSignal) => requestPlaywrightCheck(task, runtime, interactionLifetime.signal, input, toolSignal),
-          ...(captureTestWindow && { captureTestWindow: (input, toolSignal) => requestWindowScreenshot(task, runtime, interactionLifetime.signal, input, toolSignal) }),
+          screenshotAttachments: attachments,
+          ...(canTestWindow && { checkTestWindow: runWindow }),
+          ...(controlled && { operateWindow: runWindow, isWindowRevoked: () => windowCheck?.revoked === true }),
+          ...(captureTestWindow && { async captureTestWindow(input, toolSignal) {
+            if (controlled && !windowCheck) throw new WorkerError('请先用 inspect 确认目标窗口。');
+            return requestWindowScreenshot(task, runtime, interactionLifetime.signal, input, toolSignal, windowCheck);
+          } }),
         }),
         ...(access === 'read-only' && !reviewPlan && !initializeInstructions && !analysisOnly && !task.projectExecutionId && !task.projectPlanning && !manualCompact && {
           requestFileApproval: request => requestFileApproval(task, runtime, interactionLifetime.signal, request),
@@ -2078,6 +2158,10 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         },
         async onEvent(event) {
           if (runtime.retired) return;
+          if (event.type === 'chat-turn' && windowCheck) {
+            await windowCheck.close();
+            windowCheck = undefined;
+          }
           if (task.recovery) {
             const originalId = id => id === task.recovery.attemptId ? runtime.promptId : id;
             if (event.type === 'chat-input') {
@@ -2279,6 +2363,10 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         void controlBrowser({ operation: 'end', runId: task.id }, AbortSignal.timeout(1500)).catch(() => {});
       }
       runtime.input.close();
+      if (windowCheck) await windowCheck.close().catch(error => {
+        runtime.cleanupFailed = true;
+        runError ??= error;
+      });
       if (gateway) await gateway.close().catch(error => {
         runtime.cleanupFailed = true;
         runError ??= error;
@@ -3022,7 +3110,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
         startTask(task, true);
         earlyAdmission.resolve(value);
       };
-    }));
+    }), delegation?.checkAdmission);
     const { records, worker, duplicate, queuedBehindWork } = await (earlyAdmission
       ? Promise.race([saved, earlyAdmission.promise]) : saved);
     startDrain();
@@ -3615,11 +3703,11 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           ...(callId && { callId }) } }),
         ...(activeRequests?.length && { activeRequests }) };
     },
-    async steerProjectRun({ conversationId, cwd, workspaceId, runId, resolveModel, signal, ...message }) {
+    async steerProjectRun({ conversationId, cwd, workspaceId, runId, resolveModel, signal, checkAdmission, ...message }) {
       const input = workerInput({ ...message, fromProjectComposer: true }, true);
       if (input.manualCompact || input.imageAttachments || input.fileAttachments) throw new WorkerError('插话仅支持文字。');
       const { duplicate } = await submitWorkerMessage({ conversationId, workerId: projectWorkerId, cwd, input,
-        mode: 'steer', resolveModel, signal, delegation: { workspaceId, steerRunId: runId } });
+        mode: 'steer', resolveModel, signal, delegation: { workspaceId, steerRunId: runId, checkAdmission } });
       return { duplicate: Boolean(duplicate), runId };
     },
     async stopProjectRun({ conversationId, cwd, runId, signal }) {
@@ -3631,10 +3719,10 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
           || !pendingStatuses.has(task.status)) throw new WorkerError('该轮已经结束或已变化。', 409);
       await stopWorkerTask(task);
     },
-    async delegateProjectMessage({ conversationId, cwd, workspaceId, access, model, resolveModel, signal, ...message }) {
+    async delegateProjectMessage({ conversationId, cwd, workspaceId, access, model, resolveModel, signal, checkAdmission, ...message }) {
       const input = workerInput({ ...message, fromProjectComposer: true }, true);
       const { duplicate } = await submitWorkerMessage({ conversationId, workerId: projectWorkerId, cwd, input,
-        resolveModel, signal, delegation: { workspaceId, access, model } });
+        resolveModel, signal, delegation: { workspaceId, access, model, checkAdmission } });
       return { duplicate: Boolean(duplicate), runId: input.id, access: projectAccess(state, registeredWorkspace(cwd)) };
     },
     async createWorkerSession({ conversationId, workerId, cwd, id, text, imageAttachments, fileAttachments,

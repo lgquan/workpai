@@ -1,5 +1,5 @@
 import type * as React from 'react';
-import type { Approval, CallActivity, VoiceAudioProfile, VoiceEvent } from './voice-types.js';
+import type { Approval, CallActivity, OperationState, VoiceAudioProfile, VoiceEvent } from './voice-types.js';
 import type { CallSettings } from './settings-types.js';
 
 declare global {
@@ -30,7 +30,7 @@ declare global {
   }
   type ClientVoiceSocket = Pick<WebSocket, 'binaryType' | 'readyState' | 'addEventListener' | 'removeEventListener' | 'send' | 'close'>;
   interface Window {
-    screenVoiceNative?: { readonly logoUrl?: string; setCompact(compact: boolean): void; close(): void };
+    screenVoiceNative?: { readonly logoUrl?: string; setCompact(compact: boolean): void; setOperating?(active: boolean, returnFocus?: boolean, paused?: boolean): void; close(): void };
     isWorkPaiGlobalRouter?(sessionId: string): boolean;
     screenVoiceDesktop?: {
       open(sessionId: string): Promise<void | 'active-call'>;
@@ -118,8 +118,15 @@ declare global {
     state: 'off' | 'connecting' | 'listening' | 'speaking' | 'error';
     worker?: boolean;
     muted: boolean;
+    microphoneUnavailable?: boolean;
     speakerEnabled: boolean;
     allowScreenSharing?: boolean;
+    allowOperations?: boolean;
+    allowDesktopControl?: boolean;
+    desktopOnly?: boolean;
+    desktopUnavailable?: string;
+    callUnavailable?: string;
+    operation?: OperationState;
     screenSharing: boolean;
     manualSubmitEnabled: boolean;
     spokenPendingTaskIds: readonly string[];
@@ -134,6 +141,11 @@ declare global {
     audio: VoiceAudioProfile;
     speakerEnabled?: boolean;
     allowScreenSharing?: boolean;
+    allowOperations?: boolean;
+    allowDesktopControl?: boolean;
+    desktopOnly?: boolean;
+    desktopUnavailable?: string;
+    message?: string;
     screenSharing?: boolean;
     manualSubmitEnabled?: boolean;
     activity?: CallActivity;

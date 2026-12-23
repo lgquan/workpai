@@ -578,6 +578,10 @@ test('Agent spoken answer guidance is scoped to a claimed voice turn', async t =
 test('desktop spoken answer guidance survives context suppression for only the claimed call turn', async t => {
   const { voice, info, context, requests, claim, sessionEvent, turnContext } = await spokenAnswerFixture(t, true);
   const host = new Context();
+  const { SessionDataService } = await import('@deepseek-ai/dsh-session-data');
+  const { SessionProjectionRegistry } = await import('@deepseek-ai/dsh-session-projection');
+  await host.plugin(SessionDataService, {});
+  await host.plugin(SessionProjectionRegistry, {});
   const dispose = await host.plugin(SystemPrompt, {});
   t.after(() => dispose.dispose());
   host.systemPrompt.context(context);

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { captureOpenWindow } from './window-capture.mjs';
+import { runInNewContext } from 'node:vm';
+import { captureOpenWindow, createWindowFrameCapture } from './window-capture.mjs';
 
 const signal = new AbortController().signal;
 const region = { x: 5, y: 2, width: 170, height: 36, anchor: 'top-right' };
@@ -39,4 +40,62 @@ test('window capture refuses denied, ambiguous, and replaced windows', async () 
   let enumerations = 0;
   await assert.rejects(captureOpenWindow(async () => [enumerations++ ? other : window],
     unexpected, { title }, signal, async () => true), /窗口已变更/);
+  await assert.rejects(captureOpenWindow(async () => [other], unexpected, { title, expectedHwnd: '1' }, signal, unexpected), /目标不一致/);
+  let approved = false;
+  await assert.rejects(captureOpenWindow(async () => approved ? [window, other] : [window],
+    unexpected, { title, expectedHwnd: '1' }, signal, async () => { approved = true; return true; }), /窗口已变更/);
+});
+
+test('a window moved between 100% and 150% displays is cropped in current frame pixels', async () => {
+  const displays = { primary: { width: 640, height: 480 }, secondary: { width: 960, height: 720 } };
+  const crops = [];
+  let requestMedia, stopped = 0, destroyed = 0;
+  const partition = {
+    protocol: { handle() {} },
+    setDisplayMediaRequestHandler(handler) { requestMedia = handler; },
+  };
+  // Run the production capture renderer with synthetic video frames. The same
+  // HWND moves to a different display while the approval card is open.
+  class CaptureWindow {
+    async loadURL(url) {
+      const frame = { url };
+      this.webContents = {
+        mainFrame: frame,
+        executeJavaScript(code) {
+          let video;
+          const mediaDevices = { async getDisplayMedia() {
+            const { video: source } = await new Promise(resolve =>
+              requestMedia({ frame, videoRequested: true, audioRequested: false }, resolve));
+            const { width, height } = displays[source.display_id];
+            video = { videoWidth: width, videoHeight: height, async play() {}, requestVideoFrameCallback(done) { done(); } };
+            return { getTracks: () => [{ stop() { stopped++; } }] };
+          } };
+          const canvas = {
+            getContext: () => ({ drawImage: (_, ...args) => crops.push(args) }),
+            toDataURL: () => 'data:image/png;base64,UE5H',
+          };
+          return runInNewContext(code, {
+            navigator: { mediaDevices }, document: { createElement: tag => tag === 'video' ? video : canvas },
+          });
+        },
+      };
+    }
+    isDestroyed() { return false; }
+    destroy() { destroyed++; }
+  }
+  const capture = createWindowFrameCapture(CaptureWindow, { fromPartition: () => partition });
+  let display = 'primary';
+  const move = (destination, clip = region) => captureOpenWindow(
+    async () => [{ ...window, display_id: display }], capture, { title, expectedHwnd: '1', region: clip }, signal,
+    async () => { display = destination; return true; });
+  for (const destination of ['secondary', 'primary']) {
+    const result = await move(destination);
+    assert.deepEqual({ ...result.frame }, displays[destination]);
+    assert.equal(result.width, region.width);
+    assert.equal(result.height, region.height);
+  }
+  await assert.rejects(move('primary', { ...region, width: 700 }), /超出画面范围/);
+  assert.deepEqual(crops, [[785, 2, 170, 36, 0, 0, 170, 36], [465, 2, 170, 36, 0, 0, 170, 36]]);
+  assert.equal(stopped, 3);
+  assert.equal(destroyed, 3);
 });

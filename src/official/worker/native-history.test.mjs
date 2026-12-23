@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { expandAssistantStream } from '@deepseek-ai/dsh-llm';
-import { Session } from '@deepseek-ai/dsh-session';
+
+import { createTestSession } from '../test/session-fixture.mjs';
 import { deriveTurnTokenUsage } from '@deepseek-ai/dsh-token-meter/client';
 import { createNativeWorkerHistory, omitPresentedFileChanges } from './native-history.mjs';
+import { readWorkerEntries } from './worker-history.mjs';
 import { workerSubagentEvent, workerSubagentProjection, workerTodoProjection } from './native-progress.mjs';
 import { workerTrajectoryTimingProjection } from './native-trajectory.mjs';
 
@@ -19,7 +21,7 @@ test('voice markers disappear from both project chat streams and replay without 
   const expected = '你好！`[sad]` [giggles](link) 「[laughs]」';
   const reply = { ...assistant, text };
   for (const live of [true, false]) {
-    const session = Session.create(`voice-tags-${live}`);
+    const session = createTestSession(`voice-tags-${live}`);
     const frames = [];
     const history = createNativeWorkerHistory({ session, model, publishAssistantStream: frame => frames.push(frame) });
     const prompt = { ...user, text: '[laughs]' };
@@ -43,7 +45,7 @@ test('projects all screenshots for a live tool step and a cold replay', () => {
   const call = { ...tool, tool: 'mcp__we_hive_desktop__capture_window', target: undefined };
   const result = { ...call, state: 'completed', finishedAt: assistant.at, text: '查看了 2 张图像', resultImages: [attachment, detail] };
   function project(live) {
-    const session = Session.create(`desktop-capture-${live}`);
+    const session = createTestSession(`desktop-capture-${live}`);
     const history = createNativeWorkerHistory({ session, model });
     if (live) history.sync({ entries: [user, call], session: { status: 'running' } });
     history.sync({ entries: [user, result, assistant], session: { status: 'completed' } });
@@ -57,6 +59,30 @@ test('projects all screenshots for a live tool step and a cold replay', () => {
     { type: 'text', text: result.text }, { type: 'image', attachment }, { type: 'image', attachment: detail },
   ]);
   assert.deepEqual(project(false).map(row => row.content), live.map(row => row.content));
+});
+
+test('selected screenshots and presented image previews follow the reply once in live streaming and replay', () => {
+  const imageAttachments = ['a', 'b'].map(id => ({
+    attachmentId: id.repeat(64), mediaType: 'image/png', bytes: 42, width: 40, height: 20, name: id + '.png',
+  }));
+  const images = imageAttachments.map(attachment => ({ type: 'image', attachment }));
+  const presentedFiles = [{ path: 'images/b.png', description: '原图' }];
+  for (const live of [true, false]) {
+    const session = createTestSession('selected-images-' + live);
+    const frames = [];
+    const history = createNativeWorkerHistory({ session, model, publishAssistantStream: frame => frames.push(frame) });
+    if (live) history.sync({ entries: [user, { ...assistant, partial: true }], session: { status: 'running' } });
+    const settled = { entries: [user, { ...assistant, imageAttachments }], session: { status: 'completed' },
+      turnMetrics: [{ inputIds: [sourceId], assistantId: assistant.id, presentedFiles }] };
+    history.sync(settled);
+    history.sync(settled);
+    const replies = entriesFor(session).filter(event => event.type === 'assistant/message');
+    assert.equal(replies.length, 1);
+    assert.deepEqual(replies[0].data.message.content, [{ type: 'text', text: assistant.text }, ...images]);
+    const cards = entriesFor(session).filter(event => event.type === 'deliverables/presented');
+    assert.deepEqual(cards.map(event => event.data.files), [presentedFiles]);
+    if (live) assert.deepEqual(frames.filter(frame => frame.chunk?.block?.type === 'image').map(frame => frame.chunk.block), images);
+  }
 });
 
 test('a presented file is not repeated in the same turn file-change card', () => {
@@ -73,7 +99,7 @@ test('a presented file is not repeated in the same turn file-change card', () =>
 });
 
 test('native history keeps the delivery card and omits its duplicate edit card', () => {
-  const session = Session.create('native-delivery-no-duplicate');
+  const session = createTestSession('native-delivery-no-duplicate');
   const history = createNativeWorkerHistory({ session, model });
   const changes = { summary: { files: [{ path: 'delivered.txt', display: 'delivered.txt', added: 9, deleted: 0 }],
     total: 1, added: 9, deleted: 0 }, diffs: [{ kind: 'added', path: 'delivered.txt' }] };
@@ -89,7 +115,7 @@ test('native history keeps the delivery card and omits its duplicate edit card',
 });
 
 test('shows queued compaction immediately and settles its command card without an extra chat turn', () => {
-  const session = Session.create('native-compaction');
+  const session = createTestSession('native-compaction');
   const history = createNativeWorkerHistory({ session, model });
   const command = { id: 'user:compact', type: 'command', name: 'compact', at: user.at, status: 'queued' };
   history.sync({ entries: [command], session: { status: 'queued' } });
@@ -105,7 +131,7 @@ test('shows queued compaction immediately and settles its command card without a
 });
 
 test('materializes Claude progress in DSH Session events and settles the same native assistant stream', () => {
-  const session = Session.create('native-projection');
+  const session = createTestSession('native-projection');
   const frames = [];
   const history = createNativeWorkerHistory({ session, model, publishAssistantStream: frame => frames.push(frame) });
   const sync = (entries, status = 'running', usage) => history.sync({
@@ -156,7 +182,7 @@ test('materializes Claude progress in DSH Session events and settles the same na
 });
 
 test('renders reasoning before tools and settles reasoning and text in a shared reply', () => {
-  const session = Session.create('native-reasoning');
+  const session = createTestSession('native-reasoning');
   const frames = [];
   const history = createNativeWorkerHistory({ session, model, publishAssistantStream: frame => frames.push(frame) });
   const reasoning = {
@@ -201,7 +227,7 @@ test('renders reasoning before tools and settles reasoning and text in a shared 
 });
 
 test('a live clarification waits for its SDK tool result without recording a false interruption', () => {
-  const session = Session.create('native-clarification');
+  const session = createTestSession('native-clarification');
   const history = createNativeWorkerHistory({ session, model });
   const call = { id: 'tool:question:claude-a', type: 'tool', tool: 'AskUserQuestion', state: 'interrupted', at: tool.at };
   const sync = (entries, status = 'running') => history.sync({
@@ -216,7 +242,7 @@ test('a live clarification waits for its SDK tool result without recording a fal
 });
 
 test('project clarification keeps the native question and answer payloads on the same tool call', () => {
-  const session = Session.create('native-clarification-details');
+  const session = createTestSession('native-clarification-details');
   const history = createNativeWorkerHistory({ session, model, projectQueue: true });
   const questions = [
     { question: 'Which files?', header: 'Files', options: [{ label: 'README', description: 'Check the README.' }], multiSelect: true },
@@ -242,7 +268,7 @@ test('project clarification keeps the native question and answer payloads on the
 });
 
 test('replays history once, updates the cumulative token sample, and closes interrupted work on the same turn', () => {
-  const session = Session.create('native-projection');
+  const session = createTestSession('native-projection');
   const frames = [];
   const history = createNativeWorkerHistory({ session, publishAssistantStream: frame => frames.push(frame) });
   const settledTool = { ...tool, state: 'completed' };
@@ -271,7 +297,7 @@ test('replays history once, updates the cumulative token sample, and closes inte
 });
 
 test('retires an undelivered native composer submission and records a visible turn failure', () => {
-  const session = Session.create('native-projection');
+  const session = createTestSession('native-projection');
   const history = createNativeWorkerHistory({ session });
   const task = { status: 'failed', attemptCreatedAt: user.at, error: 'Claude API Key unavailable.' };
   history.sync({ entries: [{ ...user, state: 'queued' }], task: { ...task, status: 'queued' } });
@@ -291,7 +317,7 @@ test('retires an undelivered native composer submission and records a visible tu
 });
 
 test('holds an accepted follow-up until the preceding streamed response is settled', () => {
-  const session = Session.create('native-projection');
+  const session = createTestSession('native-projection');
   const frames = [];
   const history = createNativeWorkerHistory({ session, publishAssistantStream: frame => frames.push(frame) });
   const sync = (entries, status = 'running') => history.sync({ entries, task: { status, createdAt: user.at } });
@@ -313,7 +339,7 @@ test('holds an accepted follow-up until the preceding streamed response is settl
 });
 
 test('exposes exact SDK turn usage through the native disclosure without inflating legacy totals', () => {
-  const session = Session.create('native-projection');
+  const session = createTestSession('native-projection');
   const history = createNativeWorkerHistory({ session, model });
   const olderUsage = { inputTokens: 7, outputTokens: 5 };
   history.sync({ entries: [user, assistant], session: { status: 'completed' }, usage: olderUsage });
@@ -341,19 +367,24 @@ test('exposes exact SDK turn usage through the native disclosure without inflati
   assert.deepEqual(events.filter(event => event.type === 'assistant/attempt').map(event => event.data.stream[0].chunk.usage.totalTokens), [12]);
 });
 
-test('steering separates tool steps before the result and preserves one turn on replay', () => {
+test('steering separates tool steps and preserves submission times within one turn on replay', async () => {
   const original = { ...assistant, id: 'assistant:original', reasoning: 'Inspect Shanghai', text: '' };
   const firstTool = { ...tool, assistantId: original.id, state: 'completed', text: 'Shanghai' };
-  const updates = ['Ningbo', 'Tomorrow'].map(text => ({
-    id: 'user:' + text, type: 'user', state: 'accepted', text, steeredAfter: sourceId, at: assistant.at,
+  const chatInputs = ['Ningbo', 'Tomorrow'].map((text, index) => ({
+    id: text, state: 'accepted', text, steered: true, steeredAfter: sourceId,
+    at: index === 0 ? tool.at : '2026-12-01T10:00:01.500Z', admittedAt: assistant.at,
   }));
+  const updates = await readWorkerEntries([{ origin: 'direct', prompt: 'Ningbo', chatInputs }], {});
+  assert.deepEqual(updates.map(row => row.at), [assistant.at, assistant.at]);
   const nextTool = { ...tool, id: 'tool:second', state: 'completed', text: 'Ningbo' };
-  const next = { ...updates[0], id: 'user:last', text: 'Summarize' };
+  const next = { ...user, id: 'user:last', text: 'Summarize', steeredAfter: sourceId, at: assistant.at };
   const entries = [user, original, firstTool, ...updates, nextTool, next];
+  const finishedAt = '2026-12-01T10:00:30.000Z';
   const completed = { entries: [...entries, assistant], session: { status: 'completed' },
-    turnMetrics: [{ inputIds: [sourceId, 'Ningbo', 'Tomorrow', 'last'], assistantId: assistant.id }] };
+    turnMetrics: [{ inputIds: [sourceId, 'Ningbo', 'Tomorrow', 'last'], assistantId: assistant.id,
+      requests: [{ assistantId: 'msg-a', finishedAt }], settledAt: '2026-12-01T10:00:35.000Z' }] };
   for (const live of [true, false]) {
-    const session = Session.create('steering-' + live);
+    const session = createTestSession('steering-' + live);
     const history = createNativeWorkerHistory({ session, model, projectQueue: true });
     if (live) {
       history.sync({ entries: [user, original, firstTool, ...updates.map(row => ({ ...row, steered: true, state: 'queued' }))],
@@ -369,12 +400,15 @@ test('steering separates tool steps before the result and preserves one turn on 
       'step/start', 'user:Ningbo', 'user:Tomorrow', 'tool/call', 'tool/result', 'step/end',
       'step/start', 'user:last', 'assistant/message', 'step/end', 'turn/end',
     ]);
+    assert.deepEqual(events.filter(event => event.type === 'user/message').map(event => event.data.source.workPaiTime),
+      [user, ...chatInputs, next].map(row => Date.parse(row.at)));
+    assert.equal(events.at(-1).data.workPaiReplyTime, Date.parse(finishedAt));
     assert.equal(history.turnForMessage(user.id).reply.messageId, assistant.id);
   }
 });
 
 test('uses SDK ownership for merged inputs and correlates request usage for visible intermediate text', () => {
-  const session = Session.create('native-projection');
+  const session = createTestSession('native-projection');
   const history = createNativeWorkerHistory({ session, model });
   const followup = { id: 'user:folded', type: 'user', text: 'Also check the license.', state: 'accepted', at: tool.at };
   const preTool = { ...assistant, text: 'I will inspect it.' };
@@ -404,7 +438,7 @@ test('uses SDK ownership for merged inputs and correlates request usage for visi
 });
 
 test('preserves verified intermediate request usage before the complete SDK turn arrives', () => {
-  const session = Session.create('native-projection');
+  const session = createTestSession('native-projection');
   const history = createNativeWorkerHistory({ session, model });
   const preTool = { ...assistant, text: 'I will inspect it.' };
   const finalReply = { ...assistant, id: 'assistant:msg-final:claude-a', at: '2026-12-01T10:00:03.000Z' };
@@ -430,7 +464,7 @@ test('preserves verified intermediate request usage before the complete SDK turn
 });
 
 test('replays consecutive delegated assignments and their usage on the first cold projection', () => {
-  const session = Session.create('native-projection');
+  const session = createTestSession('native-projection');
   const history = createNativeWorkerHistory({ session, model });
   const image = { attachmentId: 'a'.repeat(64), name: 'sample.png', mediaType: 'image/png', bytes: 123, width: 10, height: 10 };
   const file = { attachmentId: 'b'.repeat(64), name: 'notes.txt', bytes: 42 };
@@ -466,7 +500,7 @@ test('replays consecutive delegated assignments and their usage on the first col
 });
 
 test('keeps three independently queued SDK turns ordered by their verified replies', () => {
-  const session = Session.create('native-projection');
+  const session = createTestSession('native-projection');
   const history = createNativeWorkerHistory({ session, model });
   const second = { ...user, id: 'user:second', at: '2026-12-01T10:00:00.500Z' };
   const third = { ...user, id: 'user:third', at: '2026-12-01T10:00:01.000Z' };
@@ -490,7 +524,7 @@ test('keeps three independently queued SDK turns ordered by their verified repli
 });
 
 test('projects one DSH process row per Claude agent and settles the original row with its result', () => {
-  const session = Session.create('native-subagents');
+  const session = createTestSession('native-subagents');
   const history = createNativeWorkerHistory({ session });
   const child = { id: 'subagent:run:a', type: 'subagent', agentId: 'a', sessionId: 'claude-a',
     toolUseId: 'delegate-a', inputIds: [sourceId], state: 'running', label: 'Inspect source', at: tool.at };
@@ -532,7 +566,7 @@ test('projects one DSH process row per Claude agent and settles the original row
 });
 
 test('projects tool-only model replies and preserves independently running agents’ nested calls', () => {
-  const session = Session.create('native-trajectory');
+  const session = createTestSession('native-trajectory');
   const history = createNativeWorkerHistory({ session, model });
   const requestId = 'assistant:msg-tools:claude-a';
   const wrapper = { ...tool, id: 'tool:delegate-a:claude-a', tool: 'Agent', toolUseId: 'delegate-a',
@@ -570,7 +604,7 @@ test('projects tool-only model replies and preserves independently running agent
 });
 
 test('attaches progress to SDK-owned turns when a follow-up enqueue time precedes the earlier work', () => {
-  const session = Session.create('native-progress-ownership');
+  const session = createTestSession('native-progress-ownership');
   const history = createNativeWorkerHistory({ session });
   const nextInput = { ...user, id: 'user:next', taskId: undefined, text: 'New task.', at: user.at };
   const nextAnswer = { ...assistant, id: 'assistant:msg-next:claude-a', at: '2026-12-01T10:00:03.000Z' };
@@ -594,7 +628,7 @@ test('attaches progress to SDK-owned turns when a follow-up enqueue time precede
 });
 
 test('updates the stock todo dock live and replays the final checklist once on a fresh session', () => {
-  const session = Session.create('native-task-list');
+  const session = createTestSession('native-task-list');
   const history = createNativeWorkerHistory({ session });
   const item = { id: '1', content: 'Read the source', status: 'in_progress' };
   const list = { id: 'plan-a', type: 'checklist', inputIds: [sourceId], sessionId: 'claude-a', at: tool.at, items: [item] };
@@ -610,7 +644,7 @@ test('updates the stock todo dock live and replays the final checklist once on a
   const final = { ...snapshot, entries: [user, completed, assistant], checklist: completed.items, session: { status: 'completed' } };
   history.sync(final);
   history.sync(final);
-  const reopened = Session.create('native-task-list-reopened');
+  const reopened = createTestSession('native-task-list-reopened');
   createNativeWorkerHistory({ session: reopened }).sync(final);
   for (const target of [session, reopened]) {
     const calls = entriesFor(target).filter(event => event.type === 'tool/call');

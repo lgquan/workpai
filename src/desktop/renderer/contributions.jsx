@@ -1,4 +1,4 @@
-import { Button, IconFolderOpenOutlineRegular, Input } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button, IconFolderOpenOutlineRegular, Input } from '@deepseek-ai/dsh-client-ui-primitives/src/client/index.ts';
 
 const formatNumber = new Intl.NumberFormat('zh-CN');
 

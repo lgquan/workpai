@@ -217,5 +217,21 @@ export function createProjectProgress(ctx, projects, services, isFollowing) {
     record([{ workspaceId, kind: 'progress', revision: 1, grantId: 0, id: JSON.stringify([workspace.path, conversationId]) }]);
     return { ...source, workspaceId, directory: workspace.path, temporary: Boolean(services.isStandalone?.(workspace)) };
   }
-  return { tool, discovery, temporary, current, locate, resolveSource };
+
+  // Spoken names override the foreground conversation only on an exact,
+  // unique match. Discovery ranking is evidence for a question, not consent.
+  async function resolveRecipient({ title, project }, signal) {
+    const rows = await summaries(signal);
+    const matches = [];
+    for (const workspace of ctx.workspaceRegistry.list()) {
+      if (project && normalize(workspace.title || basename(workspace.path)) !== normalize(project)) continue;
+      for (const item of scopeFor(workspace, rows, projects).values()) {
+        if (normalize(item.title) !== normalize(title)) continue;
+        matches.push({ workspaceId: workspace.id, directory: workspace.path, conversationId: item.conversationId });
+      }
+    }
+    if (matches.length !== 1) throw new Error('没有唯一匹配的工作会话。请查找并让用户明确项目及会话名称。');
+    return matches[0];
+  }
+  return { tool, discovery, temporary, current, locate, resolveSource, resolveRecipient };
 }

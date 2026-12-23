@@ -41,7 +41,7 @@ test('registers distinct trajectory and HTML preview rows in the installed gener
   const result = adaptPreviewSettingsClient(`${name}/client.js`)(source);
   assert.doesNotThrow(() => new Script(result));
   assert.match(result, /ctx\.configForms\.developerTools\.setEnabled\(enabled\)/u);
-  assert.match(result, /id:`workpai-html-preview`/u);
+  assert.match(result, /name:`settings.general.group.display.item`,id:`workpai-html-preview`/u);
   assert.match(result, /globalThis\.workPaiHtmlPreviewPreference/u);
   assert.match(result, /ctx\.locale\.resolveText\(\{"zh":"显示轨迹"/u);
   assert.match(result, /ctx\.locale\.resolveText\(\{"zh":"HTML 交互预览"/u);

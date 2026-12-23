@@ -227,27 +227,20 @@ body:has([data-shortcut-modal='settings']) [role='dialog']:has(.workpai-avatar-d
   & [aria-invalid='true'] { border-color: var(--dsw-alias-state-error-primary); }
 }
 
-/* General uses feature-owned rows. The appearance and type controls share
-   one surface. The conversation preferences form the second group. */
-[data-shortcut-modal='settings'] [data-slot='settings.general.item'] {
-  & > .workpai-general-title { padding-bottom: var(--section-gap); }
-  & > div {
-    padding: 14px var(--gutter);
-    border: 0;
+/* The settings shell owns each group card and its row dividers. */
+[data-shortcut-modal='settings'] [class$='_section']:has([data-slot='settings.general.group']) {
+  gap: var(--section-gap);
+  & [class$='_card']:has(> [data-slot='settings.general.group']) {
+    padding-inline: var(--gutter);
     background: var(--wh-card);
-    border-inline: var(--wh-hairline) solid var(--wh-line);
-    border-bottom: var(--wh-hairline) solid var(--wh-line);
-    background-clip: padding-box;
-  }
-  & > h2 + div, & > div:has([class$='_expander']) + div {
-    border-radius: var(--surface-radius) var(--surface-radius) 0 0;
-    border-top: var(--wh-hairline) solid var(--wh-line);
-  }
-  & > div:has([class$='_expander']), & > div:has(+ div:last-child) {
-    border-radius: 0 0 var(--surface-radius) var(--surface-radius);
-    margin-bottom: var(--section-gap);
+    border: var(--wh-hairline) solid var(--wh-line);
+    border-radius: var(--surface-radius);
     box-shadow: 0 2px 4px #00000004;
   }
+  & .wh-startup { font-size: 15px; }
+  & .wp-heat-setting { padding-block: 14px; }
+}
+[data-shortcut-modal='settings'] [data-slot='settings.general.group'] {
   & :is([class$='_title'], [class$='_settingTitle']) { font-size: 16px; font-weight: 400; }
   & :is([class$='_desc'], [class$='_description'], [class$='_settingDescription']) {
     color: var(--wh-muted);
@@ -255,13 +248,12 @@ body:has([data-shortcut-modal='settings']) [role='dialog']:has(.workpai-avatar-d
     line-height: 20px;
     margin: 4px 0 0;
   }
-  & > div:has([class$='_expander']) { padding-block: 0; }
   & [class$='_stepper'] { border-radius: 9px; background: var(--wh-field); }
   & [class$='_expander'] { border-radius: 50%; background: var(--wh-field); }
   & [class$='_expander']:hover { color: var(--wh-accent); }
   & [class$='_expander'] svg { transition: transform 200ms ease; }
   & [class$='_row']:has([class$='_expander']) + div { animation: wh-surface-fade 160ms ease-out; }
-  & > div:has([class$='_cubeRow']) { gap: 13px; padding-bottom: 14px; }
+  & [class$='_group']:has(> [class$='_cubeRow']) { gap: 13px; padding-bottom: 14px; }
   & [class$='_cubeRow'] { flex-wrap: nowrap; gap: 16px; }
   & [class$='_cubeRow'] button[aria-pressed] {
     position: relative;
@@ -504,7 +496,7 @@ body:has([data-shortcut-modal='settings']) {
     & button:hover { background: var(--wh-hover); box-shadow: var(--wh-lift); }
     & progress { accent-color: var(--wh-accent); width: min(250px, 90%); height: 7px; }
   }
-  & .wh-about-group, & [data-slot='settings.general.item'] > .wh-startup {
+  & .wh-about-group {
     background: var(--wh-card); border: var(--wh-hairline) solid var(--wh-line);
     border-radius: var(--surface-radius, 16px); padding: 0 var(--gutter, 16px);
     font-size: 15px; color: var(--dsw-alias-label-primary); margin: 0;

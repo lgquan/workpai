@@ -67,9 +67,14 @@ const labels = {
 export function adaptPreviewSettingsClient(bundle) {
   if (!bundle.includes('@deepseek-ai/dsh-client-ui-settings-general/client.js')) return;
   return source => {
-    const row = '},DeveloperToolsRow));ctx.slots.inject(`settings.general.item`,()=>ctx.slots.register({name:`settings.general.item`,id:`current-version`,order:100,locale:NS},CurrentVersionRow));';
+    const row = '},DeveloperToolsRow));';
+    const versionStart = source.indexOf('ctx.slots.inject(`settings.general.group.updates.item`,()=>ctx.slots.register({name:`settings.general.group.updates.item`,id:`current-version`,');
+    const versionEnd = '},CurrentVersionRow));';
+    const versionRowEnd = source.indexOf(versionEnd, versionStart);
     const documentAction = 'if(documentInjected!==void 0)ctx.slots.inject(`settings.action`,()=>ctx.slots.register({name:`settings.action`,id:`open-document`,order:0,locale:NS,inject:documentInjected},SettingsDocumentAction));';
-    if (!source.includes(row) || !source.includes(documentAction)) throw new Error('DSH preview settings client contract changed');
+    if (!source.includes(row) || !source.includes(documentAction) || versionStart < 0 || versionRowEnd < 0) {
+      throw new Error('DSH preview settings client contract changed');
+    }
     const resolveCopy = index => 'ctx.locale.resolveText('
       + JSON.stringify(Object.fromEntries(Object.entries(labels).map(([language, copy]) => [language, copy[index]]))) + ')';
     const renderRow = (title, description) => 'props=>(0,react_jsx_runtime.jsx)(DeveloperToolsRow,{...props,t:key=>'
@@ -77,12 +82,12 @@ export function adaptPreviewSettingsClient(bundle) {
       + `key===\`developerTools.description\`?${resolveCopy(description)}:props.t(key)})`;
     const previewRow = [
       `},${renderRow(0, 1)}));`,
-      'ctx.slots.inject(`settings.general.item`,()=>ctx.slots.register({',
-      'name:`settings.general.item`,id:`workpai-html-preview`,order:15.5,locale:NS,inject:()=>{',
+      'ctx.slots.inject(`settings.general.group.display.item`,()=>ctx.slots.register({',
+      'name:`settings.general.group.display.item`,id:`workpai-html-preview`,order:15.5,locale:NS,inject:()=>{',
       'const preview=globalThis.workPaiHtmlPreviewPreference;',
       `return{hooks:{developerTools:preview},setEnabled:preview.setEnabled};}},${renderRow(2, 3)}));`,
-
     ].join('');
-    return source.replace(documentAction, '').replace(row, () => previewRow);
+    return (source.slice(0, versionStart) + source.slice(versionRowEnd + versionEnd.length))
+      .replace(documentAction, '').replace(row, () => previewRow);
   };
 }

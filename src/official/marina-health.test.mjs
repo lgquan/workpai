@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Session } from '@deepseek-ai/dsh-session';
+
+import { createTestSession } from './test/session-fixture.mjs';
 import { observeMarinaHealth } from './marina-health.mjs';
 import { healthEvent, runHealthProjection } from './worker/native-conversation.mjs';
 import { reviewInterval } from './worker/run-health.mjs';
@@ -9,7 +10,7 @@ function fixture(t) {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
   const listeners = new Map();
   const ctx = { on(key, handler) { listeners.set(key, handler); return () => listeners.delete(key); } };
-  const session = Session.create('marina');
+  const session = createTestSession('marina');
   const agent = { session, id: session.id };
   const log = [];
   const close = observeMarinaHealth(ctx, id => id === session.id, { write: (...args) => log.push(args) });

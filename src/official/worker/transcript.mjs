@@ -1,5 +1,6 @@
 import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { operateWindowTool } from '../../../plugins/playwright-check/tools.mjs';
 import { clockToolName } from './clock.mjs';
 import { anySearchInput, anySearchTool } from './anysearch.mjs';
 import { aihotInput, aihotTool } from './aihot.mjs';
@@ -89,6 +90,7 @@ function textContent(content, limit, kind = 'text') {
 }
 
 export function recordedToolPreview(name, response) {
+  if (name === operateWindowTool) return;
   if (name === 'Read' && response?.type === 'text') return cleanText(response.file?.content, maxToolChars);
   if (workPaiMcpTool.test(name)) {
     const content = Array.isArray(response) ? response : response?.content;
@@ -216,6 +218,8 @@ function displayRows(bytes, sessionId, workspace, signal, messagesOnly, state) {
         if (entry?.state !== 'interrupted') continue;
         entry.state = block.is_error === true ? 'failed' : 'completed';
         entry.finishedAt = at;
+        // Raw UIA results can contain entered values. Preserve the host activity summary on merge.
+        if (displayToolName(entry.tool) === operateWindowTool) continue;
         const output = textContent(block.content, maxToolChars);
         if (output) entry.text = output;
       }

@@ -24,7 +24,7 @@ import { generateTaskAnswer } from './worker/task-question.mjs';
 import { WorkerError } from './worker/errors.mjs';
 import { configureCredentialCrypto } from './credentials.mjs';
 import { prepareStartupMarker } from './data-directory.mjs';
-import { connectCordisLogger, createDiagnostics } from './diagnostics.mjs';
+import { connectCordisLogger, connectDesktopDiagnostics, createDiagnostics } from './diagnostics.mjs';
 import { handleWorkerRequest } from './worker/api.mjs';
 import { createWorkerWorkspaceTools } from './worker/dsh-workspace-tools.mjs';
 import { createExternalFileRecorder, serveFileChanges } from './file-changes.mjs';
@@ -56,7 +56,7 @@ import { createPersonalProfile } from './personal-profile.mjs';
 import { enableProjectChat, isDirectProjectChat, projectWorktreeProjection, publishProjectChat, reconcileProjectChatActivity, rememberProjectModel } from './project-chat.mjs';
 import { retireLegacyProjectChats } from './legacy-project-cleanup.mjs';
 import { createProjectRouter } from './project-router.mjs';
-import { openVoiceStream } from './voice-host.mjs';
+import { marinaVoiceOperations, openVoiceStream } from './voice-host.mjs';
 import { createProjectDelegation, requestUuid } from './project-delegation.mjs';
 import { createWorkspaceProjects } from './workspace-projects.mjs';
 import { searchTokens } from './search-text.mjs';
@@ -109,7 +109,12 @@ export async function createHost({ dataRoot, desktopPath, systemPaths, notifyPro
   initProfile(resolveProfileDir(profile, home), PROFILE_TEMPLATES.web.bundles);
   const desktopPatch = join(dataRoot, 'official-desktop.patch.yml');
   // The Loader resolves files against its profile root, which lives outside the checkout.
-  await writeFile(desktopPatch, JSON.stringify([{ insert: [
+  await writeFile(desktopPatch, JSON.stringify([{ id: 'attachment-local', disabled: true }, { insert: [
+    {
+      id: 'desktop-attachments',
+      name: new URL('./voice-attachments.mjs', import.meta.url).href,
+      config: { dshHome: home },
+    },
     {
       id: 'desktop-credentials',
       name: new URL('./credentials.mjs', import.meta.url).href,
@@ -318,6 +323,8 @@ export async function createHost({ dataRoot, desktopPath, systemPaths, notifyPro
       },
       profilePrompt: personalProfile.prompt,
       attachments: ctx.attachments, beginFileChanges: externalFileRecorder.begin, checkBrowser, controlBrowser, captureTestWindow,
+      windowTasks: process.platform === 'win32' && process.arch === 'x64' && process.env.WORKPAI_WORKER_WINDOW_TASKS === '1',
+      isStandalone: workspace => workspaceProjects?.isStandalone(workspace) ?? true,
       workspaceTools: workerWorkspaceTools,
       officeKit: ctx.get('officeKit'), presentFiles: true, knowledge: await createKnowledgeBase(dataRoot),
       defaultProjectPermission: () => {
@@ -449,6 +456,7 @@ export async function createHost({ dataRoot, desktopPath, systemPaths, notifyPro
       .finally(() => dailyUsage?.close()).finally(() => diagnostics.close()).finally(() => shutdown.shutdown(1));
     throw error;
   }
+  const stopDesktopDiagnostics = connectDesktopDiagnostics(diagnostics);
   let closing;
 
   return {
@@ -461,7 +469,7 @@ export async function createHost({ dataRoot, desktopPath, systemPaths, notifyPro
       injections.unshift({ kind: 'global', name: 'workPaiUnattendedEnabled', value: wechat.unattendedEnabled });
       injections.unshift(modelProviderOrder.injection());
       injections.unshift(previewPreferences.injection());
-      injections.unshift({ kind: 'global', name: 'workPaiGlobalRouterId', value: globalRouterId });
+      injections.unshift({ kind: 'global', name: 'workPaiGlobalRouterId', value: globalRouter.activeSessionId() });
       injections.unshift({ kind: 'global', name: 'workPaiGlobalRouterName', value: globalRouterName });
       injections.push({ kind: 'script', text: `window.isWorkPaiGlobalRouter = id => typeof id === 'string' && ${globalRouterIdPattern}.test(id);` });
       injections.push({ kind: 'style', text: desktopStyle }, { kind: 'script', text: voiceComposer });
@@ -772,8 +780,8 @@ export async function createHost({ dataRoot, desktopPath, systemPaths, notifyPro
         nativeWorkers.verifyVoice(payload?.sessionId);
         const global = isGlobalRouter(payload?.sessionId);
         return openVoiceStream(ctx, payload?.sessionId, uplink, signal, {
-          allowScreenSharing: !global
-            && (!nativeWorkers.isWorker(payload.sessionId) || nativeWorkers.allowsScreenSharing(payload.sessionId)),
+          operations: global ? marinaVoiceOperations(ctx, globalRouter, payload.sessionId, { workerModels }) : undefined,
+          allowScreenSharing: !nativeWorkers.isWorker(payload.sessionId) || nativeWorkers.allowsScreenSharing(payload.sessionId),
           retain: global ? () => globalRouter.trackVoice(payload.sessionId) : undefined,
         });
       }
@@ -788,6 +796,7 @@ export async function createHost({ dataRoot, desktopPath, systemPaths, notifyPro
         unattended.close();
         stopWorkerVoice();
         stopMarinaHealth();
+        stopDesktopDiagnostics();
         await diagnostics.write('info', 'app.host.stopping', { category: 'app', outcome: 'stopping' });
         await wechat.close().finally(() => globalRouter.close()).finally(() => workspaceProjects.close()).finally(() => archiveDeletion.close())
           .finally(() => projectRouter.close()).finally(() => taskLedgerPlugin.dispose()).finally(() => memoryPlugin.dispose())

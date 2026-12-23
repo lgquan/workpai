@@ -140,7 +140,11 @@ export async function createModelProviderOrder(ctx) {
     return Response.json({ providerIds: body.providerIds }, { headers: { 'cache-control': 'no-store' } });
   }
 
-  return { injection, handle, close: () => domain.close() };
+  function sortModels(models) {
+    return sortProviders(models, model => model.provider, global.get().providerIds);
+  }
+
+  return { injection, handle, sortModels, close: () => domain.close() };
 }
 
 export function adaptModelProviderOrderClient(bundle) {
@@ -160,11 +164,11 @@ function adaptModelSettingsClient(bundle) {
       const stateAnchor = 'const snapshot=injected.useSnapshot(value=>value);const state={...snapshot,rows:snapshot.rows.map(';
       const configuredAnchor = 'const configured=state.rows.filter(row=>row.configured);';
       const mapAnchor = 'configured.map(row=>{';
-      const rowCardAnchor = 'className:ModelsSection_module_css_default[`rowCard`],children:[';
-      const actionsAnchor = 'children:[row.entry.provider===`deepseek-account`?null:';
-      const introAnchor = '(0,react_jsx_runtime.jsx)(`p`,{className:ModelsSection_module_css_default[`intro`],children:t(`intro`)})';
+      const rowCardAnchor = 'className:`${ModelsSection_module_css_default[`rowCard`]}';
+      const actionsAnchor = 'className:ModelsSection_module_css_default[`rowActions`],children:[';
+      const noticeAnchor = '!state.writable&&state.status===`ready`?';
       if (start < 0 || end < 0 || !section.includes(sectionEnd)
-        || ![stateAnchor, configuredAnchor, mapAnchor, rowCardAnchor, actionsAnchor, introAnchor].every(anchor => section.includes(anchor))) {
+        || ![stateAnchor, configuredAnchor, mapAnchor, rowCardAnchor, actionsAnchor, noticeAnchor].every(anchor => section.includes(anchor))) {
         throw new Error('DSH model settings client contract changed');
       }
       const buttons = [
@@ -172,12 +176,12 @@ function adaptModelSettingsClient(bundle) {
           + '"aria-label":providerOrder.label(`up`,row.entry.displayName),'
           + 'disabled:!state.writable||state.status!==`ready`||providerOrderSnapshot.pending||orderIndex===0,'
           + 'onClick:()=>{void providerOrder.move(configuredIds,row.entry.provider,-1)},'
-          + 'children:(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconChevronUpOutlineRegular,{size:16})}),',
+          + 'children:(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives_client.IconChevronUpOutlineRegular,{size:16})}),',
         '(0,react_jsx_runtime.jsx)(`button`,{type:`button`,className:`workpai-provider-order-button`,'
           + '"aria-label":providerOrder.label(`down`,row.entry.displayName),'
           + 'disabled:!state.writable||state.status!==`ready`||providerOrderSnapshot.pending||orderIndex===configuredIds.length-1,'
           + 'onClick:()=>{void providerOrder.move(configuredIds,row.entry.provider,1)},'
-          + 'children:(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconChevronDownOutlineRegular,{size:16})}),',
+          + 'children:(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives_client.IconChevronDownOutlineRegular,{size:16})}),',
       ].join('');
       return source.slice(0, start) + section
         .replace(stateAnchor, 'const snapshot=injected.useSnapshot(value=>value);'
@@ -190,11 +194,29 @@ function adaptModelSettingsClient(bundle) {
           + 'const state={...snapshot,rows:orderedRows.map(')
         .replace(configuredAnchor, configuredAnchor + 'const configuredIds=configured.map(row=>row.entry.provider);')
         .replace(mapAnchor, 'configured.map((row,orderIndex)=>{')
-        .replace(rowCardAnchor, 'className:ModelsSection_module_css_default[`rowCard`]+` workpai-provider-order-row`,children:[')
-        .replace(actionsAnchor, `children:[(0,react_jsx_runtime.jsxs)(\`span\`,{className:\`workpai-provider-order-actions\`,children:[${buttons}]}),row.entry.provider===\`deepseek-account\`?null:`)
-        .replace(introAnchor, introAnchor + ',providerOrderSnapshot.error?(0,react_jsx_runtime.jsx)(`p`,{className:`workpai-provider-order-error`,role:`alert`,children:providerOrderSnapshot.error}):null')
+        .replace(rowCardAnchor, rowCardAnchor + ' workpai-provider-order-row')
+        .replace(actionsAnchor, actionsAnchor + `(0,react_jsx_runtime.jsxs)(\`span\`,{className:\`workpai-provider-order-actions\`,children:[${buttons}]}),`)
+        .replace(noticeAnchor, 'providerOrderSnapshot.error?(0,react_jsx_runtime.jsx)(`p`,{className:`workpai-provider-order-error`,role:`alert`,children:providerOrderSnapshot.error}):null,' + noticeAnchor)
         + source.slice(end);
   };
+}
+
+// The settings shell exposes its shared instance through the sidebar slot.
+// Resolve it when the empty menu is shown, after the plugins have registered.
+function renderModelSetup({ h, css, Chevron, getSettings, t, resolveText, itemRef, close, triggerRef }) {
+  const settings = getSettings();
+  if (!settings?.openSection) return null;
+  function configure() {
+    close();
+    triggerRef.current?.focus();
+    settings.openSection('models');
+  }
+  return h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
+    h('div', { role: 'status', className: css.empty }, t('empty.models')),
+    h('div', { role: 'menu', 'aria-label': t('menu.model') },
+      h('button', { ref: itemRef(), type: 'button', role: 'menuitem', className: css.cell, onClick: configure },
+        h('span', { className: css.cellLabel }, resolveText({ zh: '去配置模型', en: 'Set up a model' })),
+        h(Chevron, { className: css.cellChevron }))));
 }
 
 function adaptModelSelectionClient(bundle) {
@@ -208,9 +230,16 @@ function adaptModelSelectionClient(bundle) {
       const selectionState = 'const state=(0,react.useSyncExternalStore)(fn=>directory.subscribe(fn),()=>directory.getSnapshot());';
       const groups = 'orderModelProviders(state.groups)';
       const dependencies = '[state.groups,accountProviderName]';
-      if (start < 0 || end < 0 || ![sorter, selectionState, groups, dependencies].every(anchor => section.includes(anchor))) {
+      const component = 'function ModelSelect({locked,available,directory,';
+      const inject = 'return{available,directory:directory.store,';
+      const empty = '(0,react_jsx_runtime.jsx)(`div`,{className:ModelSelect_module_css_default.empty,role:`status`,children:t(choices.length===0?`empty.models`:`search.empty`)})';
+      const anchors = [sorter, selectionState, groups, dependencies, component, inject, empty];
+      if (start < 0 || end < 0 || !anchors.every(anchor => section.includes(anchor))) {
         throw new Error('DSH model selection client contract changed');
       }
+      const setup = `(${renderModelSetup.toString()})({h:react.createElement,css:ModelSelect_module_css_default,`
+        + 'Chevron:_deepseek_ai_dsh_client_ui_primitives_client.IconChevronRightOutlineRegular,'
+        + 'getSettings,t,resolveText,itemRef,close,triggerRef})';
       const defaultOrder = 'function defaultModelProviderOrder(groups){return groups.toSorted((left,right)=>(left.id===`deepseek-account`?0:left.id===`deepseek-official`?1:2)-(right.id===`deepseek-account`?0:right.id===`deepseek-official`?1:2))}';
       const customOrder = 'function orderModelProviders(groups){return globalThis.workPaiModelProviderOrder.sort(groups,group=>group.id,defaultModelProviderOrder(groups))}';
       return source.slice(0, start) + section
@@ -219,6 +248,9 @@ function adaptModelSelectionClient(bundle) {
           + 'const providerOrderSnapshot=(0,react.useSyncExternalStore)(providerOrder.subscribe,providerOrder.getSnapshot);')
         .replace(groups, 'providerOrder.sort(state.groups,group=>group.id,defaultModelProviderOrder(state.groups))')
         .replace(dependencies, '[state.groups,accountProviderName,providerOrderSnapshot]')
+        .replace(component, component + 'getSettings,')
+        .replace(inject, inject + 'getSettings:()=>ctx.slots.entriesOfSlot(`sidebar.settings`)[0]?.store?.create().actions,')
+        .replace(empty, () => `((choices.length===0&&${setup})||${empty})`)
         + source.slice(end);
   };
 }

@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Session, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
+import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
+import { createTestSession } from './test/session-fixture.mjs';
 import {
   enableProjectChat, isDirectProjectChat, isProjectChat, projectChatEvent, reconcileProjectChatActivity, rememberProjectModel,
 } from './project-chat.mjs';
 
 function fixture({ events = [], origin, archived = false, registered = true, defaultModel } = {}) {
   const id = 'session-test';
-  const session = Session.create(id, events, { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false,
+  const session = createTestSession(id, events, { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false,
     cwd: '/workspace', ...(origin && { origin, parentSession: 'session-parent' }) });
   const model = {
     current: () => session.snapshotEvents().findLast(event => event.type === 'model/selection')?.data ?? defaultModel,
@@ -40,6 +41,15 @@ test('a retired project marker cannot be promoted to the Claude conversation for
   assert.equal(isProjectChat(session), true);
   assert.equal(await enableProjectChat(ctx, workers, id), false);
   assert.equal(isDirectProjectChat(session), false);
+});
+
+test('a new worktree chat publishes its execution root once and retains the original project identity', async () => {
+  const { ctx, workers, id, session } = fixture();
+  await enableProjectChat(ctx, workers, id, '/branch');
+  await enableProjectChat(ctx, workers, id, '/branch');
+  assert.equal(session.header.cwd, '/workspace');
+  const moves = session.snapshotEvents().filter(event => event.type === 'workspace-root/change');
+  assert.deepEqual(moves.map(event => event.data.cwd), ['/branch']);
 });
 
 test('an inherited project model is saved at creation and existing project chats recover their own last model once', async () => {

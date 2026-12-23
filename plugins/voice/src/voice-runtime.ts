@@ -6,7 +6,7 @@ type VoiceCommandCallId = import('./voice-types.js').VoiceCommandCallId;
 type VoiceTaskMessageId = import('./voice-types.js').VoiceTaskMessageId;
 import type { CallActivity, VoiceInteractionMode, VoiceConversationItem, VoiceConversationMemory, VoiceAudioProfile, VoiceResponsePolicy, TaskCommand, TaskCommandCall, TaskCommandResult, VoiceTaskMessage, VoiceUtteranceStart, VoiceUtteranceEnd, VoiceTaskDelegated, VoiceTaskSessionBound, VoiceTaskStatus, VoiceAgentBindingState, VoiceTaskEventType, TaskObservation, VoiceProviderEvent, VoiceEvent, VoiceProviderSession, VoiceProvider, VoiceSessionInfo, Approval, VoiceDriver, WorkerVoiceTarget } from './voice-types.js';
 import type { Context } from '@deepseek-ai/cordis';
-import type { BusyVoiceInput, BusyVoiceReply } from './voice-types.js';
+import type { BusyVoiceInput, BusyVoiceReply, VoiceScreenCapture } from './voice-types.js';
 type SessionId = string;
 import { randomUUID } from "node:crypto";
 import { Service } from "@deepseek-ai/cordis";
@@ -84,7 +84,7 @@ class VoiceRuntime extends Service {
 	reconnectGraceMs: number;
 	driver: VoiceDriver | undefined;
 	private workerTarget?: { target: WorkerVoiceTarget; driver: VoiceDriver };
-	private openingCalls = 0;
+	private audioReservations = 0;
 	readonly readAloud: ProjectReadAloud;
 	constructor(ctx: Context, config: Config = {}) {
 		super(ctx, "screenVoice");
@@ -93,7 +93,7 @@ class VoiceRuntime extends Service {
 		this.reconnectGraceMs = config.reconnectGraceMs ?? 6e4;
 		this.readAloud = new ProjectReadAloud(() => readBailianApiKey(ctx), sessionId => {
 			const call = [...this.sessions.values()].find((live: LiveSession) => live.attached);
-			if (!call) return this.openingCalls ? null : undefined;
+			if (!call) return this.audioReservations ? null : undefined;
 			if (call.info.agentSessionId !== sessionId || !call.provider.beginReadAloud) return null;
 			return {
 				begin: id => call.attached && call.speakerEnabled ? call.provider.beginReadAloud?.(id) : undefined,
@@ -147,6 +147,19 @@ class VoiceRuntime extends Service {
 			if (this.memory.source === source) this.memory.source = void 0;
 		};
 	}
+	/** Keep standalone TTS out of the gap between providers and out of desktop control. */
+	reserveAudio(): () => void {
+		this.audioReservations++;
+		this.readAloud.stopStandalone();
+		return () => { this.audioReservations--; };
+	}
+	/** A desktop microphone has no conversation, driver, worker or read-aloud target. */
+	openTranscription(agentSessionId: SessionId, signal: AbortSignal, emit: (event: VoiceProviderEvent) => void) {
+		signal.throwIfAborted();
+		return this.resolveProvider().connect({
+			voiceSessionId: VoiceSessionId(randomUUID()), agentSessionId, signal, emit, transcriptionOnly: true,
+		});
+	}
 	/**
 	* Open or reattach a voice transport for an Agent session.
 	* @param agentSessionId - durable Agent identity.
@@ -154,12 +167,11 @@ class VoiceRuntime extends Service {
 	* @returns connected session metadata.
 	*/
 	async open(agentSessionId: SessionId, signal?: AbortSignal, router?: WorkerVoiceTarget['submit']): Promise<VoiceSessionInfo> {
-		this.openingCalls++;
-		this.readAloud.stopStandalone();
+		const release = this.reserveAudio();
 		try {
 			return await this.openCall(agentSessionId, signal, router);
 		} finally {
-			this.openingCalls--;
+			release();
 		}
 	}
 	private async openCall(agentSessionId: SessionId, signal?: AbortSignal, router?: WorkerVoiceTarget['submit']): Promise<VoiceSessionInfo> {
@@ -246,7 +258,8 @@ class VoiceRuntime extends Service {
 	* @param audio - PCM bytes.
 	*/
 	appendAudio(id: VoiceSessionId, audio: Uint8Array): void {
-		this.requireAttachedSession(id).provider.appendAudio(audio);
+		const live = this.requireAttachedSession(id);
+		live.provider.appendAudio(audio);
 	}
 	/** Begin a manually committed push-to-talk utterance. */
 	beginManualUtterance(id: VoiceSessionId): void {
@@ -362,13 +375,13 @@ class VoiceRuntime extends Service {
 	isSpeakerEnabled(id: VoiceSessionId): boolean {
 		return this.requireAttachedSession(id).speakerEnabled;
 	}
-	setScreenSharing(id: VoiceSessionId, enabled: boolean): void {
+	setScreenSharing(id: VoiceSessionId, enabled: boolean, capture?: VoiceScreenCapture): void {
 		const live = this.requireAttachedSession(id);
 		if (live.info.worker && (live.router || !this.workerTarget?.target.allowsScreenSharing?.(live.info.agentSessionId))) return;
 		live.provider.setScreenSharing?.(enabled);
-		if (enabled) live.screenSharing ??= new AbortController();
+		if (enabled) live.screenSharing ??= { lifetime: new AbortController(), capture };
 		else {
-			live.screenSharing?.abort();
+			live.screenSharing?.lifetime.abort();
 			delete live.screenSharing;
 		}
 		this.publish(live, { type: 'screen-sharing.updated', enabled });
@@ -377,7 +390,11 @@ class VoiceRuntime extends Service {
 		return this.screenSharingSignal(id) !== undefined;
 	}
 	screenSharingSignal(id: VoiceSessionId): AbortSignal | undefined {
-		return this.requireSession(id).screenSharing?.signal;
+		return this.requireSession(id).screenSharing?.lifetime.signal;
+	}
+	captureSharedScreen(id: VoiceSessionId): Promise<Uint8Array> | undefined {
+		const sharing = this.requireSession(id).screenSharing;
+		return sharing?.capture?.(sharing.lifetime.signal);
 	}
 	/** Retain display-only progress while detached so a reconnect receives its latest state. */
 	reportCallActivity(id: VoiceSessionId, activity: CallActivity): void {
@@ -506,7 +523,7 @@ class VoiceRuntime extends Service {
 			}
 		}
 		if (!this.sessions.delete(id)) return;
-		live.screenSharing?.abort();
+		live.screenSharing?.lifetime.abort();
 		if (live.detachTimer !== void 0) clearTimeout(live.detachTimer);
 		for (const entry of live.pendingSpoken.values()) clearTimeout(entry.timeout);
 		live.pendingSpoken.clear();
@@ -590,7 +607,8 @@ class VoiceRuntime extends Service {
 				this.publish(live, { type: "error", message: "等待提交的语音消息过多，请稍候重试。" });
 				return;
 			}
-			live.commands.set(call.id, { fingerprint });
+			const record: CommandRecord = { fingerprint };
+			live.commands.set(call.id, record);
 			this.publish(live, {
 				type: "task.command",
 				call
@@ -669,7 +687,7 @@ interface LiveSession {
   readonly commands: Map<VoiceCommandCallId, CommandRecord>
   attached: boolean
   speakerEnabled: boolean
-	screenSharing?: AbortController
+	screenSharing?: { lifetime: AbortController; capture?: VoiceScreenCapture }
   activity?: CallActivity
   result?: TaskObservation
   spokenResult?: string

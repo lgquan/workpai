@@ -2,6 +2,9 @@ type SessionId = string;
 
 export type VoiceSessionId = string
 
+/** A single PNG for the current, revocable sharing period. */
+export type VoiceScreenCapture = (signal: AbortSignal) => Promise<Uint8Array>
+
 export type VoiceTaskId = string
 
 export type VoiceUtteranceId = string
@@ -194,7 +197,55 @@ export type VoiceProviderEvent =
   | { readonly type: 'error'; readonly message: string; readonly recoverable?: true }
   | { readonly type: 'closed'; readonly reason?: string }
 
-export type VoiceEvent = VoiceProviderEvent | { type: 'call.activity'; activity: CallActivity } | { type: 'speaker.updated'; enabled: boolean } | { type: 'screen-sharing.updated'; enabled: boolean } | { type: 'speech.turn.started'; enabled: boolean } | { type: 'approval.required'; approval: Approval } | { type: 'approval.resolved'; approvalId: string; outcome?: string } | { type: 'response.interrupt.requested'; source: 'frontend' } | { readonly type: 'task.observation'; readonly observation: TaskObservation }
+export type OperationMode = 'hold' | 'continuous'
+export type DesktopPointer = {
+  type: 'desktop.pointer'
+  kind: 'target' | 'move' | 'click' | 'scroll' | 'clear'
+  x?: number
+  y?: number
+  landing?: { x: number; y: number }
+} | {
+  type: 'desktop.pointer'
+  kind: 'annotation'
+  shape: 'point' | 'circle' | 'box' | 'label'
+  x: number
+  y: number
+  width: number
+  height: number
+  label: string
+} | {
+  type: 'desktop.pointer'
+  kind: 'annotation'
+  shape: 'clear'
+}
+export interface DesktopControlState {
+  mode: 'desktop' | 'paused' | 'disconnected'
+  activity?: 'thinking' | 'yielding' | 'interacting' | 'waiting'
+  waitUntil?: number
+  pending?: number
+  transcriptionUnavailable?: true
+  needsCorrection?: true
+  openingAudio?: number
+}
+export type OperationState = {
+  type: 'operation.state'
+  active: boolean
+  mode: OperationMode
+  message: string
+  target?: string
+  stopped?: boolean
+  desktop?: DesktopControlState
+}
+export type VoiceEvent = VoiceProviderEvent | OperationState | DesktopPointer
+  | { type: 'call.availability'; desktopOnly: boolean; message?: string }
+  | { type: 'call.activity'; activity: CallActivity }
+  | { type: 'speaker.updated'; enabled: boolean }
+  | { type: 'screen-sharing.updated'; enabled: boolean }
+  | { type: 'speech.turn.started'; enabled: boolean }
+  | { type: 'approval.required'; approval: Approval }
+  | { type: 'approval.resolved'; approvalId: string; outcome?: string }
+  | { type: 'response.interrupt.requested'; source: 'frontend' }
+  | { readonly type: 'task.observation'; readonly observation: TaskObservation }
 
 export interface VoiceProviderSession {
   readonly audio: VoiceAudioProfile
@@ -202,8 +253,10 @@ export interface VoiceProviderSession {
   /** Begin a manually committed push-to-talk utterance. */
   beginManualUtterance(): void
   appendAudio(audio: Uint8Array): void
+  /** Drain detection for audio already received, without finishing a live utterance. */
+  drainAudio?(): Promise<void>
   submitText?(text: string): void
-  commitAudio(): void
+  commitAudio(onEmpty?: () => void): void
   finishAudio?(): void
   resolveContinuation?(utteranceId: VoiceUtteranceId, withdrawn: boolean): void
   detachAudio?(): void
@@ -233,6 +286,7 @@ export interface VoiceProvider {
     readonly voiceSessionId: VoiceSessionId
     readonly agentSessionId: SessionId
     readonly worker?: true
+    readonly transcriptionOnly?: true
     readonly projectBusyRouting?: true
     readonly signal?: AbortSignal
     readonly memory?: VoiceConversationMemory

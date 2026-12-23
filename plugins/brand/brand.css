@@ -95,19 +95,134 @@ body[data-ds-dark-theme] .workpai-home-tagline {
 }
 
 .workpai-home-logo {
+  /* Centers in the 536 × 144 lockups: transparent ink in light mode,
+     the circular backing in dark mode. The hit target and halo scale together. */
+  --logo-width: clamp(191px, 23.4vw, 251px);
+  --otter-x: 63.5;
+  --otter-y: 58;
   position: relative;
-  width: clamp(191px, 23.4vw, 251px);
+  width: var(--logo-width);
 
-  /* Both 536 × 144 lockups center the otter at (66, 70) in image coordinates. */
   & .workpai-brand-action {
     position: absolute;
-    left: 0;
-    top: calc(4 / 144 * 100%);
+    left: calc((var(--otter-x) - 66) / 536 * 100%);
+    top: calc((var(--otter-y) - 66) / 144 * 100%);
     width: calc(132 / 536 * 100%);
     aspect-ratio: 1;
     border-radius: 50%;
     corner-shape: round;
   }
+}
+
+body[data-ds-dark-theme] .workpai-home-logo {
+  --otter-x: 66;
+  --otter-y: 70;
+}
+
+.workpai-marina-hint {
+  --hint-bg: light-dark(#fffffff2, #2c2d2f);
+  --hint-edge: light-dark(#151e261c, #ffffff24);
+  position: absolute;
+  bottom: calc(100% + 22px);
+  left: 50%;
+  transform: translateX(-50%);
+  box-sizing: border-box;
+  width: max-content;
+  max-width: 310px;
+  padding: 13px 17px;
+  border-radius: 17px;
+  corner-shape: round;
+  background: var(--hint-bg);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 0 0 1px var(--hint-edge), 0 7px 26px light-dark(#13292113, #0000002e), 0 2px 5px #13292108;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 20px;
+
+  &::after {
+    content: '';
+    position: absolute;
+    bottom: -7px;
+    left: calc(50% + (var(--otter-x) - 268) / 536 * var(--logo-width));
+    transform: translateX(-50%) rotate(45deg);
+    width: 12px;
+    height: 12px;
+    background: var(--hint-bg);
+    border: solid var(--hint-edge);
+    border-width: 0 1px 1px 0;
+    border-bottom-right-radius: 3px;
+    corner-shape: round;
+  }
+
+  & strong {
+    display: block;
+    padding-right: 20px;
+    margin-bottom: 4px;
+    color: var(--dsw-alias-label-primary);
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 21px;
+  }
+
+  & button {
+    position: absolute;
+    top: 10px;
+    right: 8px;
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    background: transparent;
+    border: 0;
+    border-radius: 50%;
+    color: inherit;
+    cursor: pointer;
+    &:hover { background: var(--dsw-alias-interactive-bg-hover); }
+  }
+}
+
+.workpai-hint-drawer { display: none; }
+[data-sidebar-drawer] .workpai-hint-wide { display: none; }
+[data-sidebar-drawer] .workpai-hint-drawer { display: inline; }
+body:has([data-shortcut-modal='settings']) .workpai-marina-hint { display: none; }
+
+body:not(:has([data-shortcut-modal='settings'])):has(.workpai-marina-hint) {
+  /* Keep the normal logo position until the tip needs room in a short window. */
+  & .workpai-home {
+    grid-template-rows: minmax(90px, 1fr) auto minmax(0, 1fr);
+    & .workpai-home-heading { grid-row: 2; }
+    @media (height <= 600px) {
+      padding-block: 14px;
+      & :is(.wp-heat-status, .wp-heat) { margin-top: 18px; }
+    }
+  }
+
+  & .hHd-Xa_brand:has(.workpai-brand-mark) { overflow: visible; }
+  & .workpai-brand-action:has(.workpai-brand-mark),
+  & .hHd-Xa_railMark:has(.workpai-brand-mark) {
+    position: relative;
+    --halo-inset: -3px;
+  }
+
+  & .workpai-home-logo .workpai-brand-action::after,
+  & .workpai-brand-action:has(.workpai-brand-mark)::after,
+  & .hHd-Xa_railMark:has(.workpai-brand-mark)::after {
+    content: '';
+    position: absolute;
+    inset: var(--halo-inset, 0);
+    pointer-events: none;
+    border-radius: 50%;
+    corner-shape: round;
+    box-shadow: 0 0 0 1.5px light-dark(#16956e60, #51cead80), 0 0 0 5px light-dark(#16956e12, #51cead1a);
+    @media (prefers-reduced-motion: no-preference) {
+      animation: workpai-marina-pulse 2.6s ease-in-out 3;
+    }
+  }
+}
+
+@keyframes workpai-marina-pulse {
+  50% { opacity: .6; }
 }
 
 .workpai-home-heading h1 {
@@ -142,7 +257,7 @@ body[data-ds-dark-theme] .workpai-home-heading h1 {
   display: none;
 }
 
-/* Pinned DSH 0.2.2-rc.5 sidebar boxes. The frame still owns width and the narrow drawer. */
+/* DSH sidebar boxes. The frame still owns width and the narrow drawer. */
 html:not([data-platform='darwin'], [data-windows-titlebar]) [data-slot='sidebar']:not([data-sidebar-drawer] *) > .hHd-Xa_root:has([data-sidebar-scrollport]) {
   --workpai-sidebar-header-height: 60px;
   display: grid;
@@ -196,6 +311,14 @@ html:not([data-platform='darwin'], [data-windows-titlebar]) [data-slot='sidebar'
     border: 0;
     width: 36px;
     margin-inline: auto;
+  }
+
+  /* Use DSH's compact badge placement even when the conversation list is open. */
+  & .hHd-Xa_panelTrailing {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    min-width: 0;
   }
 
   & .hHd-Xa_panelRow,
@@ -288,6 +411,9 @@ html[data-workpai-titlebar] {
 
 [data-workpai-titlebar] .pI_x6G_frame[data-sidebar-drawer] > .pI_x6G_sidebarCol {
   inset-block-start: var(--workpai-titlebar-height);
+
+  /* Center the 28px mark on the drawer's 16px navigation icons. */
+  & .hHd-Xa_logoRow { padding-inline-start: 6px; }
 }
 
 [data-workpai-titlebar] .pI_x6G_frame:not([data-sidebar-drawer], [data-sidebar-collapsed]) [data-sidebar-toggle],

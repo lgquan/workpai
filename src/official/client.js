@@ -234,7 +234,7 @@
     globalThis.__DSH_FILE_UPLOAD__ = { fetch: fetchLocal };
     globalThis.__DSH_DIRECTORY_PICKER__ = { pick: async () => await desktop.pickWorkspace() ?? null };
     globalThis.screenVoiceDesktop = {
-      open: sessionId => desktop.openVoice(sessionId),
+      open: sessionId => desktop.openVoice(sessionId, window.workPaiMarinaOrigin?.(sessionId)),
       openSocket: sessionId => new DesktopVoiceSocket(sessionId),
       readAloud: (sessionId, signal) => openStream('screen-voice/read-aloud', { sessionId }, signal),
       readMessage: (sessionId, messageId, signal) => openStream('screen-voice/read-message', { sessionId, messageId }, signal),

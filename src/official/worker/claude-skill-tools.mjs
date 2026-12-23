@@ -56,7 +56,7 @@ export function createSkillAuthorServer({ skillManager, projectSkills, reviewPla
 }
 
 export function createNativeSkillTools({ nativeSkills, diagnoseWindows, resolveNativeSkill, reviewPlan, runSignal, fileApprovalTimeoutSeconds }) {
-  const usingOffice = nativeSkills.some(skill => isOfficeSkill(skill.name));
+  const usingOffice = nativeSkills.some(isOfficeSkill);
   const resourceSkills = new Map(nativeSkills.filter(skill => skill.name !== windowsDiagnosisSkill && skill.resourceBase?.kind === 'directory')
     .map(skill => [skill.name, skill]));
   const resourceInput = input => {
@@ -81,7 +81,7 @@ export function createNativeSkillTools({ nativeSkills, diagnoseWindows, resolveN
             try {
               const skill = await resolveNativeSkill?.(name, signal, { model: true });
               signal.throwIfAborted();
-              if (!skill) throw new Error('此 Office 技能不可用。');
+              if (!skill || !isOfficeSkill(skill)) throw new Error('此 Office 技能不可用。');
               if (skill.resourceBase?.kind === 'directory') resourceSkills.set(name, skill);
               return { content: [{ type: 'text', text: nativeSkillInstructions(skill, python) }] };
             } catch (error) { return { isError: true, content: [{ type: 'text', text: error.message }] }; }

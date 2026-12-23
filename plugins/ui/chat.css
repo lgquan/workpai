@@ -713,12 +713,6 @@ body:not([data-ds-dark-theme]) [data-workpai-direct-chat] .workpai-worker-intera
 
 .workpai-worker-summary { grid-template-columns: minmax(0, 1fr); }
 
-.workpai-worker-summary > [data-slot='workpai.worker.changed-files'],
-.workpai-worker-summary > [data-slot='workpai.worker.changed-files'] :is([data-changed-files], :has(> [data-presented-files-row])) {
-  justify-self: stretch;
-  min-width: 0;
-}
-
 .workpai-worker-summary > .workpai-chat-bubble[tabindex='-1']:focus { outline: none; }
 
 .workpai-delivery-task,

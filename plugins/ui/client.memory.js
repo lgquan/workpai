@@ -571,7 +571,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const controller = new AbortController();
         const catalogRequest = Promise.resolve()
-          .then(() => ctx.remote.session.modelCatalog())
+          .then(() => ctx.remote.models.catalog())
           .catch(() => null);
         void Promise.all([requestSettings('read'), catalogRequest]).then(([result, catalogResult]) => {
           if (controller.signal.aborted) return;

@@ -4,8 +4,7 @@
  * ffmpeg 直接写临时文件（不经过管道 stdout）：避免管道背压，也避免受限
  * 环境下 spawn 管道被拒。抓完即读回并清理。
  *
- * 悬浮窗通过 SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) 让自己从
- * 屏幕采集里消失，所以这里抓到的画面天然不含悬浮窗。
+ * 浮窗是否出现在截图中由窗口宿主决定。Windows 开发版允许捕获浮窗，方便远程测试。
  */
 
 import { spawn } from 'node:child_process';

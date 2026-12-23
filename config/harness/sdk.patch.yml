@@ -15,10 +15,14 @@
 - id: tool-plugin-manager
   disabled: true
 
+- id: action-cards
+  config:
+    enabled: false
+
 - id: tool-schedule
   disabled: true
 
-- id: tool-office
+- id: tool-document
   disabled: true
 
 - id: skill-office

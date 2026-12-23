@@ -29,11 +29,12 @@ const appPackageUrl = process.env.WORKPAI_INSTALL_PACKAGE_URL;
 const officeRuntimeSource = process.env.DSH_PRIMARY_RUNTIME;
 const upstream = thin && !appPackageUrl;
 const cache = join(process.env.LOCALAPPDATA || homedir(), 'workpai', 'build-cache');
-const nodeRelease = 'node-v24.16.0-win-x64';
-const nodeArchiveHash = 'edaca9bd58ec8e92037dac4e877d52f6b8f430b81c18b57e264b4e2fb111cd56';
-const harnessRevision = '9c2670d3bce5275e0d1610272958121af87787bb';
-const noticesUrl = `https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/${harnessRevision}/THIRD_PARTY_NOTICES.md`;
-const noticesHash = '4bd8832885ca31daf3e480fb950b9e849446438c0089b05fab67d6c2673fa2ef';
+const nodeVersion = 'v24.22.3';
+const nodeRelease = `node-${nodeVersion}-win-x64`;
+const nodeArchiveHash = 'e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f';
+const harnessRevision = '22a53e17f6b4c38096bfa655da76c46f2f9887b3';
+const noticesUrl = `https://api.github.com/repos/deepseek-ai/deepseek-harness/contents/THIRD_PARTY_NOTICES.md?ref=${harnessRevision}`;
+const noticesHash = 'bfec7ef19267a374b551bdc66cdc8797d3eb8f887a1d75b91c4887657d55ed50';
 const runtimeFiles = [
   'scripts/installer/licenses/GPL-3.0-LICENSE.txt', 'scripts/installer/licenses/LGPL-3.0-LICENSE.txt',
   'package.json', 'package-lock.json', 'LICENSE', 'TRADEMARKS.md', 'THIRD_PARTY_NOTICES.md',
@@ -47,17 +48,17 @@ function run(command, args, cwd, env = process.env) {
   if (result.status !== 0) throw new Error(`${basename(command)} exited with code ${result.status}`);
 }
 
-async function download(url) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
+async function download(url, headers) {
+  const response = await fetch(url, { headers, signal: AbortSignal.timeout(120_000) });
   if (!response.ok) throw new Error(`HTTP ${response.status}: ${url}`);
   return Buffer.from(await response.arrayBuffer());
 }
 
-async function verifiedDownload(file, url, sha256) {
+async function verifiedDownload(file, url, sha256, headers) {
   const cached = await readFile(file).catch(error => {
     if (error.code !== 'ENOENT') throw error;
   });
-  const bytes = cached ?? await download(url);
+  const bytes = cached ?? await download(url, headers);
   if (createHash('sha256').update(bytes).digest('hex') !== sha256) {
     throw new Error(`The downloaded resource failed SHA-256 verification: ${file}`);
   }
@@ -67,7 +68,7 @@ async function verifiedDownload(file, url, sha256) {
 
 async function stageNode(directory, temporary) {
   const archive = join(cache, `${nodeRelease}.zip`);
-  await verifiedDownload(archive, `https://nodejs.org/dist/v24.16.0/${nodeRelease}.zip`, nodeArchiveHash);
+  await verifiedDownload(archive, `https://nodejs.org/dist/${nodeVersion}/${nodeRelease}.zip`, nodeArchiveHash);
   run('tar.exe', ['-xf', archive, '-C', temporary, `${nodeRelease}/node.exe`, `${nodeRelease}/LICENSE`], root);
   await rename(join(temporary, nodeRelease), directory);
 }
@@ -115,7 +116,8 @@ async function stageApp(directory) {
   // These fixed paths belong to npm ci's disposable staging directory.
   for (const path of ['linux', 'darwin', 'win32/arm64']) await rm(join(onnx, path), { recursive: true, force: true });
   await pruneDevelopmentFiles(modules);
-  const notices = await verifiedDownload(join(cache, `DeepSeek-Harness-${harnessRevision}-THIRD_PARTY_NOTICES.md`), noticesUrl, noticesHash);
+  const notices = await verifiedDownload(join(cache, `DeepSeek-Harness-${harnessRevision}-THIRD_PARTY_NOTICES.md`),
+    noticesUrl, noticesHash, { Accept: 'application/vnd.github.raw+json' });
   await writeFile(join(directory, 'DeepSeek-Harness-THIRD_PARTY_NOTICES.md'), notices);
 }
 
@@ -184,7 +186,7 @@ async function stageUpstreamPackages(directory, packages, temporary) {
       url: `https://npmmirror.com/mirrors/electron/v${electronVersion}/${electronArchive}`,
       destination: '', requiredFile: 'electron.exe', renameTo: `${productName}.exe` },
     { name: 'Node.js', file: 'node.zip', hash: nodeArchiveHash, algorithm: 'SHA2-256',
-      url: `https://npmmirror.com/mirrors/node/v24.16.0/${nodeRelease}.zip`, destination: 'resources/node',
+      url: `https://npmmirror.com/mirrors/node/${nodeVersion}/${nodeRelease}.zip`, destination: 'resources/node',
       strip: 1, entries: [`${nodeRelease}/node.exe`, `${nodeRelease}/LICENSE`], requiredFile: 'node.exe' },
   ];
   for (const [name, packageName, subtree, requiredFile] of [

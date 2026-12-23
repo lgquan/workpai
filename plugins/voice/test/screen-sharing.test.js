@@ -133,4 +133,17 @@ test('the voice socket orders screen sharing changes and discards a revoked capt
   assert.deepEqual(hostRequests[2].content, [{ type: 'text', text: '截取中的提问' }]);
   assert.deepEqual(providerChanges, [true, false, true, false, true]);
   assert.equal(captures.length, 2);
+
+  // A native host can supply its own single-frame capture for this call.
+  const { voiceSessionId } = JSON.parse(ready);
+  voice.setScreenSharing(voiceSessionId, false);
+  const nativeCapture = t.mock.fn(async () => PNG);
+  voice.setScreenSharing(voiceSessionId, true, nativeCapture);
+  const nativeReply = once(completions, 'result', { signal: AbortSignal.timeout(1_000) });
+  socket.send(pcm);
+  assert.equal((await nativeReply)[0].kind, 'accepted');
+  assert.equal(nativeCapture.mock.callCount(), 1);
+  assert.equal(captures.length, 2, 'native sharing bypasses FFmpeg');
+  assert.deepEqual(hostRequests[3].content[0], { type: 'text', text: '语音提问' });
+  assert.equal(hostRequests[3].content[1].data, PNG.toString('base64'));
 });

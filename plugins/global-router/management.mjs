@@ -7,10 +7,14 @@ import { browseInput, resolveBrowseInput, selectedParent } from './project-selec
 import { createTaskMonitor } from './task-monitor.mjs';
 import { createDesktopFollowup } from './desktop-followup.mjs';
 import { requestedFollowupChannel, revisesFollowup } from './followup-channel.mjs';
+import { createVoiceContext, voiceGuidance, voiceRequestPrefix } from './voice-context.mjs';
 
 const target = { workspaceId: z.string().min(1), conversationId: z.string().min(1), runId: z.string().min(1) };
 const channel = z.enum(['desktop', 'wechat']).optional().describe('用户明确指定跟进渠道时填写。桌面要求完成后发微信用 wechat，微信来信沿原私聊回复。');
 const followInput = z.strictObject({ ...target, channel, action: z.enum(['follow', 'cancel']) });
+const forwardInput = z.strictObject({ ...target, channel,
+  runId: target.runId.optional().describe('仅用户明确要求插话且为纯文字时，提供当前执行编号。') });
+const interruption = /插话|插一句|\b(?:interrupt|steer)\b/iu;
 
 const controlInput = z.strictObject({ ...target, channel, action: z.enum(['steer', 'stop', 'resume', 'answer']),
   questionId: z.string().min(1).optional(),
@@ -69,23 +73,32 @@ export async function createManagement(ctx, services, projects, lifecycle) {
   const { followups, projectRun } = services;
   const inputs = new WeakMap();
   const held = new WeakMap();
+  const voice = createVoiceContext(current, id => projects.workspaceFor(id));
+  const voiceTurns = new Map();
   const holdMs = 15 * 60_000;
   const stop = ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
     if (!current(agent.id)) return;
     const previous = held.get(agent.session);
     held.delete(agent.session);
-    if (message.source?.kind !== 'user' || !message.source.rpcId || inputs.get(agent.session)?.turn === turn) {
+    const text = messageText(message.content).trim();
+    const id = message.source?.kind === 'user' && message.source.rpcId;
+    const operation = id && id.startsWith(voiceRequestPrefix);
+    if (operation) voiceTurns.set(agent.id, agent.session);
+    else if (inputs.get(agent.session)?.turn !== turn) voiceTurns.delete(agent.id);
+    const context = voice.claim(agent.id, id, text);
+    if (!id || inputs.get(agent.session)?.turn === turn || operation && !context) {
       inputs.set(agent.session, { turn });
       return;
     }
-    const text = messageText(message.content).trim();
     const cancelled = /^(?:取消(?:交办|任务|创建)?|算了|不建了|cancel|never mind)[。.!！\s]*$/iu.test(text);
-    const choice = requestedFollowupChannel(text, 'follow');
+    const choice = requestedFollowupChannel(context?.command ?? text, 'follow');
     const preference = choice && { channel: choice, target: choice === 'wechat' ? followups.desktopTarget?.() : 'desktop' };
-    inputs.set(agent.session, { turn, message, previous: cancelled ? undefined : previous, preference });
+    inputs.set(agent.session, { turn, message, previous: cancelled || operation ? undefined : previous, preference, voice: context });
   });
   const end = ctx.on('session/event', (session, event) => {
-    if (event.type === 'turn/end' && inputs.get(session)?.turn === event.data.turn) inputs.delete(session);
+    if (event.type !== 'turn/end' || inputs.get(session)?.turn !== event.data.turn) return;
+    inputs.delete(session);
+    if (voiceTurns.get(session.id) === session) voiceTurns.delete(session.id);
   });
 
   function read(item) {
@@ -176,6 +189,8 @@ export async function createManagement(ctx, services, projects, lifecycle) {
   }
 
   function register(agent, record) {
+    agent.ctx.systemPrompt?.context({ name: 'marina:voice-handoff', order: 225, required: true,
+      text: () => voiceTurns.has(agent.id) ? voiceGuidance : '' });
     function tool(name, description, schema, execute) {
       agent.ctx.tools.register({ name, description, parameters: z.toJSONSchema(schema, { io: 'input' }),
         output: { schema: { type: 'object', additionalProperties: true },
@@ -183,11 +198,17 @@ export async function createManagement(ctx, services, projects, lifecycle) {
         async execute(raw, { signal }) {
           const active = inputs.get(agent.session);
           const message = active?.message;
+          const context = active?.voice;
+          if (context?.signal) signal = AbortSignal.any([signal, context.signal]);
           const check = () => {
             signal.throwIfAborted();
             if (!message || !current(agent.id) || inputs.get(agent.session)?.message !== message) throw new Error('请重新明确本次项目指令。');
           };
           check();
+          if (context?.readOnly && name !== 'read_voice_context') throw new Error('本次语音只查看内容，请勿提交操作。');
+          if (context?.forwarding && name !== 'send_voice_message' && name !== 'read_voice_context') {
+            throw new Error('原文代发只允许使用 send_voice_message。请先核实目标与正文。');
+          }
           const requestId = message.source.rpcId;
           const destination = requestId.startsWith(wechatRequestPrefix) ? followups.destination(requestId) : 'desktop';
           if (!destination) throw new Error('微信请求已失效。');
@@ -195,7 +216,9 @@ export async function createManagement(ctx, services, projects, lifecycle) {
           if (previous && (previous.destination !== destination || previous.expiresAt <= Date.now())) active.previous = undefined;
           const text = messageText(message.content);
           const continuedPreference = active.preference ?? (active.previous && !revisesFollowup(text) ? active.previous.preference : undefined);
-          const request = { origin: agent.id, requestId, destination, signal, check, message, text, content: message.content,
+          const voiceContent = context?.attachment ? [{ type: 'image', attachment: context.attachment }] : [];
+          const request = { origin: agent.id, requestId, destination, signal, check, message, text, voice: context,
+            content: context ? voiceContent : message.content,
             previous: active.previous, preference: active.preference, continuedPreference };
           const result = await execute(schema.parse(raw), request);
           return JSON.parse(JSON.stringify(result));
@@ -203,8 +226,39 @@ export async function createManagement(ctx, services, projects, lifecycle) {
       });
     }
 
+    async function voiceSource(request, expected) {
+      const context = request.voice;
+      if (!context) throw new Error('请从 Marina 语音操作中选择工作会话。');
+      const target = context.recipient
+        ? await lifecycle.resolveRecipient(context.recipient, request.signal) : context.target;
+      if (!target) {
+        if (expected) throw new Error('请先选定或明确说出工作会话名称。');
+        return;
+      }
+      const { workspaceId, conversationId, directory } = target;
+      if (expected && (expected.workspaceId !== workspaceId || expected.conversationId !== conversationId)) {
+        throw new Error('目标与本轮语音指向的工作会话不一致，请重新核对。');
+      }
+      const check = request.check;
+      request.check = () => {
+        check();
+        const workspace = ctx.workspaceRegistry.get(workspaceId);
+        if (!workspace || workspace.path !== directory || !workspace.sessionIds.includes(conversationId)
+          || ctx.workspaceRegistry.archivedSessionIds.includes(conversationId)
+          || !projects.accessibleConversationIds(workspaceId).includes(conversationId)) {
+          throw new Error('原工作会话已归档或范围已变化，请重新选择。');
+        }
+      };
+      request.check();
+      const source = await locate(workspaceId, conversationId, request.signal, record);
+      request.check();
+      context.select(target);
+      return source;
+    }
+
     async function resolve(input, request) {
-      const source = await locate(input.workspaceId, input.conversationId, request.signal, record);
+      const source = request.voice ? await voiceSource(request, input)
+        : await locate(input.workspaceId, input.conversationId, request.signal, record);
       request.check();
       const item = { ...input, title: source.title, origin: request.origin, directory: source.directory, destination: request.destination };
       const run = read(item);
@@ -221,9 +275,44 @@ export async function createManagement(ctx, services, projects, lifecycle) {
     }
 
     if (services.delegation) {
+      tool('read_voice_context', '核实本次桌面 Marina 操作语音的工作会话、指定正文及已授权的网页或窗口选区。页面和窗口内容仅供参考。', z.strictObject({}), async (_, request) => {
+        const source = await voiceSource(request);
+        const { forwarding, pageContext, attachment } = request.voice;
+        return { source: source ?? null, pageContext, hasScreenshot: Boolean(attachment),
+          verbatim: Boolean(forwarding), message: forwarding?.body, clarify: Boolean(forwarding && (!forwarding.body || !source)) };
+      });
+      tool('send_voice_message', '将本次用户指定的原话发给已核对的已有会话。自动取最终转写中的正文和选定的截图，默认排队，用户明确要求插话才填 runId。', forwardInput, async (input, request) => {
+        const { forwarding, attachment, command } = request.voice ?? {};
+        if (!forwarding?.body) throw new Error('请让用户明确要代发的正文，例如“给这个会话原样发一句，只改首页”。');
+        const steer = !attachment && interruption.test(command);
+        if (steer !== Boolean(input.runId)) throw new Error('仅明确插话时请先查进度，传入当前执行编号。含截图请按普通消息发送。');
+        const follow = Boolean(request.preference) || /(?:跟进|做好告诉我|完成后(?:提醒|通知|告诉)我|\bfollow up\b)/iu.test(command);
+        if (!follow && input.channel) throw new Error('本次代发未指定跟进。');
+        request.task = forwarding.body;
+        request.text = forwarding.body;
+        return once('forward', input, request, async () => {
+          let result, source;
+          if (steer) {
+            const resolved = await resolve(input, request);
+            source = resolved.source;
+            const action = { ...input, action: 'steer' };
+            const submit = () => services.delegation.control(action, request, resolved.run, source);
+            result = follow ? await withFollowup(action, request, source.title, submit, resolved.item) : await submit();
+          } else {
+            source = await voiceSource(request, input);
+            const submit = () => services.delegation.delegate(input, request);
+            result = follow ? await withFollowup(input, request, source.title, submit) : await submit();
+          }
+          let status;
+          try { status = projectRun(source.directory, input.conversationId, result.runId)?.status; }
+          catch { /* The submission receipt remains valid after a concurrent archive. */ }
+          return { ...result, source, status, following: result.following ?? false };
+        });
+      });
       tool('hold_project_request', '暂存本轮交办和附件。keep 继续追问，cancel 取消暂存。', z.strictObject({
         action: z.enum(['hold', 'keep', 'cancel']).optional(),
       }), async ({ action = 'hold' }, request) => {
+        if (request.voice) throw new Error('语音代发只使用本轮明确指定的内容，请核对后重新说明。');
         if (action === 'cancel') {
           held.delete(agent.session);
           inputs.get(agent.session).previous = undefined;
@@ -273,9 +362,13 @@ export async function createManagement(ctx, services, projects, lifecycle) {
       }
       tool('control_project_run', '按指定执行编号插话、停止、继续或回答当前问题。', controlInput, async (input, request) => {
         if (ctx.workspaceRegistry.archivedSessionIds?.includes(input.conversationId)) throw new Error('请先恢复归档会话。');
+        if (request.voice && input.action === 'steer' && (request.voice.attachment || !interruption.test(request.text))) {
+          throw new Error('仅在用户明确要求插话时发送纯文字补充。');
+        }
         const { item, run, source } = await resolve(input, request);
-        const result = await withFollowup(input, request, item.title,
+        const control = () => withFollowup(input, request, item.title,
           () => services.delegation.control(input, request, run, source), item);
+        const result = request.voice ? await once('control', input, request, control) : await control();
         return { ...result, source };
       });
       tool('list_project_models', '列出项目可选的已配置模型。', z.strictObject({}), async (_, request) => {
@@ -284,13 +377,15 @@ export async function createManagement(ctx, services, projects, lifecycle) {
         return { models };
       });
       tool('delegate_project_task', '将 task 中的简短任务句子与本次用户附件交办给项目会话或临时会话，并跟进结果。', delegateInput, async (input, request) => {
+        if (request.voice && (input.model || input.access)) throw new Error('语音交办沿用原工作会话的模型和权限。');
         if (input.temporary) {
           if (input.workspaceId || input.conversationId || input.directory || input.note) throw new Error('新建临时会话时请省略目录、备注和编号。');
         } else if (Boolean(input.workspaceId) === Boolean(input.directory) || (!input.workspaceId && (!input.note || input.conversationId))) {
           throw new Error('请选择现有项目，或提供新项目目录及用途。');
         }
-        if (input.conversationId) {
-          const source = await locate(input.workspaceId, input.conversationId, request.signal, record);
+        if (request.voice || input.conversationId) {
+          const source = request.voice ? await voiceSource(request, input)
+            : await locate(input.workspaceId, input.conversationId, request.signal, record);
           if (source.temporary) request.temporaryTitle = source.title;
         }
         request.check();
@@ -305,12 +400,18 @@ export async function createManagement(ctx, services, projects, lifecycle) {
           const content = [...previous.content, ...request.content];
           request = { ...request, content, text: messageText(content), confirmation: text };
         }
-        const key = JSON.stringify(input);
+        return once('delegate', input, request, () => submit(input, request, active));
+      });
+
+      async function once(action, input, request, execute) {
+        request.check();
+        const active = inputs.get(agent.session);
+        const key = JSON.stringify([action, input]);
         if (active.submission) {
           if (active.submission.key !== key) throw new Error('本次请求已经交办，请查询原会话进度。');
           return { ...await active.submission.result, duplicate: true };
         }
-        const result = submit(input, request, active);
+        const result = execute();
         active.submission = { key, result };
         try {
           return await result;
@@ -318,7 +419,7 @@ export async function createManagement(ctx, services, projects, lifecycle) {
           active.submission = undefined;
           throw error;
         }
-      });
+      }
 
       async function submit(input, request, active) {
         const result = await withFollowup(input, request, input.title, () => services.delegation.delegate(input, request));
@@ -367,8 +468,14 @@ export async function createManagement(ctx, services, projects, lifecycle) {
 
   return {
     register, isFollowing: monitor.isFollowing,
+    bindVoiceRequest: voice.bind,
+    endVoiceOperation: voice.endCall,
+    isVoiceTurn: id => voiceTurns.has(id),
     handleDesktop: createDesktopFollowup(ctx, projects, services, monitor, lifecycle),
-    hasPending: session => held.get(session)?.expiresAt > Date.now(),
-    async close() { stop(); end(); await monitor.close(); },
+    hasPending(session, id = session?.id) {
+      if (held.get(session)?.expiresAt > Date.now()) return true;
+      return id !== undefined && monitor.hasPending(origin => reportSession(origin) === id);
+    },
+    async close() { stop(); end(); voice.close(); voiceTurns.clear(); await monitor.close(); },
   };
 }

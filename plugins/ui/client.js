@@ -1428,6 +1428,39 @@ window.__ModuleLoader__.load({
       });
     }
 
+    // DSH stamps events when the transient Worker view is rebuilt. Keep the
+    // original clocks local to the rendered nodes so live timers still use DSH time.
+    function withWorkerMessageTime(node) {
+      const { data } = node;
+      if (node.kind === 'turn-tail') {
+        const time = node.location.turn?.end?.data.workPaiReplyTime;
+        if (!data.closing || !Number.isFinite(time)) return node;
+        return { ...node, data: { ...data, closing: { ...data.closing, time } } };
+      }
+      const time = data.source?.workPaiTime;
+      return Number.isFinite(time) ? { ...node, data: { ...data, time } } : node;
+    }
+
+    function marinaReplyImages(snapshot, data) {
+      if (data.status !== 'settled' || !data.finalNode || data.blocks.some(block => block.kind === 'tool-call')) return;
+      const turn = snapshot.timeline.turns.get(data.turn);
+      if (turn?.status !== 'closed' || turn.end?.data.reason.kind !== 'completed'
+          || turn.data.get('turn-tail')?.closing?.finalNode.seq !== data.finalNode.seq) return;
+
+      // Rows are ordered by call time. Use result order for replacement, including
+      // retired Marina segments whose display sequences are all negative.
+      let selected;
+      for (const key of snapshot.locations.getTurn(data.turn)) {
+        const node = snapshot.nodes.get(key);
+        if (node?.kind !== 'tool-call') continue;
+        const result = node.data.root;
+        if (result?.kind === 'tool-result' && result.name === 'browser_present_screenshots' && !result.isError
+            && result.seq < data.finalNode.seq && (!selected || selected.seq < result.seq)
+            && Array.isArray(result.meta?.workPaiReplyImages)) selected = result;
+      }
+      return selected?.meta.workPaiReplyImages;
+    }
+
     function installAssistantInspection(ctx) {
       const { slots } = ctx;
       const composer = wrapSlotEntries(slots, 'conversation.composer.bar', (_options, original) => {
@@ -1443,6 +1476,25 @@ window.__ModuleLoader__.load({
         };
       });
       const messageActions = wrapSlotEntries(slots, 'conversation.chat.node', (options, original) => {
+        if (options.key === 'user' || options.key === 'steering') {
+          return props => h(original, { ...props, node: withWorkerMessageTime(props.node) });
+        }
+        if (options.key === 'assistant-step') {
+          function MarinaReply(props) {
+            const { node } = props;
+            const images = props.useChat(snapshot => marinaReplyImages(snapshot, node.data));
+            if (!images?.length) return h(original, props);
+            // Only the native gallery sees these blocks. The model transcript stays unchanged.
+            const blocks = [...node.data.blocks];
+            for (const attachment of images) {
+              if (!attachment?.attachmentId || blocks.some(block => block.kind === 'image'
+                && block.attachment.attachmentId === attachment.attachmentId)) continue;
+              blocks.push({ kind: 'image', attachment });
+            }
+            return h(original, { ...props, node: { ...node, data: { ...node.data, blocks } } });
+          }
+          return props => h(isGlobalChat(props.sessionId) && props.groupPart !== 'reasoning' ? MarinaReply : original, props);
+        }
         if (options.key !== 'turn-tail') return;
         return function AssistantMessageActions(props) {
           const taskChat = useContext(TaskReferenceContext);
@@ -1467,7 +1519,8 @@ window.__ModuleLoader__.load({
               branching.current = false;
             }
           }
-          return h(original, { ...props, useAccess: taskChat || project ? useMessageAccess : props.useAccess,
+          return h(original, { ...props, node: taskChat ? props.node : withWorkerMessageTime(props.node),
+            useAccess: taskChat || project ? useMessageAccess : props.useAccess,
             forkAt: canBranch ? forkAtReply : props.forkAt });
         };
       });
@@ -1944,6 +1997,46 @@ window.__ModuleLoader__.load({
       return h('span', { className: 'workpai-worker-task-symbol', 'aria-hidden': true }, Icon && h(Icon, { size: 13 }));
     }
 
+    function windowApprovalText({ tool, path, scope, windowAppId, windowAction, preview, uncertain }) {
+      if (tool === 'WindowHandoff') return {
+        title: uncertain ? uiText('操作可能已执行，请接管并核对窗口', 'The action may have run. Take over and check the window.')
+          : uiText('请接管窗口', 'Take over this window'),
+        description: uiText('窗口 {0}\n本轮自动操作已停止。请直接在应用里处理登录、验证或系统权限。不要把密码或验证码发到聊天中。确认后不会自动恢复操作。',
+          'Window {0}\nAutomation has stopped for this turn. Complete sign-in, verification or system prompts in the app. Keep credentials out of chat. Acknowledging this will not resume automation.', path),
+        allowLabel: uiText('我来处理', 'I’ll take over'),
+      };
+      if (tool !== 'WindowOperation') return;
+      const action = {
+        inspect: uiText('读取窗口控件', 'read the window controls'),
+        invoke: uiText('触发控件', 'invoke the control'),
+        select: uiText('选择项目', 'select the item'),
+        setValue: uiText('填写控件', 'fill the field'),
+        scroll: preview?.direction === 'up' ? uiText('向上滚动', 'scroll up') : uiText('向下滚动', 'scroll down'),
+      }[windowAction];
+      return {
+        title: uiText('允许 Worker {0}？', 'Allow the Worker to {0}?', action),
+        description: [
+          uiText('窗口 {0}\n应用 {1}', 'Window {0}\nApp {1}', path, scope),
+          windowAppId && windowAppId !== scope && uiText('应用标识 {0}', 'App ID {0}', windowAppId),
+          preview && uiText('控件 {0}', 'Control {0}', [preview.role, preview.name, preview.automationId].filter(Boolean).join(' · ') || preview.target),
+          windowAction === 'setValue' && uiText('写入内容 {0}', 'Text to enter {0}', JSON.stringify(preview?.value)),
+          windowAction === 'inspect'
+            ? uiText('本轮仅允许读取此窗口中的控件和文本。每次操作或截图都会单独询问。',
+              'Read controls and text in this window for this turn. Each action and screenshot needs separate approval.')
+            : uiText('仅执行这一次操作，随后读取窗口状态。拒绝后将停止本轮窗口控制。',
+              'Perform this action once and read the resulting state. Rejecting stops window control for this turn.'),
+        ].filter(Boolean).join('\n'),
+      };
+    }
+
+    function fileApprovalAction({ tool, overwrite }) {
+      if (overwrite) return uiText('覆盖已有文件', 'overwrite an existing file');
+      if (tool === 'Write') return uiText('写入文件', 'write a file');
+      if (tool === 'Edit') return uiText('编辑文件', 'edit a file');
+      if (tool === 'NotebookEdit') return uiText('编辑笔记本', 'edit a notebook');
+      return tool;
+    }
+
     function WorkerApprovalCard({ approval, sessionId, renderFactorySlot }) {
       useUiLocale();
       const [error, setError] = useState('');
@@ -1958,9 +2051,25 @@ window.__ModuleLoader__.load({
         }
       }
 
+      return h('section', {
+        className: 'workpai-worker-approval', 'data-worker-approval-id': approval.id, 'aria-label': uiText('Worker 权限审批', 'Worker approval'),
+      },
+      renderFactorySlot('conversation.approval.card', {
+        requestKey: approval.id,
+        subject: { name: approval.workerName },
+        ...(windowApprovalText(approval) ?? otherApprovalText(approval)),
+        canAnswer: () => true,
+        onAllow: () => decide('allow'),
+        onReject: () => decide('deny'),
+      }),
+      h(ErrorMessage, null, error));
+    }
+
+    function otherApprovalText(approval) {
       const browserCheck = approval.tool === 'BrowserCheck';
       const playwright = approval.tool === 'PlaywrightCheck';
       const windowScreenshot = approval.tool === 'WindowScreenshot';
+      const testWindow = approval.tool === 'TestWindow';
       const region = windowScreenshot && approval.region;
       const sidebarBrowser = approval.tool === 'SidebarBrowser';
       const terminal = approval.tool === 'WorkspaceCommand';
@@ -1968,14 +2077,10 @@ window.__ModuleLoader__.load({
       const webAction = sidebarBrowser && {
         read: uiText('查看网页', 'read the page'), screenshot: uiText('截取网页', 'capture a screenshot'), click: uiText('点击网页控件', 'click a page control'), fill: uiText('填写网页控件', 'fill in a field'), press: uiText('在网页按键', 'press a key on the page'),
       }[approval.browserAction];
-      const action = windowsDiagnosis ? uiText('检查并修复 Windows 目录权限', 'check and repair Windows folder permissions') : terminal ? uiText('在沙箱外运行这条命令', 'run this command outside the sandbox') : windowScreenshot ? uiText('截取测试窗口', 'capture the test window') : playwright ? uiText('在后台验收项目网页', 'check the project website in the background') : browserCheck ? uiText('运行浏览器验收', 'run browser checks')
-        : sidebarBrowser ? webAction : approval.overwrite ? uiText('覆盖已有文件', 'overwrite an existing file') : approvalActions[approval.tool] ?? approval.tool;
-      return h('section', {
-        className: 'workpai-worker-approval', 'data-worker-approval-id': approval.id, 'aria-label': uiText('Worker 权限审批', 'Worker approval'),
-      },
-      renderFactorySlot('conversation.approval.card', {
-        requestKey: approval.id,
-        subject: { name: approval.workerName },
+      const action = windowsDiagnosis ? uiText('检查并修复 Windows 目录权限', 'check and repair Windows folder permissions') : terminal ? uiText('在沙箱外运行这条命令', 'run this command outside the sandbox') : windowScreenshot ? (approval.controlled ? uiText('截取已确认的窗口', 'capture the approved window') : uiText('截取测试窗口', 'capture the test window')) : playwright ? uiText('在后台验收项目网页', 'check the project website in the background') : browserCheck ? uiText('运行浏览器验收', 'run browser checks')
+        : testWindow ? uiText('操作这个测试窗口', 'operate this test window')
+        : sidebarBrowser ? webAction : fileApprovalAction(approval);
+      return {
         title: uiText('允许 Worker {0}？', 'Allow the Worker to {0}?', action),
         description: windowsDiagnosis
           ? uiText('检查目标 {0}\n可修改范围 {1}\n脚本可能为当前 Windows 用户补充目录控制权限，也可能移除造成冲突的应用访问条目。改动前会保存恢复记录。',
@@ -1984,6 +2089,8 @@ window.__ModuleLoader__.load({
           ? uiText('工作目录 {0}\n{1}\n本次命令以当前系统用户权限运行。\n\n{2}',
             'Working directory: {0}\n{1}\nThis command runs with the current user’s permissions.\n\n{2}', approval.path, approval.justification, approval.command) : browserCheck
           ? uiText('{0} · {1} px · 检查布局并保存截图', '{0} · {1} px · Check layout and save screenshot', approval.path, approval.widths.join(uiText('、', ', ')))
+          : testWindow ? uiText('窗口 {0}\n应用 {1}\n本轮允许查看控件、点击、填写、选择和滚动。停止任务可撤销授权。',
+            'Window: {0}\nApp: {1}\nAllow inspecting, clicking, filling, selecting and scrolling during this turn. Stop the task to revoke access.', approval.path, approval.scope)
           : windowScreenshot ? `${approval.path} · ${region
             ? uiText('{0}偏移 ({1}, {2}) · {3} × {4} px',
               '{0} offset ({1}, {2}) · {3} × {4} px', region.anchor === 'top-right' ? uiText('右上角', 'Top right') : uiText('左上角', 'Top left'), region.x, region.y, region.width, region.height) : uiText('整个窗口', 'Entire window')}`
@@ -1992,11 +2099,7 @@ window.__ModuleLoader__.load({
               : approval.screenshot?.region ? uiText('截取 {0} × {1} px 区域', 'Capture {0} × {1} px region', approval.screenshot.region.width, approval.screenshot.region.height) : approval.screenshot && uiText('保存截图', 'Save screenshot')].filter(Boolean).join(' · ')
           : sidebarBrowser ? [approval.path, approval.browserTitle, approval.browserLabel, approval.preview].filter(Boolean).join(' · ')
           : approval.path,
-        canAnswer: () => true,
-        onAllow: () => decide('allow'),
-        onReject: () => decide('deny'),
-      }),
-      h(ErrorMessage, null, error));
+      };
     }
 
     const questionWaiting = { state: 'open', waitState: 'waiting', countdown: undefined, channel: 'waterfall', closed: false };
@@ -2233,6 +2336,9 @@ window.__ModuleLoader__.load({
       const { expanded, toggle } = useDisclosure();
       const content = phase === 'result' ? block.content ?? [] : [];
       const images = content.filter(part => part.type === 'image').map(({ attachment }) => ({ attachment }));
+      if (phase === 'result' && !block.isError && !images.length && block.meta?.workPaiSavedImage) {
+        images.push({ attachment: block.meta.workPaiSavedImage });
+      }
       const text = content.find(part => part.type === 'text')?.text;
       const imageCount = images.length;
       const title = imageCount ? uiText('{0} {1} 张图像', '{0} {1} images', block.meta?.workPaiImagesOnlySaved ? uiText('已保存', 'Saved') : uiText('已查看', 'Viewed'), imageCount)
@@ -2263,7 +2369,8 @@ window.__ModuleLoader__.load({
     }
 
     async function retainRegisteredSession(sessions, target, signal) {
-      const retain = () => sessions.retain(target, { source: 'sidebarChat', signal });
+      // DSH assembles visible chat rows only while a reference retains this facet.
+      const retain = () => sessions.retain(target, { source: 'sidebarChat', facets: { conversation: true }, signal });
       try {
         return retain();
       } catch (error) {
@@ -2565,23 +2672,46 @@ window.__ModuleLoader__.load({
       function GlobalConversation({ id, children }) {
         const [state, setState] = useState();
         useEffect(() => {
-          const controller = new AbortController();
+          let controller;
+          let input;
+          let unsubscribe;
+          let composer;
           let timer;
+          function composerState() {
+            const value = input?.getSnapshot();
+            return value?.phase === 'plain' && !value.draft && !value.attachmentIds.length
+              && !value.occurrences.length && !value.queue.length ? 'idle' : 'busy';
+          }
           async function refresh() {
+            clearTimeout(timer);
+            controller?.abort();
+            controller = new AbortController();
+            const { signal } = controller;
             try {
-              const response = await fetch('/api/global-router/status', { method: 'POST', signal: controller.signal });
+              if (!input) {
+                const scope = ctx.sessions.scope(id);
+                input = scope && ctx.conversation.input.for(scope).state;
+                unsubscribe = input?.subscribe(() => {
+                  if (composerState() !== composer) void refresh();
+                });
+              }
+              composer = composerState();
+              const response = await fetch('/api/global-router/status', {
+                method: 'POST', signal,
+                headers: { 'x-workpai-marina': id, 'x-workpai-composer': composer },
+              });
               if (!response.ok) return;
               const result = await response.json();
-              if (controller.signal.aborted) return;
+              if (signal.aborted) return;
               setState(result);
               if (!result.pending && result.sessionId !== id) {
                 ctx.uiWorkspace.openSession(result.sessionId);
               }
             } catch { /* Keep the current view while the host reconnects. */ }
-            finally { if (!controller.signal.aborted) timer = setTimeout(refresh, 1000); }
+            finally { if (!signal.aborted) timer = setTimeout(refresh, 1000); }
           }
           void refresh();
-          return () => { controller.abort(); clearTimeout(timer); };
+          return () => { unsubscribe?.(); controller.abort(); clearTimeout(timer); };
         }, [id]);
         async function followProjectLink(event) {
           const link = event.target.closest?.('a[href]')?.getAttribute('href');
@@ -2742,7 +2872,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'uiConversation', 'conversation', 'uiWorkspace', 'workspaces', 'sessions', 'sidebarRight', 'commandUi', 'inputTriggers', 'locale', 'remote', 'remote.session', 'connection'],
+      inject: ['slots', 'uiConversation', 'conversation', 'uiWorkspace', 'workspaces', 'sessions', 'sidebarRight', 'commandUi', 'inputTriggers', 'locale', 'remote', 'remote.models', 'connection'],
       async apply(ctx) {
         uiLocale = ctx.locale;
         if (new URLSearchParams(location.hash.slice(1)).has('screenVoiceNative')) return;
@@ -2975,9 +3105,6 @@ window.__ModuleLoader__.load({
             name: 'settings.section', id: 'workpai-about', order: 2000, label: () => ctx.locale.resolveText({ zh: '关于', en: 'About' }),
           }, () => h(About, { ctx }))),
           ...Object.keys(settingsGlyphs).map(id => registerSettingsIcon(ctx, id)),
-          ctx.slots.inject('settings.general.item', () => ctx.slots.register({
-            name: 'settings.general.item', id: 'workpai-general-title', order: -100, locale: 'settings',
-          }, ({ t }) => h('h2', { className: 'workpai-general-title' }, t('general.nav')))),
           ctx.slots.inject('settings.section', () => ctx.slots.register({
             name: 'settings.section', id: 'workpai-memory-settings', order: 40, label: () => uiText('记忆', 'Memory'),
           }, () => h(MemorySettingsBoundary, null, h(MemorySettings, { ctx })))),
@@ -3035,12 +3162,24 @@ window.__ModuleLoader__.load({
           ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
             name: 'tool.call.toolview', key: 'mcp__workpai_browser__check_local_page',
           }, props => h(ToolImageResult, { ...props, emptyTitle: uiText('本地网页检查', 'Local page check'), hideSuccessfulDetails: true }))),
+          ...['mcp__workpai_sidebar_browser__capture_screenshot', 'browser_capture_screenshot'].map(key =>
+            ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({ name: 'tool.call.toolview', key },
+              props => h(ToolImageResult, { ...props, emptyTitle: uiText('截取右侧网页', 'Capture sidebar page'), hideSuccessfulDetails: true })))),
           ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
             name: 'tool.call.toolview', key: 'mcp__workpai_playwright__check_site',
           }, props => h(ToolImageResult, { ...props, emptyTitle: uiText('后台网页验收', 'Background website check'), hideSuccessfulDetails: true }))),
           ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
             name: 'tool.call.toolview', key: 'mcp__workpai_playwright__capture_test_window',
           }, props => h(ToolImageResult, { ...props, emptyTitle: uiText('截取测试窗口', 'Test window capture'), hideSuccessfulDetails: true }))),
+          ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
+            name: 'tool.call.toolview', key: 'mcp__workpai_playwright__check_test_window',
+          }, props => h(ToolImageResult, { ...props, emptyTitle: uiText('测试窗口验收', 'Test window check') }))),
+          ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
+            name: 'tool.call.toolview', key: 'mcp__workpai_playwright__operate_window',
+          }, props => h(ToolImageResult, { ...props, emptyTitle: uiText('窗口操作', 'Window operation') }))),
+          ...['mcp__workpai_playwright__present_screenshots', 'browser_present_screenshots'].map(key =>
+            ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({ name: 'tool.call.toolview', key },
+              props => h(ToolImageResult, { ...props, emptyTitle: uiText('选取回复配图', 'Select reply images') })))),
           ctx.slots.inject('main', () => ctx.slots.register({
             name: 'main', key: marketPanelId, inject: () => ({ startTrial, catalog }),
           }, SkillMarket)),

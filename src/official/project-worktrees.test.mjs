@@ -4,7 +4,77 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createProjectWorktrees } from './project-worktrees.mjs';
+import { Script } from 'node:vm';
+import { projectChatEvent } from './project-chat.mjs';
+import { createProjectWorktrees, worktreeFileSidebarAdapter } from './project-worktrees.mjs';
+
+test('all file sidebar views prefer the retained worktree and keep native directory fallbacks', async () => {
+  const name = '@deepseek-ai/dsh-client-ui-sidebar-files';
+  const original = await readFile(new URL(import.meta.resolve(`${name}/client`)), 'utf8');
+  const adapt = worktreeFileSidebarAdapter(`${name}/client.js`);
+  const patched = adapt(original);
+  assert.equal(patched.split('useSessions(sessions=>selectSessionDirectory(sessions,sessionId))').length - 1, 3);
+  const selector = patched.match(/function projectedString\(values,key\).*?function selectSessionDirectory\(state,sessionId\).*?\}/u);
+  const directory = new Script(selector[0] + ';selectSessionDirectory').runInNewContext();
+  const values = { workPaiWorktreeDirectory: 'branch', workingDirectory: 'live' };
+  const row = { projectionValues: { workingDirectory: 'cached' }, cwd: 'project' };
+  const state = { byId: { chat: row }, projectionsBySession: { chat: { values } } };
+  assert.equal(directory(state, 'chat'), 'branch');
+  assert.equal(directory(state, 'other'), undefined);
+  values.workPaiWorktreeDirectory = null;
+  assert.equal(directory(state, 'chat'), 'live');
+  delete state.projectionsBySession.chat;
+  assert.equal(directory(state, 'chat'), 'cached');
+  delete row.projectionValues;
+  assert.equal(directory(state, 'chat'), 'project');
+  assert.throws(() => adapt(original.replace('function selectSessionDirectory', 'function changed')), /selector changed/);
+});
+
+test('legacy worktree sessions recover only the bound directory for terminals, skills and file views', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-directory-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const directory = join(root, 'tree');
+  await mkdir(directory);
+  await writeFile(join(directory, '.git'), 'worktree marker');
+  const callbacks = new Map();
+  const events = [
+    { type: projectChatEvent, data: { version: 2, worktree: directory } },
+    { type: 'working-directory/change', data: { cwd: join(root, 'untrusted') } },
+  ];
+  const session = { header: { cwd: root }, events, append: (type, data) => events.push({ type, data }) };
+  const current = () => events.findLast(event => event.type === 'workspace-root/change')?.data.cwd ?? root;
+  const agent = { id: 'legacy', session };
+  const binding = { workspace: root, directory };
+  let scopeRoot = root;
+  await createProjectWorktrees({
+    storageDomain: { open: async () => ({ table: () => ({ get: id => id === agent.id && binding }) }) },
+    on: (name, callback) => callbacks.set(name, callback),
+    get: name => name === 'workingDirectory' && { get: current },
+    typert: { lookups: {
+      get: () => ({ resolve: async sessionId => ({ sessionId, workspaceRoot: scopeRoot }) }),
+      configure: (name, callback) => callbacks.set(name, callback),
+    } },
+  }, root);
+  const scope = callbacks.get('workspaceFileScope');
+  const resume = callbacks.get('agent/created');
+  const access = (path = null) => callbacks.get('working-directory/access')({ agent, path, signal: t.signal }, current);
+  assert.equal((await scope(agent.id)).workspaceRoot, directory);
+  await resume({ agent });
+  assert.equal(current(), directory);
+  scopeRoot = directory;
+  assert.equal((await scope(agent.id)).workspaceRoot, directory);
+  scopeRoot = join(root, 'unrelated');
+  assert.equal(await scope(agent.id), undefined);
+  await resume({ agent });
+  assert.equal(await access(), directory);
+  assert.equal(events.filter(event => event.type === 'workspace-root/change').length, 1);
+  await assert.rejects(access(root), /固定/u);
+  await rm(join(directory, '.git'));
+  await resume({ agent });
+  await assert.rejects(access(), /已移动或移除/u);
+  scopeRoot = root;
+  assert.equal(await scope(agent.id), undefined);
+});
 
 test('worktree reviews apply the approved delta, preserve local edits and keep both builds on conflict', { timeout: 20_000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-review-')));

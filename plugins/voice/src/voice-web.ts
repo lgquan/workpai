@@ -1,4 +1,5 @@
-import type { VoiceSessionId, VoiceUtteranceId, VoiceResponseId, VoiceTaskMessageId, VoiceInteractionMode, VoiceConversationItem, VoiceConversationMemory, VoiceAudioProfile, VoiceResponsePolicy, TaskCommand, TaskCommandCall, TaskCommandResult, VoiceTaskMessage, VoiceUtteranceStart, VoiceUtteranceEnd, VoiceTaskDelegated, VoiceTaskSessionBound, VoiceTaskStatus, VoiceAgentBindingState, VoiceTaskEventType, TaskObservation, VoiceProviderEvent, VoiceEvent, VoiceProviderSession, VoiceProvider, VoiceSessionInfo, Approval, VoiceDriver } from './voice-types.js';
+import type { VoiceSessionId, VoiceEvent, VoiceSessionInfo } from './voice-types.js';
+import { VoiceOperations, type OperationFactory } from './voice-operations.js';
 import type { IncomingHttpHeaders } from 'node:http';
 import type { Context } from '@deepseek-ai/cordis';
 import { VoiceCommandCallId, VoiceTaskId } from "./voice-runtime.js";
@@ -6,6 +7,8 @@ import { randomUUID } from "node:crypto";
 import z from "@deepseek-ai/schemastery";
 import { SessionId } from "@deepseek-ai/dsh-session";
 import WebSocket, { type RawData, WebSocketServer } from "ws";
+export { readCallSettings } from './settings.js';
+export { readBailianApiKey } from './voice-tts.js';
 //#region packages/voice-web/src/loopback-hostname.ts
 /**
 * Browser-safe, zero-dependency loopback classification shared by the `/api`
@@ -161,20 +164,27 @@ export interface VoiceSocket {
 
 /** Run the existing PCM and JSON protocol over a WebSocket or trusted desktop carrier. */
 export async function attachVoiceSocket(
-	ctx: Pick<Context, "screenVoice" | "logger">,
+	ctx: Pick<Context, 'screenVoice' | 'logger'>,
 	socket: VoiceSocket,
 	sessionId: string,
-	{ closeOnDisconnect = false, allowScreenSharing = true, router }: {
+	{ closeOnDisconnect = false, allowScreenSharing = true, router, operations }: {
+		operations?: OperationFactory;
 		closeOnDisconnect?: boolean; allowScreenSharing?: boolean; router?: import('./voice-types.js').WorkerVoiceTarget['submit'];
 	} = {},
 ): Promise<void> {
 	const voice = ctx.screenVoice;
-	const opening = closeOnDisconnect ? new AbortController() : undefined;
-	let voiceId: VoiceSessionId | undefined;
+	const trusted = closeOnDisconnect && !router ? operations : undefined;
+	let opening: AbortController | undefined;
+	let session: VoiceSessionInfo | undefined;
 	let unsubscribe: (() => void) | undefined;
+	let releaseAudio: (() => void) | undefined;
+	let controller: VoiceOperations | undefined;
+	let speakerEnabled = true;
+	let voiceUnavailable: string | undefined;
 	const state = {
 		closed: false,
-		finalClose: false
+		finalClose: false,
+		transition: 0,
 	};
 	const finalClose = (id: VoiceSessionId, source?: 'frontend') => {
 		voice.close(id, { source }).catch((error) => {
@@ -184,10 +194,12 @@ export async function attachVoiceSocket(
 	socket.once("close", () => {
 		state.closed = true;
 		opening?.abort();
+		controller?.close();
+		releaseAudio?.();
 		unsubscribe?.();
-		if (voiceId === void 0) return;
-		if (state.finalClose || closeOnDisconnect) finalClose(voiceId);
-		else voice.detach(voiceId);
+		if (!session) return;
+		if (state.finalClose || closeOnDisconnect) finalClose(session.id);
+		else voice.detach(session.id);
 	});
 	socket.on("error", (error) => {
 		/* v8 ignore next -- other WebSocket errors are transport loss and retain the provider for reconnect */
@@ -199,37 +211,99 @@ export async function attachVoiceSocket(
 			socket.close(1008, "sessionId is required");
 			return;
 		}
-		const session = await voice.open(SessionId(sessionId), opening?.signal, router);
-		voiceId = session.id;
-		if (state.closed) {
-			await voice.close(session.id);
-			return;
-		}
-		unsubscribe = voice.subscribe(session.id, (event) => {
-			sendEvent(socket, event);
-			if (event.type === "closed") {
-				state.finalClose = true;
-				socket.close(1011, "voice provider closed");
+		const desktopUnavailable = await trusted?.unavailable?.();
+		const openCall = async () => {
+			if (state.closed) return;
+			opening = closeOnDisconnect ? new AbortController() : undefined;
+			const signal = opening?.signal;
+			let next: VoiceSessionInfo;
+			try {
+				if (trusted?.callAvailable && !await trusted.callAvailable()) {
+					throw new Error('请在语音设置中配置阿里云百炼 API Key。');
+				}
+				signal?.throwIfAborted();
+				next = await voice.open(SessionId(sessionId), signal, router);
+			} catch (error) {
+				if (state.closed || signal?.aborted) return;
+				if (!trusted) throw error;
+				voiceUnavailable = '普通语音暂不可用，请检查百炼配置和网络。';
+				return;
 			}
-		});
+			if (state.closed || signal?.aborted) {
+				finalClose(next.id);
+				return;
+			}
+			session = next;
+			voiceUnavailable = undefined;
+			unsubscribe = voice.subscribe(next.id, event => {
+				if (session !== next) return;
+				sendEvent(socket, event);
+				if (event.type === "closed") {
+					state.finalClose = true;
+					socket.close(1011, "voice provider closed");
+				}
+			});
+		};
+		const suspendCall = async () => {
+			state.transition++;
+			opening?.abort();
+			releaseAudio ??= voice.reserveAudio();
+			if (!session) return;
+			const { id } = session;
+			speakerEnabled = voice.isSpeakerEnabled(id);
+			session = undefined;
+			unsubscribe?.();
+			unsubscribe = undefined;
+			await voice.close(id, { source: 'frontend' });
+		};
+		const restoreCall = async (released: Promise<void>) => {
+			if (state.closed) return;
+			const transition = ++state.transition;
+			sendEvent(socket, { type: 'call.availability', desktopOnly: true, message: voiceUnavailable ?? '正在恢复普通语音通话…' });
+			sendEvent(socket, { type: 'operation.state', active: false, mode: 'hold', message: '' });
+			sendEvent(socket, { type: 'speaker.updated', enabled: speakerEnabled });
+			await released;
+			if (state.closed || transition !== state.transition) return;
+			// A temporary outage while restoring the previous call must not
+			// disable all later restores on this still-open Marina transport.
+			await openCall();
+			if (state.closed || transition !== state.transition) return;
+			releaseAudio?.();
+			releaseAudio = undefined;
+			if (session && speakerEnabled !== voice.isSpeakerEnabled(session.id)) voice.setSpeakerEnabled(session.id, speakerEnabled);
+			sendEvent(socket, { type: 'call.availability', desktopOnly: !session, message: voiceUnavailable });
+		};
+		await openCall();
+		if (state.closed) return;
+		speakerEnabled = session ? voice.isSpeakerEnabled(session.id) : false;
+		const marina = trusted && !session?.worker ? trusted : undefined;
+		if (marina && !desktopUnavailable) {
+			controller = new VoiceOperations(sessionId, marina, event => sendEvent(socket, event), suspendCall, restoreCall,
+				(signal, emit) => voice.openTranscription(sessionId, signal, emit));
+		}
 		socket.send(JSON.stringify({
 			type: "ready",
-			voiceSessionId: session.id,
-			speakerEnabled: voice.isSpeakerEnabled(session.id),
+			...(marina && {
+				allowOperations: true, allowDesktopControl: Boolean(controller), desktopUnavailable,
+				desktopOnly: !session, message: voiceUnavailable,
+			}),
+			voiceSessionId: session?.id ?? randomUUID(),
+			speakerEnabled,
 			allowScreenSharing,
-			screenSharing: voice.isScreenSharing(session.id),
-			manualSubmitEnabled: voice.isManualSubmitEnabled(session.id),
-			activity: voice.currentCallActivity(session.id),
-			result: voice.currentCallResult(session.id),
-			spokenPendingTaskIds: voice.pendingSpokenTaskIds(session.id),
-			audio: session.audio,
-			interactionMode: session.interactionMode,
-			...(session.worker && { worker: true })
+			screenSharing: session ? voice.isScreenSharing(session.id) : false,
+			manualSubmitEnabled: session ? voice.isManualSubmitEnabled(session.id) : false,
+			activity: session && voice.currentCallActivity(session.id),
+			result: session && voice.currentCallResult(session.id),
+			spokenPendingTaskIds: session ? voice.pendingSpokenTaskIds(session.id) : [],
+			audio: session?.audio ?? { inputSampleRate: 16000, outputSampleRate: 24000, format: 'pcm_s16le' },
+			interactionMode: session?.interactionMode ?? 'frontend-agent',
+			...(session?.worker && { worker: true })
 		}));
 		socket.on("message", (data, isBinary) => {
 			const frame = data as Buffer;
 			if (isBinary) {
-				voice.appendAudio(session.id, frame);
+				if (controller?.active) controller.appendAudio(frame);
+				else if (session) voice.appendAudio(session.id, frame);
 				return;
 			}
 			let control: Record<string, unknown>;
@@ -247,6 +321,31 @@ export async function attachVoiceSocket(
 				return;
 			}
 			const type = control.type;
+			if (type === "session.close") {
+				state.finalClose = true;
+				if (session) {
+					unsubscribe?.();
+					unsubscribe = undefined;
+					finalClose(session.id, 'frontend');
+					session = undefined;
+				}
+				socket.close(1e3, "voice session closed");
+				return;
+			}
+			if (controller?.active || type === "operation.control") {
+				if (controller) controller.control(control);
+				else if (marina) sendEvent(socket, { type: 'operation.state', active: false, mode: 'hold',
+					message: desktopUnavailable || '请在「设置 → 模型」配置图文模型后重新打开 Marina 浮窗。' });
+				else socket.close(1008, "desktop control unavailable");
+				return;
+			}
+			if (!session) {
+				if (type === "speaker.set" && typeof control.enabled === "boolean") {
+					speakerEnabled = control.enabled;
+					sendEvent(socket, { type: 'speaker.updated', enabled: speakerEnabled });
+				}
+				return;
+			}
 			if (type === "audio.push-to-talk.start") voice.beginManualUtterance(session.id);
 			else if (type === "audio.commit") voice.commitAudio(session.id);
 			else if (type === "audio.finish") voice.finishAudio(session.id);
@@ -265,7 +364,7 @@ export async function attachVoiceSocket(
 					socket.close(1008, "screen sharing enabled must be boolean");
 					return;
 				}
-				if (allowScreenSharing) voice.setScreenSharing(session.id, control.enabled);
+				if (allowScreenSharing) voice.setScreenSharing(session.id, control.enabled, marina?.captureScreen);
 			}
 			else if (type === "playback.ended") voice.playbackEnded(session.id);
 			else if (type === "task.cancel") {
@@ -290,12 +389,6 @@ export async function attachVoiceSocket(
 					return;
 				}
 				voice.submitText(session.id, submitted);
-			} else if (type === "session.close") {
-				state.finalClose = true;
-				unsubscribe?.();
-				voiceId = undefined;
-				finalClose(session.id, 'frontend');
-				socket.close(1e3, "voice session closed");
 			} else {
 				state.finalClose = true;
 				socket.close(1008, "unknown control frame");

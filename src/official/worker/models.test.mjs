@@ -34,8 +34,8 @@ function fixture() {
         return { id: model, name: providers[provider].models[0].name, inputModalities: ['text'] };
       },
     },
-    sessionController: {
-      async modelCatalog() {
+    modelController: {
+      async catalog() {
         return { groups: directory.map(entry => ({
           id: entry.provider, name: entry.displayName,
           models: [{ id: 'shared-model', name: '兼容模型' }, { id: 'undeclared-model', name: '未配置的模型' }],
@@ -77,7 +77,7 @@ function presetFixture() {
         settingsNs: 'llm-pi-ai', settingsPath: ['providers', row.provider] })),
       async resolveModelInfo(provider, id) { return { name: id, inputModalities: ['text'] }; },
     },
-    sessionController: { async modelCatalog() {
+    modelController: { async catalog() {
       return { groups: providers.map(row => ({ id: row.provider, name: row.provider, models: [{ id: row.model, name: row.model }] })) };
     } },
     settings: { describe: () => [{ ns: 'llm-pi-ai', revision: 5, value: { providers: profiles } }] },
@@ -104,6 +104,18 @@ test('lists an API-key configured installed provider and keeps dormant and unsup
   await assert.rejects(models.select({ provider: 'anthropic', model: 'claude-sonnet-4-6' }), /模型/u);
   profiles.anthropic = {};
   assert.ok(!(await models.list()).some(model => model.provider === 'anthropic'));
+});
+
+test('desktop catalog respects image overrides on installed Responses presets', async () => {
+  const { ctx, profiles, openai } = presetFixture();
+  ctx.llm.resolveModelInfo = async () => ({ inputModalities: ['text', 'image'] });
+  const models = createWorkerModels(ctx);
+  const binding = (await models.listDesktop()).find(row => row.provider === openai.provider);
+  assert.equal(binding.protocol, 'openai-responses');
+  assert.equal((await models.resolveDesktop(binding)).baseUrl, 'https://api.openai.com/v1');
+  profiles.openai.modelOverrides = { [openai.model]: { input: ['text'] } };
+  assert.ok(!(await models.listDesktop()).some(row => row.provider === openai.provider));
+  await assert.rejects(models.resolveDesktop(binding), { status: 409 });
 });
 
 test('keeps supported preset Chat execution without offering a mismatched generic reasoning field', async () => {
@@ -202,6 +214,65 @@ test('lists only supported configured models and keeps endpoints and credential 
   assert.deepEqual(keyReads, ['CHAT_API_KEY']);
 });
 
+test('lists image-capable desktop bindings without resolving keys and keeps Responses out of Worker', async () => {
+  const { ctx, providers, keys, keyReads } = fixture();
+  const models = createWorkerModels(ctx);
+  assert.deepEqual(await models.listDesktop(), []);
+  for (const profile of Object.values(providers)) profile.defaultInput = ['text', 'image'];
+  ctx.llm.resolveModelInfo = async provider => ({ inputModalities: providers[provider].defaultInput });
+  const entries = await models.listDesktop();
+  assert.deepEqual(entries.map(({ provider, protocol }) => [provider, protocol]), [
+    ['chat', 'openai-completions'], ['anthropic', 'anthropic-messages'], ['responses', 'openai-responses'],
+  ]);
+  for (const binding of entries) {
+    assert.deepEqual(Object.keys(binding).sort(), ['label', 'model', 'protocol', 'provider', 'providerLabel', 'routeId']);
+    assert.equal(binding.providerLabel, binding.provider + ' 提供商');
+    assert.equal(binding.label, '兼容模型');
+  }
+  assert.equal(new Set(entries.map(row => row.routeId)).size, 3);
+  assert.deepEqual(keyReads, []);
+  const [chat, anthropic, responses] = entries;
+  assert.deepEqual(await models.listDesktop({ provider: responses.provider, model: responses.model }), [responses]);
+  assert.deepEqual(await models.listDesktop({ provider: chat.provider, model: 'missing' }), []);
+  assert.deepEqual(keyReads, []);
+  assert.deepEqual(await models.resolveDesktop(chat), await models.resolve(chat));
+  assert.deepEqual(await models.resolveDesktop(anthropic), await models.resolve(anthropic));
+  assert.deepEqual(await models.resolveDesktop(responses), {
+    ...responses, auth: 'bearer', apiKey: 'mock-chat-key', baseUrl: 'https://chat.example/ai/v1',
+    maxTokens: 8192, acceptsImages: true,
+  });
+  await assert.rejects(models.resolve(responses), { status: 409 });
+  assert.deepEqual((await models.list()).map(row => row.provider), ['chat', 'anthropic']);
+  keys.delete('CHAT_API_KEY');
+  assert.deepEqual(await models.listDesktop(), [anthropic]);
+  await assert.rejects(models.resolveDesktop(chat), /API Key/u);
+});
+
+test('desktop routes recheck both configured image input and resolved capabilities before use', async () => {
+  const { ctx, providers, keyReads } = fixture();
+  const models = createWorkerModels(ctx);
+  providers.chat.models = [{ ...providers.chat.models[0], input: ['text', 'image'] }];
+  assert.deepEqual(await models.listDesktop(), []);
+  ctx.llm.resolveModelInfo = async () => ({ inputModalities: ['text', 'image'] });
+  const [binding] = await models.listDesktop();
+  providers.chat.models[0].input = ['text'];
+  await assert.rejects(models.resolveDesktop(binding), { status: 409 });
+  providers.chat.models[0].input = ['text', 'image'];
+  providers.chat.baseURL = 'https://different.example/v1';
+  await assert.rejects(models.resolveDesktop(binding), { status: 409 });
+  assert.deepEqual(keyReads, []);
+  providers.chat.baseURL = 'https://chat.example/ai/v1';
+  ctx.llm.resolveModelInfo = async () => ({ inputModalities: ['image'] });
+  await assert.rejects(models.resolveDesktop(binding), /文本和图片/u);
+  ctx.llm.resolveModelInfo = async () => undefined;
+  await assert.rejects(models.resolveDesktop(binding), /文本和图片/u);
+  ctx.llm.resolveModelInfo = async () => {
+    providers.chat.apiKeyEnv = 'ANTHROPIC_TEST_KEY';
+    return { inputModalities: ['text', 'image'] };
+  };
+  await assert.rejects(models.resolveDesktop(binding), { status: 409 });
+});
+
 test('normalizes a Messages endpoint for the SDK and rejects unsupported model or auth settings', async () => {
   const { ctx, keys } = fixture();
   const models = createWorkerModels(ctx);
@@ -226,7 +297,7 @@ test('offers verified native Claude levels and respects the resolved model catal
   const reasoning = { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }, { id: 'xhigh' }], defaultEffort: 'high' };
   providers[provider].baseURL = 'https://api.anthropic.com/v1/messages';
   providers[provider].models = [{ ...providers[provider].models[0], id: model }];
-  ctx.sessionController.modelCatalog = async () => ({ groups: [{ id: provider, models: [{ id: model, reasoning }] }] });
+  ctx.modelController.catalog = async () => ({ groups: [{ id: provider, models: [{ id: model, reasoning }] }] });
   const resolveModelInfo = ctx.llm.resolveModelInfo;
   ctx.llm.resolveModelInfo = async (...args) => ({ ...await resolveModelInfo(...args), reasoning });
   const models = createWorkerModels(ctx);
@@ -311,7 +382,7 @@ test('uses declared compatible route effort values and its DSH default without e
   providers[provider].models[0] = {
     ...providers[provider].models[0], id: model, reasoningEfforts: { off: null, minimal: 'low', high: 'max' },
   };
-  ctx.sessionController.modelCatalog = async () => ({ groups: [{ id: provider, models: [{ id: model, reasoning }] }] });
+  ctx.modelController.catalog = async () => ({ groups: [{ id: provider, models: [{ id: model, reasoning }] }] });
   const resolveModelInfo = ctx.llm.resolveModelInfo;
   ctx.llm.resolveModelInfo = async (...args) => ({ ...await resolveModelInfo(...args), reasoning });
   const models = createWorkerModels(ctx);

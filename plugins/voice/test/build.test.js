@@ -71,7 +71,7 @@ async function loadClient(native = false, fixture = {}) {
     },
     useState(initial) {
       const index = hook++;
-      if (!(index in states)) states[index] = initial;
+      if (!(index in states)) states[index] = typeof initial === 'function' ? initial() : initial;
       return [states[index], (value) => { states[index] = typeof value === 'function' ? value(states[index]) : value; }];
     },
     useEffect: effectHook, useLayoutEffect: effectHook,
@@ -95,11 +95,18 @@ async function loadClient(native = false, fixture = {}) {
     execCommand(command) { assert.equal(command, 'copy'); if (copyAllowed) clipboard = selectedText; return copyAllowed; },
     head: { appendChild() {} }, documentElement: { dataset: {} },
   };
+  const events = new EventTarget();
+  const operationStates = [];
   const window = {
-    screenVoiceDesktop: fixture.desktop,
-    screenVoiceNative: { setCompact() {}, close() {} },
+    localStorage: fixture.localStorage,
+    screenVoiceDesktop: fixture.nativeDesktop ? { openSocket: () => new WebSocketMock() } : fixture.desktop,
+    screenVoiceNative: {
+      setCompact() {},
+      setOperating(active, returnFocus = false, paused = false) { operationStates.push({ active, returnFocus, paused }); },
+      close() {},
+    },
     location: { search: '', hash: native ? '#screenVoiceNative=1&screenVoiceSession=' + (fixture.sessionId ?? 'session-1') : '', href: 'http://fixture.invalid/', origin: 'http://fixture.invalid' },
-    addEventListener() {}, removeEventListener() {},
+    addEventListener: events.addEventListener.bind(events), removeEventListener: events.removeEventListener.bind(events),
     setInterval(callback, ms) { assert.equal(ms, 1000); const id = Symbol('interval'); intervals.set(id, callback); return id; },
     clearInterval(id) { intervals.delete(id); },
     setTimeout(callback) { const id = Symbol('timeout'); timeouts.set(id, callback); return id; },
@@ -132,13 +139,15 @@ async function loadClient(native = false, fixture = {}) {
     send(message) { this.sent.push(message); }
     close() { this.readyState = 3; this.dispatchEvent(new Event('close')); }
   }
+  const processor = { connect() {}, disconnect() {} };
   class AudioContextMock {
     currentTime = 0;
+    sampleRate = 16_000;
     destination = {};
     async resume() {}
     async close() {}
     createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
-    createScriptProcessor() { return { connect() {}, disconnect() {} }; }
+    createScriptProcessor() { return processor; }
     createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
   }
   class Clock extends Date { static now() { return now; } }
@@ -188,7 +197,8 @@ async function loadClient(native = false, fixture = {}) {
     return tree;
   };
   return {
-    slots, injectedSlots, MarkdownText, Switch, transcript, sockets, microphone, dictionaryDialog,
+    slots, injectedSlots, MarkdownText, Switch, transcript, sockets, microphone, dictionaryDialog, events, operationStates,
+    sendAudio(level = 0) { processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(1024).fill(level) } }); },
     setChatEntries(entries) { chatEntries = entries; for (const listener of chatListeners) listener(); },
     get chatListenerCount() { return chatListeners.size; },
     get clipboard() { return clipboard; },
@@ -361,6 +371,8 @@ test('compiled settings show the voice selector and preserve an existing Bailian
     'dsc-realtime-url', 'dsc-realtime-api-key', 'dsc-tts-voice', 'dsc-realtime-rate',
   ]);
   assert.equal(field(tree, 'api-key').props.type, 'password');
+  assert.equal(find(tree, 'dsc-ark-api-key'), undefined);
+  assert.equal(find(tree, 'dsc-terra-api-key'), undefined);
   assert.equal(field(tree, 'url').props.value, '');
   assert.equal(field(tree, 'rate').props.value, '1.0');
 
@@ -412,6 +424,29 @@ test('compiled settings show the voice selector and preserve an existing Bailian
   assert.equal(field(tree, 'api-key').props.value, '');
   assert.equal(button(tree, '保存').props.disabled, true);
   client.dispose();
+});
+
+test('desktop voice settings only manage the Bailian credential', async t => {
+  const writes = [], requests = [], descriptions = [];
+  const client = await loadClient(false, {
+    nativeDesktop: true,
+    fetch: async (path, options) => {
+      requests.push([path, options]);
+      return { ok: true, json: async () => ({ ok: true, ...normalizeCallSettings(), voices: REALTIME_VOICES, ttsVoices: TTS_VOICES }) };
+    },
+    credentials: {
+      async describe(refs) { descriptions.push(...refs); return { ok: true }; },
+      async set(ref, value) { writes.push([ref, value]); return { ok: true }; },
+    },
+  });
+  t.after(() => client.dispose());
+  client.renderSettings();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(descriptions, [DASHSCOPE_API_KEY_REF]);
+  assert.equal(find(client.renderSettings(), 'dsc-ark-api-key'), undefined);
+  assert.equal(find(client.renderSettings(), 'dsc-terra-api-key'), undefined);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(requests, [['/screen-voice/settings', undefined]]);
 });
 
 test('voice settings and all project session menus share a single saved read-aloud switch', async () => {
@@ -748,6 +783,501 @@ test('finish-speech control tracks readiness, hides on submit, and sends one fra
     assert.equal(client.microphone.stops, 1);
   } finally {
     client.dispose();
+  }
+});
+
+test('Marina shares only during ordinary calls and returns from mouse control with sharing off', async t => {
+  const client = await loadClient(true, {
+    nativeDesktop: true,
+    ready: { type: 'ready', allowOperations: true, allowDesktopControl: true, allowScreenSharing: true,
+      audio: { format: 'pcm_s16le', inputSampleRate: 16_000, outputSampleRate: 24_000 } },
+  });
+  t.after(() => client.dispose());
+  client.renderLiveCall();
+  await new Promise(resolve => setImmediate(resolve));
+  const [socket] = client.sockets;
+  const control = label => findAll(client.renderLiveCall(), node => node.props?.['aria-label'] === label)[0]?.props;
+  assert.doesNotMatch(textContent(client.renderLiveCall()), /打开下方的共享按钮/u);
+  assert.equal(control('共享屏幕')['aria-pressed'], false);
+  control('共享屏幕').onClick();
+  socket.receive({ type: 'screen-sharing.updated', enabled: true });
+  const stale = control('停止共享屏幕');
+  assert.equal(stale['aria-pressed'], true);
+  assert.equal(control('控制桌面').disabled, false);
+  assert.deepEqual(socket.sent.map(JSON.parse), [{ type: 'screen-sharing.set', enabled: true }]);
+  control('控制桌面').onClick();
+  stale.onClick();
+  socket.receive({ type: 'operation.state', active: true, mode: 'continuous', desktop: { mode: 'desktop' } });
+  stale.onClick();
+  socket.receive({ type: 'screen-sharing.updated', enabled: true });
+  assert.equal(control('停止共享屏幕'), undefined);
+  assert.equal(control('共享屏幕'), undefined);
+  assert.equal(socket.sent.length, 2);
+  control('退出操作').onClick();
+  socket.receive({ type: 'call.availability', desktopOnly: true });
+  socket.receive({ type: 'operation.state', active: false, mode: 'hold', message: '' });
+  assert.equal(control('共享屏幕'), undefined);
+  socket.receive({ type: 'call.availability', desktopOnly: false });
+  assert.equal(control('共享屏幕')['aria-pressed'], false);
+  assert.equal(client.sockets.length, 1);
+});
+
+test('Marina desktop control follows the session without exposing model or workflow details', async t => {
+  const client = await loadClient(true, {
+    nativeDesktop: true,
+    localStorage: { getItem: () => 'terra' },
+    ready: { type: 'ready', allowOperations: true, allowDesktopControl: true, allowScreenSharing: false,
+      decisionModels: [{ id: 'configured:' + 'a'.repeat(64), label: 'LegacyVision', providerLabel: 'OldProvider' }],
+      audio: { format: 'pcm_s16le', inputSampleRate: 16_000, outputSampleRate: 24_000 } },
+  });
+  t.after(() => client.dispose());
+  client.renderLiveCall();
+  await new Promise(resolve => setImmediate(resolve));
+  const [socket] = client.sockets;
+  const control = label => findAll(client.renderLiveCall(), node => node.props?.['aria-label'] === label)[0]?.props;
+  const composer = () => findAll(client.renderLiveCall(), node => node.type === 'textarea')[0]?.props;
+  const visibleText = () => textContent(client.renderLiveCall());
+  const sent = () => socket.sent.filter(item => typeof item === 'string').map(JSON.parse);
+
+  assert.equal(findAll(client.renderLiveCall(), node => node.type === 'select').length, 0);
+  assert.doesNotMatch(visibleText(), /Marina|LegacyVision|OldProvider|DeepSeek|百炼|控制整个桌面|Ctrl\+Alt\+Space|停手 1 秒|等你操作完再继续/u);
+  const staleSpeaker = control('关闭扬声器');
+  assert.equal(control('共享屏幕'), undefined);
+  assert.equal(control('控制桌面').disabled, false);
+  composer().onChange({ target: { value: '留到通话里再发' } });
+  control('控制桌面').onClick();
+  control('控制桌面').onClick();
+  client.sendAudio();
+  assert.deepEqual(sent(), [
+    { type: 'operation.control', action: 'desktop', language: 'zh', id: 'desktop' },
+  ]);
+  assert.deepEqual(client.operationStates, [{ active: true, returnFocus: true, paused: false }]);
+
+  socket.receive({ type: 'operation.state', active: true, mode: 'continuous', target: '整个桌面',
+    message: '等你操作完再继续', desktop: { mode: 'desktop', activity: 'interacting', pending: 2, waitUntil: 101000 } });
+  assert.doesNotMatch(visibleText(), /Marina|DeepSeek|整个桌面|待办 2 项|等你操作完再继续|停手 1 秒|Ctrl\+Alt\+Space|暂停/u);
+  assert.equal(client.intervalCount, 0);
+  assert.equal(control('暂停')?.['aria-keyshortcuts'], 'Control+Alt+Space');
+  assert.ok(control('退出操作'));
+  assert.equal(findAll(client.renderLiveCall(), node => node.type === 'select').length, 0);
+
+  socket.receive({ type: 'speaker.updated', enabled: false });
+  assert.equal(composer().value, '');
+  assert.equal(control('桌面控制仅提供文字回复').disabled, true);
+  const count = socket.sent.length;
+  staleSpeaker.onClick();
+  control('桌面控制仅提供文字回复').onClick();
+  assert.equal(socket.sent.length, count);
+  socket.receive({ type: 'speaker.updated', enabled: true });
+  socket.receive({ type: 'speech.turn.started', enabled: true });
+  socket.receive({ type: 'output_audio.started' });
+  assert.equal(control('桌面控制仅提供文字回复')['aria-pressed'], false);
+  assert.doesNotMatch(visibleText(), /正在回复/u);
+  control('静音').onClick();
+  assert.ok(control('打开麦克风'));
+  control('退出操作').onClick();
+  socket.receive({ type: 'operation.state', active: false, mode: 'hold', message: '' });
+  socket.receive({ type: 'speaker.updated', enabled: true });
+  assert.equal(composer().value, '留到通话里再发');
+  assert.equal(control('关闭扬声器').disabled, false);
+});
+
+test('desktop pause, resume and stop stay available as icon controls', async t => {
+  const client = await loadClient(true, {
+    nativeDesktop: true,
+    ready: { type: 'ready', allowOperations: true, allowDesktopControl: true,
+      audio: { format: 'pcm_s16le', inputSampleRate: 16_000, outputSampleRate: 24_000 } },
+  });
+  t.after(() => client.dispose());
+  client.renderLiveCall();
+  await new Promise(resolve => setImmediate(resolve));
+  const [socket] = client.sockets;
+  const control = label => findAll(client.renderLiveCall(), node => node.props?.['aria-label'] === label)[0];
+  const sent = () => socket.sent.filter(item => typeof item === 'string').map(JSON.parse);
+  control('控制桌面').props.onClick();
+  socket.receive({ type: 'operation.state', active: true, mode: 'continuous', desktop: { mode: 'desktop' } });
+  const pause = control('暂停');
+  assert.ok(pause);
+  assert.equal(textContent(pause), '');
+  assert.equal(pause.props['aria-keyshortcuts'], 'Control+Alt+Space');
+  pause.props.onClick();
+  assert.equal(sent().at(-1).action, 'pause');
+
+  socket.receive({ type: 'operation.state', active: true, mode: 'hold', desktop: { mode: 'paused' }, message: '已暂停' });
+  const resume = control('继续控制桌面');
+  assert.ok(resume);
+  assert.equal(textContent(resume), '');
+  assert.equal(resume.props['aria-keyshortcuts'], 'Control+Alt+Space');
+  assert.doesNotMatch(textContent(client.renderLiveCall()), /暂停|继续控制桌面/u);
+  resume.props.onClick();
+  assert.equal(sent().at(-1).action, 'resume');
+
+  socket.receive({ type: 'operation.state', active: true, mode: 'hold', desktop: { mode: 'paused', needsCorrection: true },
+    message: '转写中断，请重说最后一条指令。' });
+  assert.match(textContent(client.renderLiveCall()), /转写中断/u);
+  socket.receive({ type: 'operation.state', active: true, mode: 'hold', desktop: { mode: 'disconnected' },
+    message: '请检查语音设置和网络后重试。' });
+  assert.match(textContent(client.renderLiveCall()), /检查语音设置/u);
+  assert.equal(control('桌面控制仅提供文字回复').props.disabled, true);
+  control('重试连接').props.onClick();
+  assert.equal(sent().at(-1).action, 'resume');
+  socket.receive({ type: 'operation.state', active: true, mode: 'continuous', desktop: { mode: 'desktop' } });
+  assert.doesNotMatch(textContent(client.renderLiveCall()), /转写中断|检查语音设置/u);
+  const stop = control('停止');
+  assert.ok(stop);
+  assert.equal(textContent(stop), '');
+  assert.equal(stop.props['aria-keyshortcuts'], 'Escape');
+  client.events.dispatchEvent(new CustomEvent('screen-voice-shortcuts', { detail: { pause: false, stop: false } }));
+  assert.equal(control('暂停').props['aria-keyshortcuts'], undefined);
+  assert.equal(control('停止').props['aria-keyshortcuts'], undefined);
+  stop.props.onClick();
+  assert.equal(sent().at(-1).action, 'stop');
+  assert.doesNotMatch(textContent(client.renderLiveCall()), /Ctrl\+Alt\+Space|Escape/u);
+});
+
+test('when both modes are unavailable, retry refreshes the session model without a model picker', async t => {
+  const fixture = {
+    nativeDesktop: true,
+    ready: { type: 'ready', allowOperations: true, allowDesktopControl: false, desktopOnly: true,
+      desktopUnavailable: 'Marina 当前会话模型暂不支持桌面控制。', message: '普通语音通话暂不可用',
+      audio: { format: 'pcm_s16le', inputSampleRate: 16_000, outputSampleRate: 24_000 } },
+  };
+  const client = await loadClient(true, fixture);
+  t.after(() => client.dispose());
+  client.renderLiveCall();
+  await new Promise(resolve => setImmediate(resolve));
+  const tree = client.renderLiveCall();
+  const control = findAll(tree, node => node.props?.['aria-label'] === '控制桌面')[0];
+  assert.equal(findAll(tree, node => node.type === 'select').length, 0);
+  assert.equal(control.props.disabled, true);
+  assert.match(textContent(tree), /Marina 当前会话模型暂不支持桌面控制/u);
+  assert.doesNotMatch(textContent(tree), /请选择.*模型|DeepSeek Flash.*整理任务|Ctrl\+Alt\+Space/u);
+  assert.equal(findAll(tree, node => node.type === 'textarea').length, 0);
+  const [idle] = client.sockets;
+  const retry = findAll(tree, node => hasClass(node, 'dsc-call-retry'))[0].props.onClick;
+  fixture.ready = { ...fixture.ready, allowDesktopControl: true, desktopOnly: false, desktopUnavailable: undefined };
+  retry();
+  retry();
+  assert.equal(idle.readyState, 3);
+  assert.equal(client.sockets.length, 2);
+  await new Promise(resolve => setImmediate(resolve));
+  idle.receive({ type: 'call.availability', desktopOnly: true, message: 'stale connection' });
+  const restored = client.renderLiveCall();
+  assert.doesNotMatch(textContent(restored), /stale connection|暂不支持桌面控制/u);
+  assert.equal(findAll(restored, node => hasClass(node, 'dsc-call-retry')).length, 0);
+  assert.equal(findAll(restored, node => node.type === 'textarea').length, 1);
+  assert.equal(findAll(restored, node => node.props?.['aria-label'] === '控制桌面')[0].props.disabled, false);
+});
+
+test('desktop commands have a separate draft, pause while editing and resume only on explicit send', async t => {
+  const client = await loadClient(true, {
+    nativeDesktop: true,
+    ready: { type: 'ready', allowOperations: true, allowDesktopControl: true,
+      audio: { format: 'pcm_s16le', inputSampleRate: 16_000, outputSampleRate: 24_000 } },
+  });
+  t.after(() => client.dispose());
+  client.renderLiveCall();
+  await new Promise(resolve => setImmediate(resolve));
+  const [socket] = client.sockets;
+  const control = label => findAll(client.renderLiveCall(), node => node.props?.['aria-label'] === label)[0]?.props;
+  const composer = () => findAll(client.renderLiveCall(), node => node.type === 'textarea')[0]?.props;
+  const send = () => control('发送并继续控制');
+  const state = (mode, channel = 'hold') => socket.receive({
+    type: 'operation.state', active: true, mode: channel, desktop: { mode },
+  });
+  const latest = () => JSON.parse(socket.sent.at(-1));
+  const enter = { key: 'Enter', nativeEvent: { isComposing: false }, preventDefault() {} };
+  const chat = composer();
+  chat.onChange({ target: { value: '普通通话草稿' } });
+  control('控制桌面').onClick();
+  state('desktop');
+  assert.equal(composer().placeholder, '输入桌面指令…');
+  assert.equal(composer().value, '');
+  composer().onChange({ target: { value: '选择第二行' } });
+  assert.ok(send().disabled, 'cannot resume while connecting');
+  state('desktop', 'continuous');
+  composer().onFocus();
+  assert.equal(latest().action, 'pause');
+  state('paused');
+  const paused = socket.sent.length;
+  composer().onKeyDown({ ...enter, nativeEvent: { isComposing: true } });
+  composer().onKeyUp(enter);
+  composer().onKeyDown({ ...enter, shiftKey: true });
+  composer().onKeyUp(enter);
+  composer().onKeyDown(enter);
+  composer().onKeyDown({ ...enter, repeat: true });
+  assert.equal(socket.sent.length, paused, 'wait for Enter release, ignoring IME confirmation and Shift+Enter');
+  composer().onKeyUp(enter);
+  composer().onKeyUp(enter);
+  assert.equal(socket.sent.length, paused + 1);
+  assert.deepEqual(latest(), { type: 'operation.control', action: 'desktopText', text: '选择第二行', buffering: true });
+  assert.equal(composer().value, '');
+  assert.match(textContent(client.renderLiveCall()), /选择第二行/u);
+  assert.deepEqual(client.operationStates.at(-1), { active: true, returnFocus: true, paused: false });
+  state('desktop', 'continuous');
+  composer().onFocus();
+  composer().onChange({ target: { value: '  向右移动一格 ' } });
+  const click = send().onClick;
+  click();
+  click();
+  assert.deepEqual(latest(), { type: 'operation.control', action: 'desktopText', text: '向右移动一格', buffering: true });
+  assert.equal(client.operationStates.filter(event => event.returnFocus).length, 3);
+  state('paused');
+  composer().onChange({ target: { value: '长'.repeat(4001) } });
+  const count = socket.sent.length;
+  send().onClick();
+  assert.match(textContent(client.renderLiveCall()), /4000/u);
+  assert.equal(composer().value.length, 4001);
+  composer().onChange({ target: { value: '待发桌面指令' } });
+  const stale = send().onClick;
+  control('静音').onClick();
+  assert.equal(send().disabled, false, 'muting the microphone keeps desktop text usable');
+  control('打开麦克风').onClick();
+  state('disconnected');
+  assert.equal(composer(), undefined);
+  stale();
+  socket.receive({ type: 'operation.state', active: false, message: '' });
+  stale();
+  assert.equal(composer().value, '普通通话草稿');
+  assert.equal(socket.sent.length, count);
+});
+
+test('Marina keyboard recall focuses only a paused desktop command and returns focus on send', async t => {
+  const client = await loadClient(true, {
+    nativeDesktop: true,
+    ready: { type: 'ready', allowOperations: true, allowDesktopControl: true,
+      audio: { format: 'pcm_s16le', inputSampleRate: 16_000, outputSampleRate: 24_000 } },
+  });
+  t.after(() => client.dispose());
+  client.renderLiveCall();
+  await new Promise(resolve => setImmediate(resolve));
+  const [socket] = client.sockets;
+  const control = label => findAll(client.renderLiveCall(), node => node.props?.['aria-label'] === label)[0]?.props;
+  const composer = () => findAll(client.renderLiveCall(), node => node.type === 'textarea')[0].props;
+  const recall = () => client.events.dispatchEvent(new Event('screen-voice-command'));
+  const state = mode => {
+    socket.receive({
+      type: 'operation.state', active: true, mode: mode === 'paused' ? 'hold' : 'continuous',
+      desktop: { mode },
+    });
+    client.renderLiveCall();
+  };
+  control('控制桌面').onClick();
+  state('desktop');
+  const focusEvents = [];
+  composer().ref.current = {
+    style: { setProperty() {} }, scrollHeight: 36,
+    focus() { focusEvents.push('focus'); composer().onFocus(); },
+    blur() { focusEvents.push('blur'); },
+  };
+  recall();
+  assert.deepEqual(focusEvents, [], 'recall during active control must leave the target focused');
+  const beforePause = socket.sent.length;
+  state('paused');
+  assert.deepEqual(client.operationStates.at(-1), { active: true, returnFocus: false, paused: true });
+  assert.deepEqual(focusEvents, [], 'takeover alone does not steal the keyboard');
+  recall();
+  assert.deepEqual(focusEvents, ['focus']);
+  assert.equal(socket.sent.length, beforePause, 'recall does not send another pause or resume');
+  composer().onChange({ target: { value: '移动到下一行' } });
+  control('发送并继续控制').onClick();
+  assert.deepEqual(JSON.parse(socket.sent.at(-1)), { type: 'operation.control', action: 'desktopText', text: '移动到下一行', buffering: true });
+  assert.deepEqual(client.operationStates.at(-1), { active: true, returnFocus: true, paused: false });
+  assert.deepEqual(focusEvents, ['focus', 'blur']);
+  state('desktop');
+  recall();
+  state('paused');
+  socket.receive({ type: 'operation.state', active: false });
+  client.renderLiveCall();
+  recall();
+  assert.deepEqual(focusEvents, ['focus', 'blur'], 'resume and exit both remove the recall listener');
+});
+
+test('Marina delivers the spoken opening before live PCM without delaying corrections or replaying stale audio', async t => {
+  const client = await loadClient(true, {
+    nativeDesktop: true,
+    ready: { type: 'ready', allowOperations: true, allowDesktopControl: true,
+      audio: { format: 'pcm_s16le', inputSampleRate: 16_000, outputSampleRate: 24_000 } },
+  });
+  t.after(() => client.dispose());
+  client.renderLiveCall();
+  await new Promise(resolve => setImmediate(resolve));
+  const [socket] = client.sockets;
+  const control = label => findAll(client.renderLiveCall(), node => node.props?.['aria-label'] === label)[0].props;
+  const state = (mode, channel = 'hold') => socket.receive({
+    type: 'operation.state', active: true, mode: channel, desktop: { mode },
+  });
+  const levels = () => socket.sent.filter(value => typeof value !== 'string').map(value => new Int16Array(value)[0]);
+  control('控制桌面').onClick();
+  client.sendAudio(1);
+  state('desktop');
+  client.sendAudio(-1);
+  state('desktop', 'continuous');
+  assert.deepEqual(levels(), [32767, -32767], 'bounded ASR catch-up drains before live audio');
+  for (let i = 1; i <= 8; i++) {
+    client.sendAudio(0);
+    assert.equal(levels().length, i + 2);
+  }
+  assert.deepEqual(levels(), [32767, -32767, ...Array(8).fill(0)]);
+  state('disconnected');
+  client.sendAudio(1);
+  state('desktop', 'continuous');
+  client.sendAudio(0.5);
+  assert.equal(levels().at(-1), 16384);
+  const resume = () => findAll(client.renderLiveCall(), node => node.type === 'button'
+    && node.props?.['aria-label'] === '继续控制桌面')[0].props.onClick();
+  state('paused');
+  resume();
+  client.sendAudio(1);
+  control('静音').onClick();
+  state('desktop', 'continuous');
+  control('打开麦克风').onClick();
+  client.sendAudio(0);
+  assert.equal(levels().at(-1), 0);
+  state('paused');
+  resume();
+  client.sendAudio(1);
+  client.advance(4001);
+  state('desktop', 'continuous');
+  assert.match(textContent(client.renderLiveCall()), /请重新说一遍/u);
+  assert.equal(JSON.parse(socket.sent.at(-1)).action, 'pause');
+  state('desktop', 'continuous');
+  client.sendAudio(-0.5);
+  assert.equal(levels().at(-1), 0, 'a command suffix alone must not be sent after losing its prefix');
+  state('paused');
+  resume();
+  client.sendAudio(-0.5);
+  state('desktop', 'continuous');
+  assert.equal(levels().at(-1), -16383, 'only a fresh command is accepted after explicit resume');
+});
+
+test('resume and fast typed corrections flush opening PCM once and never send a truncated command', async t => {
+  const client = await loadClient(true, {
+    nativeDesktop: true,
+    ready: { type: 'ready', allowOperations: true, allowDesktopControl: true,
+      audio: { format: 'pcm_s16le', inputSampleRate: 16_000, outputSampleRate: 24_000 } },
+  });
+  t.after(() => client.dispose());
+  client.renderLiveCall();
+  await new Promise(resolve => setImmediate(resolve));
+  const [socket] = client.sockets;
+  const button = label => findAll(client.renderLiveCall(), node => node.props?.['aria-label'] === label)[0].props;
+  const state = (mode, openingAudio) => socket.receive({
+    type: 'operation.state', active: true, mode: mode === 'desktop' && openingAudio === undefined ? 'continuous' : 'hold',
+    desktop: { mode, openingAudio },
+  });
+  const latest = () => JSON.parse(socket.sent.at(-1));
+  const audio = () => socket.sent.filter(frame => typeof frame !== 'string').map(frame => new Int16Array(frame)[0]);
+  const resume = () => client.events.dispatchEvent(new Event('screen-voice-resume'));
+  button('控制桌面').onClick();
+  state('desktop');
+  button('桌面指令').onFocus();
+  button('桌面指令').onChange({ target: { value: '改看第二条' } });
+  button('发送并继续控制').onClick();
+  assert.equal(latest().buffering, true);
+  client.sendAudio(1);
+  state('paused');
+  client.sendAudio(-1);
+  state('desktop', 5);
+  assert.deepEqual(audio(), [32767, -32767]);
+  assert.deepEqual(latest(), { type: 'audio.ready', revision: 5 });
+  client.sendAudio(0);
+  state('desktop');
+  assert.deepEqual(audio(), [32767, -32767, 0]);
+  state('paused');
+  resume();
+  assert.equal(latest().buffering, true);
+  for (let frame = 0; frame < 63; frame++) client.sendAudio(1);
+  state('desktop', 6);
+  assert.equal(latest().action, 'pause', 'more than four seconds by sample count');
+  assert.equal(latest().openingLost, true);
+  state('paused');
+  resume();
+  client.sendAudio(1);
+  state('disconnected');
+  assert.match(textContent(client.renderLiveCall()), /开头的语音未送达/u);
+  resume();
+  client.sendAudio(0.5);
+  state('desktop');
+  assert.deepEqual(audio(), [32767, -32767, 0, 16384]);
+  state('paused');
+  resume();
+  client.sendAudio(1);
+  button('退出操作').onClick();
+  state('desktop', 7);
+  assert.equal(latest().action, 'exit');
+  assert.equal(audio().length, 4);
+});
+
+test('desktop-only mode opens the microphone on demand and stops transmitting during pause, loss and exit', async t => {
+  const client = await loadClient(true, {
+    nativeDesktop: true,
+    ready: { type: 'ready', allowOperations: true, allowDesktopControl: true, desktopOnly: true,
+      audio: { format: 'pcm_s16le', inputSampleRate: 16_000, outputSampleRate: 24_000 } },
+  });
+  t.after(() => client.dispose());
+  client.renderLiveCall();
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  const [socket] = client.sockets;
+  const field = label => findAll(client.renderLiveCall(), node => node.props?.['aria-label'] === label)[0]?.props;
+  const button = label => findAll(client.renderLiveCall(), node => node.type === 'button' && node.props?.['aria-label'] === label)[0]?.props;
+  const state = (mode, channel = 'hold') => socket.receive({
+    type: 'operation.state', active: true, mode: channel, desktop: { mode },
+  });
+  const audioCount = () => socket.sent.filter(value => typeof value !== 'string').length;
+  assert.equal(findAll(client.renderLiveCall(), node => node.type === 'textarea').length, 0);
+  field('控制桌面').onClick();
+  assert.equal('decisionModel' in JSON.parse(socket.sent.at(-1)), false);
+  await flush();
+  client.sendAudio(1);
+  state('desktop');
+  await flush();
+  client.sendAudio();
+  assert.equal(audioCount(), 0);
+  state('desktop', 'continuous');
+  client.sendAudio();
+  assert.equal(audioCount(), 3);
+  assert.equal(new Int16Array(socket.sent.find(frame => typeof frame !== 'string'))[0], 32767, 'initial phrase starts at the button press');
+  button('暂停').onClick();
+  client.sendAudio();
+  state('paused');
+  client.sendAudio();
+  assert.equal(audioCount(), 3);
+  button('继续控制桌面').onClick();
+  assert.equal(JSON.parse(socket.sent.at(-1)).action, 'resume');
+  state('disconnected');
+  assert.equal(client.microphone.stops, 1);
+  button('重试连接').onClick();
+  assert.equal(JSON.parse(socket.sent.at(-1)).action, 'resume');
+  state('desktop', 'continuous');
+  await flush();
+  client.sendAudio(0.5);
+  assert.equal(audioCount(), 4);
+  assert.equal(new Int16Array(socket.sent.at(-1))[0], 16384, 'clears pending audio before reconnect');
+  field('退出操作').onClick();
+  state('desktop', 'continuous');
+  client.sendAudio();
+  assert.equal(audioCount(), 4, 'late status cannot restart input during exit');
+  socket.receive({ type: 'operation.state', active: false, message: '' });
+  assert.equal(client.microphone.stops, 2);
+});
+
+test('web and Worker calls ignore operation events even when the flag is present', async t => {
+  for (const nativeDesktop of [true, false]) {
+    const client = await loadClient(true, {
+      nativeDesktop,
+      ready: { type: 'ready', worker: nativeDesktop, allowOperations: true,
+        audio: { format: 'pcm_s16le', inputSampleRate: 16_000, outputSampleRate: 24_000 } },
+    });
+    t.after(() => client.dispose());
+    client.renderLiveCall();
+    await new Promise(resolve => setImmediate(resolve));
+    client.sockets[0].receive({ type: 'operation.state', active: true, mode: 'hold', message: '操作' });
+    assert.doesNotMatch(textContent(client.renderLiveCall()), /操作|按住说话/u);
+    assert.equal(findAll(client.renderLiveCall(), node => hasClass(node, 'dsc-control-mouse')).length, 0);
+    assert.equal(findAll(client.renderLiveCall(), node => hasClass(node, 'dsc-desktop-model')).length, 0);
+    assert.deepEqual(client.operationStates, []);
   }
 });
 

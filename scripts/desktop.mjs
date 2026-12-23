@@ -13,6 +13,7 @@ function launch(executable) {
     cwd: root,
     env: {
       ...process.env,
+      WORKPAI_DEVELOPMENT: '1',
       WORKPAI_NODE_PATH: process.env.WORKPAI_NODE_PATH || process.execPath,
     },
     stdio: 'inherit',

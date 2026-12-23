@@ -2,7 +2,8 @@ import { normalizeWindowScreenshot, resolveScreenshotRegion } from './regions.mj
 
 // Capture a single identified window. The first enumeration requests no pixels.
 export async function captureOpenWindow(getSources, captureFrame, input, signal, approve) {
-  const options = normalizeWindowScreenshot(input);
+  const { expectedHwnd, ...request } = input ?? {};
+  const options = normalizeWindowScreenshot(request);
   if (!options) throw new Error('请提供测试窗口的准确标题及有效的截图区域。');
   const { title, region } = options;
   signal.throwIfAborted();
@@ -12,11 +13,13 @@ export async function captureOpenWindow(getSources, captureFrame, input, signal,
   const targets = windows.filter(source => source.name === title);
   if (targets.length !== 1) throw new Error(targets.length ? '有多个同名窗口，请给测试窗口使用独立的标题。' : '找不到指定的测试窗口，请确认标题并打开窗口。');
   const { id } = targets[0];
+  if (expectedHwnd !== undefined && id.split(':')[1] !== String(expectedHwnd)) throw new Error('测试窗口与已批准的目标不一致。');
   if (!await approve({ title, region })) return { status: 'skipped', reason: '本次测试窗口截图未获批准或已取消。' };
   signal.throwIfAborted();
   const sources = await getSources(listOptions);
   signal.throwIfAborted();
-  const source = sources.find(item => item.id === id && item.name === title);
+  const current = sources.filter(item => item.name === title);
+  const source = current.length === 1 && current[0].id === id && current[0];
   if (!source) throw new Error('窗口已变更或无法捕获。请还原测试窗口并重试。');
   const screenshot = await captureFrame(source, region, signal);
   signal.throwIfAborted();

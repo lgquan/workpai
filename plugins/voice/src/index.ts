@@ -62,7 +62,7 @@ function pruneVoiceInputs(inputs: Map<string, VoiceInput>, keep: string) {
  * voice 屏幕讲解悬浮窗。
  *
  * 拼装三样现成的东西：
- *   1. ffmpeg（~/.dsh/tools/ffmpeg/bin）单帧截屏；Electron 悬浮窗启用截图保护；
+ *   1. ffmpeg（~/.dsh/tools/ffmpeg/bin）单帧截屏，截图保护由 Electron 窗口宿主配置；
  *   2. DSH 标准会话 prompt（sessionController.prompt, mode=queue），
  *      悬浮窗里的文字和截图作为普通用户消息进入会话；
  *   3. 附件交付（attachments.saveImage + 工具 output.render），截图自动进模型上下文。
@@ -119,7 +119,7 @@ const DESKTOP_CALL_ANSWER_GUIDANCE = [
 
 export { prepareBailianTranscription } from './voice-transcription.js';
 
-export const inject = ['attachments', 'sessionController', 'screenVoice', 'agents', 'systemPrompt'];
+export const inject = ['attachments', 'sessionController', 'screenVoice', 'agents', 'agentDefaultModel', 'systemPrompt'];
 
 export function buildNativeUrl(origin: string, sessionId: string, authenticatedUrl: (url: string) => string) {
   const url = new URL(origin);
@@ -163,6 +163,7 @@ export async function ensureCallAgent(
   sessionController: SessionControllerPort | null | undefined,
   sessionId: string,
   signal = new AbortController().signal,
+  agentDefaultModel?: HostServices['agentDefaultModel'] | null,
 ) {
   let agent = agents?.get?.(sessionId);
   if (agent) return agent;
@@ -171,7 +172,7 @@ export async function ensureCallAgent(
   const projection = await sessionController.projections({ sessionId }, signal);
   const state = projection?.values?.modelSelection;
   // 仅恢复宿主保存的选择；未配置的新会话才查询宿主默认模型。
-  const selection = state?.pending ?? state?.lastUsed ?? (await sessionController.modelCatalog())?.default;
+  const selection = state?.pending ?? state?.lastUsed ?? agentDefaultModel?.currentSelection();
   if (!selection?.provider || !selection?.model) return null;
   await sessionController.selectModel({ sessionId, ...selection });
   agent = agents?.get?.(sessionId);
@@ -641,7 +642,7 @@ export async function apply(ctx: PluginContext, config: { env?: NodeJS.ProcessEn
     };
     try {
       const agents = serviceOf(ctx, 'agents');
-      const agent = await ensureCallAgent(agents, sc, sessionId);
+      const agent = await ensureCallAgent(agents, sc, sessionId, signal, serviceOf(ctx, 'agentDefaultModel'));
       const selection = agent?.model?.current?.();
       if (!selection) return rejected('call-session-unavailable');
 
@@ -649,7 +650,8 @@ export async function apply(ctx: PluginContext, config: { env?: NodeJS.ProcessEn
       let png = null;
       if (!signal?.aborted && shouldCapture()) {
         try {
-          png = await captureScreen(ffmpeg.path, { maxWidth: null });
+          const nativeCapture = voiceId ? voice?.captureSharedScreen?.(voiceId) : undefined;
+          png = await (nativeCapture ?? captureScreen(ffmpeg.path, { maxWidth: null }));
         } catch (error) {
           if (shouldCapture()) {
             const reason = String((error as { message?: unknown })?.message ?? error).slice(0, 160);
@@ -661,13 +663,9 @@ export async function apply(ctx: PluginContext, config: { env?: NodeJS.ProcessEn
       }
       if (signal?.aborted || (voiceId && activeVoiceBySession.get(sessionId) !== voiceId)) return rejected('no-active-voice-session');
       const content = callPromptContent(text, png);
+      signal?.throwIfAborted();
       callTurns.mark(requestId, sessionId, voiceId, voiceId ? text : undefined);
-      try {
-        await submitCallTurn(sc, sessionId, content, { requestId, signal });
-      } catch (error) {
-        callTurns.abandon(requestId);
-        throw error;
-      }
+      await submitCallTurn(sc, sessionId, content, { requestId, signal });
       log(`question submitted: ${png ? 'screenshot attached' : 'text only'}`);
       return { ok: true, requestId, captured: Boolean(png), screenSharing: Boolean(png) };
     } catch (e) {
@@ -1102,7 +1100,8 @@ export async function apply(ctx: PluginContext, config: { env?: NodeJS.ProcessEn
               return;
             }
             if (task?.state === 'running' && chat && await handleBusyInput(voice, session, state, task, chat, id, input, complete, committed)) return;
-            const requestId = (committed ? 'screen-voice-committed-' : 'screen-voice-') + randomUUID();
+            const prefix = committed ? 'screen-voice-committed-' : 'screen-voice-';
+            const requestId = prefix + randomUUID();
             state.requestId = requestId;
             voiceRequests.set(requestId, { input: state, voiceId: session.id });
             const result = await injectUser(input, sessionId, { capture, voiceId: session.id, signal, requestId });

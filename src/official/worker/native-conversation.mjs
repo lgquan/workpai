@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { appendPluginRecord } from '@deepseek-ai/dsh-session';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 import {
   DEFAULT_SESSION_LOG_COMPRESSION_LEVEL, SESSION_LOG_EXPORT_PATH,
   serializeSessionLog, sessionLogExportDeps, sessionLogZipFilename, streamSessionLogZip,
@@ -8,6 +8,7 @@ import {
 import { snapshotSubagentDescriptor } from '@deepseek-ai/dsh-subagent';
 import { resolveFfmpeg } from 'voice/binaries';
 import { captureScreen } from 'voice/capture';
+import { prepareTransientSession } from './transient-session.mjs';
 import { WorkerError } from './errors.mjs';
 import { createNativeWorkerHistory } from './native-history.mjs';
 import { appendConversationTitle, generateConversationTitle, initialConversationTitle } from './conversation-title.mjs';
@@ -447,7 +448,7 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
         view = views.get(sessionId);
         if (!view) {
           const worktree = direct && worktrees?.location(conversationId, cwd);
-          const session = ctx.sessions.prepare(sessionId, {
+          const session = prepareTransientSession(ctx, sessionId, {
             meta: direct ? { cwd: worktree || cwd }
               : { cwd, origin: 'subagent', parentSession: conversationId, delegationDepth: 1 },
           });

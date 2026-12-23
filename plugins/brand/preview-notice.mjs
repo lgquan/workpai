@@ -1,11 +1,11 @@
 const welcomeCopy = {
   zh: {
     title: '欢迎使用 WorkPai',
-    intro: '使用 AI 前，请在「设置 → 模型」中添加模型提供商，填入自己的 API 密钥。',
+    intro: '在「设置 → 模型」中添加提供商并填写 API 密钥，然后在会话输入框右上角选择模型。',
     entries: [
-      ['临时会话', '切到「临时会话」，点击右上角的新建按钮，直接发文件、提问题。'],
-      ['项目', '添加本地文件夹，在项目里和 AI 一起写文档、改代码、跟进任务。'],
-      ['Marina', '点击首页或左上角的海獭，请她跨项目查进度、跟进任务并汇报结果。'],
+      ['Marina', '点击首页或左上角的海獭，让你的个人助理跟进各个项目，向你汇报进展。'],
+      ['项目', '添加本地文件夹，和 AI 一起写文档、改代码。'],
+      ['聊天', '点击这一栏右上角的「新会话」，就能提问或发文件。'],
     ],
     note: '内容由 AI 生成，请仔细甄别。',
     later: '稍后设置',
@@ -13,11 +13,11 @@ const welcomeCopy = {
   },
   en: {
     title: 'Welcome to WorkPai',
-    intro: 'Add a model provider with your API key. You can change it later in Settings → Models.',
+    intro: 'Add a provider and your API key in Settings → Models, then choose a model at the top right of the message box.',
     entries: [
-      ['Temporary chats', 'Select Chats and click the new chat button at the top right to ask a question or share a file.'],
-      ['Projects', 'Add a local folder to work with AI on documents, code and tasks.'],
-      ['Marina', 'Click the otter on the home screen or at the top left to ask Marina to check project progress and follow up on tasks.'],
+      ['Marina', 'Click the otter on the home screen or at the top left. Your personal assistant can follow up on tasks and report progress across projects.'],
+      ['Projects', 'Add a local folder to write documents and code with AI.'],
+      ['Chats', 'Click New session at the top right to ask a question or share a file.'],
     ],
     note: 'Please review AI-generated content carefully.',
     later: 'Set up later',
@@ -33,6 +33,7 @@ function renderWelcome({ createElement: h, Modal, Button, props, state, finish }
     if (!await controller.acknowledge()) return;
     finish();
     if (configure) openSection('models');
+    window.dispatchEvent(new Event('workpai:welcome-complete'));
   }
   return h(Modal, { title: copy.title, focusTitle: true },
     h('div', { className: 'workpai-welcome' },
@@ -51,15 +52,15 @@ export function previewNoticeAdapter(bundle) {
   return source => {
     // The main window owns onboarding. In the voice window an invisible modal
     // would make the entire call UI inert.
-    const desktopGuard = 'if(!(`dshDesktop`in globalThis))';
+    const desktopGuard = 'if(!nativeShell)';
     const registration = desktopGuard + 'ctx.slots.inject(`settings.onboarding`,()=>ctx.slots.register({name:`settings.onboarding`,id:`welcome-notice`';
     if (source.split(registration).length !== 2) throw new Error('DSH preview notice registration anchor changed.');
     const injection = 'const welcomeInjected=()=>({controller:welcomeController,hooks:{welcome:welcomeController.store},t';
-    const start = source.indexOf('const acknowledge=async()=>{if(await controller.acknowledge())finish()}');
+    const start = source.indexOf('const paragraphs=t(`welcomeBody`).split(');
     const end = source.indexOf('}const WELCOME_NOTICE_SETTINGS_NAMESPACE=', start);
     if (source.split(injection).length !== 2 || start < 0 || end < 0) throw new Error('DSH preview notice render contract changed.');
     const render = `return (${renderWelcome.toString()})({createElement:react.createElement,Modal:OnboardingModal,`
-      + 'Button:_deepseek_ai_dsh_client_ui_primitives.Button,props,state,finish})';
+      + 'Button:_deepseek_ai_dsh_client_ui_primitives_client.Button,props,state,finish})';
     const copy = `${JSON.stringify(welcomeCopy)}[ctx.locale.resolveText({zh:"zh",en:"en"})]`;
     return (source.slice(0, start) + render + source.slice(end))
       .replace(injection, () => `${injection},copy:${copy}`)

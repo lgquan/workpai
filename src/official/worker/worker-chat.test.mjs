@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Session } from '@deepseek-ai/dsh-session';
+
+import { createTestSession } from '../test/session-fixture.mjs';
 import { handleWorkerRequest } from './api.mjs';
 import { ClaudeContextWindowError } from './claude.mjs';
 import { createNativeWorkerHistory } from './native-history.mjs';
@@ -168,17 +169,17 @@ test('project composer loads explicit DSH skills per turn and preserves the user
     return { sessionId: sdkSession, text: 'Done' };
   }, { async readProjectSkill(scope, cwd, name) {
     lookups.push({ scope, cwd, name });
-    if (name === 'office') return { name, content: 'Office instructions' };
+    if (name === 'office' || name === 'office-xlsx') return { name: 'office', provider: 'dsh-office', content: 'Office instructions' };
   } });
   const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace };
-  for (const text of ['/office /office /unknown handle the attachment', 'Continue normally', '@技能:install-guide 请检查配置']) {
+  for (const text of ['/office /office /office-xlsx /unknown handle the attachment', 'Continue normally', '@技能:install-guide 请检查配置']) {
     const id = randomUUID();
     await fixture.service.createWorkerSession({ ...scope, id, text, fromProjectComposer: true, resolveModel: () => selectedModel });
     await workerStatus(fixture.request, `${sessionPath(scope.conversationId, scope.workerId)}/${id}`, 'completed');
   }
-  assert.deepEqual(lookups, ['office', 'unknown'].map(name => ({ scope, cwd: fixture.workspace, name })));
+  assert.deepEqual(lookups, ['office', 'office-xlsx', 'unknown'].map(name => ({ scope, cwd: fixture.workspace, name })));
   assert.deepEqual(runs, [
-    { prompt: '/office /office /unknown handle the attachment', names: ['office'], requested: [] },
+    { prompt: '/office /office /office-xlsx /unknown handle the attachment', names: ['office'], requested: [] },
     { prompt: 'Continue normally', names: undefined, requested: [] },
     { prompt: '@技能:install-guide 请检查配置', names: undefined, requested: ['install-guide'] },
   ]);
@@ -323,7 +324,7 @@ test('project continuation targets the last stopped turn once and hands off evid
   assert.deepEqual(memory.entries.map(row => row.text), ['Implement the landing page', 'Done']);
   assert.deepEqual(memory.turns.map(turn => turn.id), [`user:${first}`]);
   for (const live of [false, true]) {
-    const session = Session.create('project-resume');
+    const session = createTestSession('project-resume');
     const history = createNativeWorkerHistory({ session, projectQueue: true });
     if (live) history.sync({ entries: [{ ...finished.entries[0], turnOutcome: undefined }], task: { status: 'running' } });
     history.sync(finished);
@@ -979,7 +980,7 @@ test('project steering moves only the selected queue row and delivers direct inp
     ...scope, id, text, mode, fromProjectComposer: true, resolveModel: () => selectedModel,
   });
   const steer = id => fixture.service.updateProjectQueue({ ...scope, itemId: 'user:' + id, action: { kind: 'steer' } });
-  const session = Session.create('project-steering');
+  const session = createTestSession('project-steering');
   const history = createNativeWorkerHistory({ session, projectQueue: true });
   const sync = async () => history.sync(await fixture.service.readWorkerSession(scope));
   const inbox = target => session.snapshotEvents().filter(event => event.type === 'agent/inbox/spliced' && event.data.target === target)
@@ -1337,7 +1338,7 @@ test('project voice projects only messages waiting behind earlier work into the 
   }, { workerOnly: true });
   t.after(() => acceptFirstInput.resolve());
   const scope = { conversationId: 'session-main', cwd: fixture.workspace, workerId: projectWorkerId, resolveModel: () => selectedModel };
-  const session = Session.create('project-voice-inbox');
+  const session = createTestSession('project-voice-inbox');
   const history = createNativeWorkerHistory({ session, projectQueue: true });
   const sync = async () => history.sync(await fixture.service.readWorkerSession(scope));
   const inbox = () => session.snapshotEvents().filter(event => event.type === 'agent/inbox/spliced');
@@ -2255,6 +2256,307 @@ test('browser checks return screenshots and approve one follow-up after a page e
   while (!outcomes.has(groupPrompt)) await delay(10, undefined, { signal: t.signal });
   assert.deepEqual(outcomes.get(groupPrompt), ['skipped', 'skipped', 'skipped', 'skipped']);
   assert.equal(checks.length, 4);
+});
+
+test('only full-access project turns can approve one test window and retain the selected screenshot', { timeout: 15_000 }, async t => {
+  const target = { title: 'Test application', path: 'example.exe', pid: 123, hwnd: '345', started: 'test' };
+  const inspect = { title: target.title, action: 'inspect' };
+  const image = { width: 1, height: 1, attachmentId: 'a'.repeat(64), mediaType: 'image/png', name: 'result.png' };
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC';
+  const log = [];
+  const fixture = await workerFixture(t, async input => {
+    const { signal, onEvent, checkTestWindow, prompt, promptId } = input;
+    await onEvent({ type: 'started', sessionId: sdkSession });
+    await onEvent({ type: 'chat-input', id: promptId });
+    if (input.access !== 'full-access') {
+      assert.equal(checkTestWindow, undefined);
+      assert.equal(typeof input.captureTestWindow, 'function');
+      return { sessionId: sdkSession, text: 'Screenshots only' };
+    }
+    const page = await checkTestWindow(inspect, signal);
+    if (prompt === 'deny') {
+      assert.equal(page.status, 'skipped');
+      await assert.rejects(checkTestWindow(inspect, signal), /已结束/);
+      return { sessionId: sdkSession, text: 'Declined' };
+    }
+    assert.equal(page.status, 'completed');
+    await assert.rejects(checkTestWindow({ ...inspect, title: 'Other' }, signal), /已批准/);
+    await checkTestWindow({ ...inspect, action: 'invoke', target: 'save' }, signal);
+    await assert.rejects(input.captureTestWindow({ title: 'Other' }, signal), /授权/);
+    const capture = await input.captureTestWindow({ title: target.title }, signal);
+    const replyImages = capture.frames.map(frame => frame.attachment);
+    const text = 'Saved';
+    fixture.history.set(sdkSession, [{ id: 'assistant:verified', type: 'assistant', text, at: new Date().toISOString() }]);
+    await onEvent({ type: 'chat-turn', inputIds: [promptId], status: 'completed', output: text,
+      assistantId: 'verified', assistantIds: ['verified'], replyImages });
+    return { sessionId: sdkSession, text };
+  }, {
+    worktrees: { executionDirectory: async (_id, cwd) => cwd, location: (_id, cwd) => cwd },
+    windowDriver: async () => ({
+      resolveWindow: () => target,
+      createWindowSession({ window }) {
+        assert.deepEqual(window, target);
+        return { run({ action }) { log.push(action); return { controls: [] }; }, close() { log.push('closed'); } };
+      },
+    }),
+    attachments: { async saveImage() { return image; }, async readImage() { return { data: Buffer.from(png, 'base64') }; } },
+    async captureTestWindow({ title, expectedHwnd }) {
+      assert.equal(expectedHwnd, target.hwnd);
+      return { title, png, width: 1, height: 1, status: 'completed' };
+    },
+  });
+  const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace };
+  const setAccess = access => fixture.service.saveSessionWorker(scope.conversationId, scope.workerId, scope.cwd, { access }, true);
+  const run = text => fixture.service.runProjectWorker({ ...scope, id: randomUUID(), text, resolveModel: () => selectedModel });
+  for (const access of ['read-only', 'workspace-write']) {
+    await setAccess(access);
+    assert.equal((await run(access)).status, 'completed');
+  }
+  await setAccess('full-access');
+  for (const decision of ['deny', 'allow']) {
+    const task = run(decision);
+    let approval;
+    while (!approval) {
+      const snapshot = await fixture.service.snapshot(scope.conversationId, scope.cwd);
+      approval = snapshot.workerApprovals?.[projectWorkerId]?.[0];
+      if (!approval) await delay(20, undefined, { signal: t.signal });
+    }
+    assert.equal(approval.tool, 'TestWindow');
+    assert.equal(approval.path, target.title);
+    assert.equal(approval.scope, target.path);
+    await fixture.service.decideFileApproval({ ...scope, id: approval.id, decision });
+    const result = await task;
+    assert.equal(result.status, 'completed', result.error);
+  }
+  assert.deepEqual(log, ['inspect', 'invoke', 'closed']);
+  const images = async () => {
+    const { entries } = await fixture.service.readWorkerSession(scope);
+    return entries.filter(row => row.type === 'assistant' && row.imageAttachments).map(row => [row.text, row.imageAttachments]);
+  };
+  assert.deepEqual(await images(), [['Saved', [image]]]);
+  await fixture.restart();
+  assert.deepEqual(await images(), [['Saved', [image]]]);
+  const branch = await fixture.service.snapshotProjectConversation(scope.conversationId, scope.cwd, t.signal);
+  assert.deepEqual(branch.find(row => row.text === 'Saved').imageAttachments, [image]);
+  fixture.archivedSessionIds.push(scope.conversationId);
+  assert.deepEqual(await images(), [['Saved', [image]]]);
+});
+
+test('controlled project windows bind approvals to each call, hide values in logs and close before handoff',
+  { timeout: 25_000 }, async t => {
+    const target = { title: 'Window fixture', path: 'example.exe', pid: 123, hwnd: '345', started: 'test' };
+    const inspect = { title: target.title, action: 'inspect' };
+    const fill = { ...inspect, action: 'setValue', target: 'Note', value: 'sample input' };
+    const field = { role: 'Edit', automationId: 'Note', name: 'Description', value: 'start' };
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC';
+    const events = [], diagnostics = [], excluded = [];
+    let standalone = false;
+    const fixture = await workerFixture(t, async ({ signal, onEvent, promptId, prompt, operateWindow, checkTestWindow, captureTestWindow }) => {
+      await onEvent({ type: 'started', sessionId: sdkSession });
+      await onEvent({ type: 'chat-input', id: promptId });
+      if (standalone) {
+        assert.equal(operateWindow, undefined);
+        assert.equal(typeof checkTestWindow, 'function');
+        return { sessionId: sdkSession, text: 'Legacy' };
+      }
+      assert.equal(checkTestWindow, undefined);
+      assert.equal(typeof operateWindow, 'function');
+      await assert.rejects(captureTestWindow({ title: target.title }, signal), /inspect/);
+      assert.equal((await operateWindow(inspect, signal)).status, 'completed');
+      assert.equal((await operateWindow(inspect, signal)).status, 'completed');
+      const result = await operateWindow(fill, signal);
+      if (prompt === 'deny') assert.equal(result.status, 'skipped');
+      else {
+        assert.equal(result.status, 'completed');
+        assert.equal(result.before.value, 'start');
+        const capture = await captureTestWindow({ title: target.title }, signal);
+        assert.equal(capture.frames.length, 1);
+        assert.equal((await operateWindow({ ...inspect, action: 'handoff' }, signal)).status, 'handoff');
+      }
+      await assert.rejects(operateWindow(inspect, signal), /已结束/);
+      return { sessionId: sdkSession, text: 'Done' };
+    }, {
+      windowTasks: true,
+      isStandalone: workspace => { assert.equal(workspace.id, 'work'); return standalone; },
+      diagnostics: { write(_level, key, info) { if (key === 'app.worker.window') diagnostics.push(info); } },
+      models: { list: async () => [selectedModel], select: async selection => selection,
+        resolve: async selection => ({ ...selection, baseUrl: 'http://127.0.0.1' }) },
+      startGateway({ excludedTools }) {
+        excluded.push([...excludedTools].filter(name => /__(?:operate_window|check_test_window)$/u.test(name)));
+        return { baseUrl: 'http://127.0.0.1', close: async () => {} };
+      },
+      windowDriver: async () => ({
+        resolveWindow: () => target,
+        createWindowSession({ controlled }) {
+          assert.equal(controlled, true);
+          return {
+            async run(step, signal, approve) {
+              if (step.action === 'inspect') return { controls: [field] };
+              if (!await approve(field, signal)) return { status: 'skipped' };
+              events.push('write');
+              return { dispatched: true, controls: [{ ...field, value: step.value }] };
+            },
+            withApproval: (callback, signal) => callback(signal, () => events.push('verify')),
+            close() { events.push('close'); },
+          };
+        },
+      }),
+      attachments: { async saveImage() { events.push('save'); return { name: 'capture.png' }; } },
+      async captureTestWindow({ title, expectedHwnd }, signal, approve) {
+        assert.equal(expectedHwnd, target.hwnd);
+        assert.equal(await approve({ title }, signal), true);
+        events.push('capture');
+        return { title, png, width: 1, height: 1, status: 'completed' };
+      },
+    });
+    const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace };
+    const run = text => fixture.service.runProjectWorker({ ...scope, id: randomUUID(), text, resolveModel: () => selectedModel });
+    async function decide(tool, decision = 'allow') {
+      let approval;
+      while (!approval) {
+        const snapshot = await fixture.service.snapshot(scope.conversationId, scope.cwd);
+        approval = snapshot.workerApprovals?.[projectWorkerId]?.[0];
+        if (!approval) await delay(10, undefined, { signal: t.signal });
+      }
+      assert.equal(approval.tool, tool);
+      assert.equal(approval.path, target.title);
+      if (tool === 'WindowHandoff') assert.equal(events.at(-1), 'close');
+      const answer = { ...scope, id: approval.id, decision };
+      await fixture.service.decideFileApproval(answer);
+      await assert.rejects(fixture.service.decideFileApproval(answer), { status: 409 });
+      return approval;
+    }
+    for (const access of ['read-only', 'workspace-write', 'full-access']) {
+      await fixture.service.saveSessionWorker(scope.conversationId, scope.workerId, scope.cwd, { access }, true);
+      const task = run(access);
+      const first = await decide('WindowOperation');
+      assert.equal(first.scope, target.path);
+      assert.equal(first.windowAction, 'inspect');
+      assert.equal(first.access, access);
+      const next = await decide('WindowOperation');
+      assert.equal(next.windowAction, fill.action);
+      assert.equal(next.preview.value, fill.value);
+      assert.equal(next.preview.automationId, fill.target);
+      assert.equal((await decide('WindowScreenshot')).controlled, true);
+      await decide('WindowHandoff');
+      const result = await task;
+      assert.equal(result.status, 'completed', result.error);
+      assert.deepEqual(events.splice(0), ['write', 'verify', 'capture', 'save', 'close']);
+    }
+    const denied = run('deny');
+    await decide('WindowOperation');
+    await decide('WindowOperation', 'deny');
+    assert.equal((await denied).status, 'completed');
+    assert.deepEqual(events, ['close']);
+    assert.equal(diagnostics.at(-1).outcome, 'denied');
+    assert.equal(diagnostics.at(-1).workspaceId, 'work');
+    assert.doesNotMatch(JSON.stringify(diagnostics), /sample input|example\.exe|Window fixture/);
+    standalone = true;
+    assert.equal((await run('legacy')).status, 'completed');
+    assert.deepEqual(excluded, [...Array(4).fill(['mcp__workpai_playwright__check_test_window']), ['mcp__workpai_playwright__operate_window']]);
+    await fixture.restart(state => {
+      const approvals = state.tasks.flatMap(task => task.fileApprovals ?? []);
+      assert.equal(approvals.length, 14);
+      assert.doesNotMatch(JSON.stringify(approvals), /sample input|Description/);
+    });
+    assert.deepEqual(events, ['close']);
+  });
+
+test('changing the project permission invalidates an open window even when the task can keep running',
+  { timeout: 10_000 }, async t => {
+    const ready = Promise.withResolvers();
+    const updated = Promise.withResolvers();
+    const target = { title: 'Permission fixture', path: 'example.exe', pid: 3, hwnd: '123', started: 'first' };
+    const inspect = { title: target.title, action: 'inspect' };
+    let runs = 0;
+    const fixture = await workerFixture(t, async ({ signal, onEvent, operateWindow, isWindowRevoked, promptId }) => {
+      await onEvent({ type: 'started', sessionId: sdkSession });
+      await onEvent({ type: 'chat-input', id: promptId });
+      assert.equal((await operateWindow(inspect, signal)).status, 'completed');
+      assert.equal(isWindowRevoked(), false);
+      ready.resolve();
+      await updated.promise;
+      assert.equal(signal.aborted, false);
+      assert.equal(isWindowRevoked(), true);
+      assert.equal((await operateWindow(inspect, signal)).status, 'failed');
+      return { sessionId: sdkSession, text: 'Stopped window control' };
+    }, {
+      windowTasks: true,
+      windowDriver: async () => ({ resolveWindow: () => target, createWindowSession: () => ({
+        run() { runs++; return { controls: [] }; }, close() {},
+      }) }),
+      attachments: { saveImage: assert.fail }, captureTestWindow: assert.fail,
+    });
+    const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace };
+    const setAccess = access => fixture.service.saveSessionWorker(scope.conversationId, scope.workerId, scope.cwd, { access }, true);
+    await setAccess('read-only');
+    const task = fixture.service.runProjectWorker({ ...scope, id: randomUUID(), text: 'Check', resolveModel: () => selectedModel });
+    let approval;
+    while (!approval) {
+      approval = (await fixture.service.snapshot(scope.conversationId, scope.cwd)).workerApprovals?.[projectWorkerId]?.[0];
+      if (!approval) await delay(10, undefined, { signal: t.signal });
+    }
+    await fixture.service.decideFileApproval({ ...scope, id: approval.id, decision: 'allow' });
+    await ready.promise;
+    await setAccess('workspace-write');
+    updated.resolve();
+    const result = await task;
+    assert.equal(result.status, 'completed', result.error);
+    assert.equal(runs, 1);
+  });
+
+test('stopping a Worker or lowering access retires a pending window write approval', { timeout: 15_000 }, async t => {
+  const target = { title: 'Consent fixture', path: 'example.exe', pid: 3, hwnd: '123', started: 'first' };
+  const inspect = { title: target.title, action: 'inspect' };
+  const events = [];
+  const fixture = await workerFixture(t, async ({ signal, onEvent, operateWindow, promptId }) => {
+    await onEvent({ type: 'started', sessionId: sdkSession });
+    await onEvent({ type: 'chat-input', id: promptId });
+    await operateWindow(inspect, signal);
+    await operateWindow({ ...inspect, action: 'invoke', target: 'Save' }, signal);
+    signal.throwIfAborted();
+    return { sessionId: sdkSession, text: 'Done' };
+  }, {
+    windowTasks: true,
+    windowDriver: async () => ({ resolveWindow: () => target, createWindowSession: ({ signal }) => {
+      signal.addEventListener('abort', () => events.push('revoked'), { once: true });
+      return {
+        async run(step, current, approve) {
+          const button = { name: 'Save', role: 'Button' };
+          if (step.action === 'inspect') return { controls: [button] };
+          if (!await approve(button, current)) return { status: 'skipped' };
+          events.push('dispatch');
+          return { dispatched: true, controls: [button] };
+        },
+        close() { events.push('close'); },
+      };
+    } }),
+    attachments: { saveImage: assert.fail }, captureTestWindow: assert.fail,
+  });
+  const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace };
+  const { service } = fixture;
+  const setAccess = access => service.saveSessionWorker(scope.conversationId, scope.workerId, scope.cwd, { access }, true);
+  const current = async () => (await service.snapshot(scope.conversationId, scope.cwd)).workerApprovals?.[projectWorkerId]?.[0];
+  async function pending(action) {
+    let card;
+    while (!(card = await current())) await delay(10, undefined, { signal: t.signal });
+    assert.equal(card.windowAction, action);
+    return { ...scope, id: card.id, decision: 'allow' };
+  }
+  for (const reason of ['stop', 'downgrade']) {
+    await setAccess('full-access');
+    const id = randomUUID();
+    const task = service.runProjectWorker({ ...scope, id, text: reason, resolveModel: () => selectedModel });
+    await service.decideFileApproval(await pending('inspect'));
+    const stale = await pending('invoke');
+    if (reason === 'stop') await service.stopProjectRun({ ...scope, runId: id, signal: t.signal });
+    else await setAccess('read-only');
+    await assert.rejects(service.decideFileApproval(stale), { status: 409 });
+    assert.equal((await task).status, 'failed');
+    assert.equal((await service.readWorkerSession({ ...scope, id })).session.status, 'cancelled');
+    assert.equal(await current(), undefined);
+    assert.deepEqual(events.splice(0), ['revoked', 'close']);
+  }
 });
 
 test('Worker can request a fresh Playwright approval after a failed check',
@@ -3394,6 +3696,36 @@ test('Worker usage ties only matching upstream requests to each Claude result an
   const restored = await responseJson(await request(detail));
   assert.deepEqual(restored.turnMetrics, snapshot.turnMetrics);
   assert.deepEqual(restored.performance, snapshot.performance);
+});
+
+test('Marina voice cancellation before Worker commit rejects the message, after commit the same run completes', async t => {
+  const prompts = [];
+  const first = new AbortController();
+  const second = new AbortController();
+  let cancelBeforeWrite = true;
+  const fixture = await workerFixture(t, async input => {
+    prompts.push(input.prompt);
+    return { text: '已处理', sessionId: randomUUID() };
+  }, { workerOnly: true, beforeSave: async () => {
+    if (cancelBeforeWrite) first.abort();
+  } });
+  const { service, workspace: cwd } = fixture;
+  const conversationId = 'session-main';
+  const submit = (id, signal) => service.delegateProjectMessage({
+    id, conversationId, cwd, workspaceId: 'work', text: '只改首页，别动下载页', model: selectedModel, signal,
+    checkAdmission: () => signal.throwIfAborted(),
+  });
+  const id = randomUUID();
+  await assert.rejects(submit(id, first.signal), { name: 'AbortError' });
+  assert.equal(service.projectRun(cwd, conversationId, id), undefined);
+  cancelBeforeWrite = false;
+  const receipt = await submit(id, second.signal);
+  second.abort();
+  assert.equal(receipt.duplicate, false);
+  assert.equal(receipt.runId, id);
+  for (let i = 0; i < 100 && service.projectRun(cwd, conversationId, id)?.status !== 'completed'; i++) await delay(10);
+  assert.equal(service.projectRun(cwd, conversationId, id)?.status, 'completed');
+  assert.deepEqual(prompts, ['只改首页，别动下载页']);
 });
 
 test('Marina delegates once and commits project access only with an admitted message', async t => {

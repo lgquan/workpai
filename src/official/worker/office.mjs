@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { copyFile, lstat, open, realpath } from 'node:fs/promises';
-import { dirname, extname, relative, sep } from 'node:path';
+import { basename, dirname, extname, relative, sep } from 'node:path';
+import { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES_PER_MESSAGE, DEFAULT_MAX_MESSAGE_IMAGE_BYTES } from '@deepseek-ai/dsh-attachment-local';
 import { z } from 'zod';
 import { workspacePath } from './workspace-path.mjs';
 import { retryWindowsOffice } from './office-fallback.mjs';
@@ -10,6 +11,9 @@ const filePath = z.string().min(1).max(4096);
 const input = { input: filePath };
 const formats = ['pdf', 'docx', 'odt', 'txt', 'xlsx', 'ods', 'csv', 'pptx', 'odp'];
 const position = z.string().min(1).max(160).optional();
+const imageTypes = new Map([
+  ['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'], ['.webp', 'image/webp'], ['.gif', 'image/gif'],
+]);
 export const officeTools = {
   office_render: {
     description: 'Inspect selected pages or slides of a workspace document as images. For a spreadsheet specify a sheet and optional A1 range. Omit pages and sheet for a small document.',
@@ -24,7 +28,7 @@ export const officeTools = {
     schema: z.strictObject({ ...input, output: filePath, format: z.enum(['xlsx', 'ods']) }),
   },
   present: {
-    description: 'Present existing workspace files as clickable deliverables in this worker reply. Provide actual files, with paths relative to the workspace and an optional short description for each.',
+    description: 'Present existing workspace files as clickable deliverables in this worker reply. Supported images also appear as inline previews. Provide actual files, with paths relative to the workspace and an optional short description for each.',
     schema: z.strictObject({ files: z.array(z.strictObject({ path: filePath, description: position })).min(1).max(8) }),
   },
 };
@@ -37,16 +41,70 @@ export function officeToolNames({ officeKit, access, acceptsImages, presentFiles
   ];
 }
 
-async function workspaceDeliverables(workspace, files, signal) {
+async function workspaceDeliverables(workspace, files, signal, previewImages) {
   if (await realpath(workspace) !== workspace) throw new Error('工作区已移动，请重新打开。');
   return Promise.all(files.map(async ({ path, description }) => {
     signal.throwIfAborted();
     const target = await workspacePath(workspace, path, { directory: false });
     const local = target && relative(workspace, target).split(sep).join('/');
     if (!local || /[\p{Cc}\p{Cf}]/u.test(local)) throw new Error(`交付文件不存在或超出工作区：${JSON.stringify(path)}`);
-    return { path: local,
-      ...(description && { description: description.replace(/[\p{Cc}\p{Cf}]/gu, ' ') }) };
+    const file = { path: local, ...(description && { description: description.replace(/[\p{Cc}\p{Cf}]/gu, ' ') }) };
+    const mediaType = previewImages && imageTypes.get(extname(local).toLowerCase());
+    if (mediaType) {
+      try {
+        file.preview = { mediaType, source: await workspaceSource(workspace, target) };
+      } catch { signal.throwIfAborted(); } // A preview is optional. Keep the original file card.
+    }
+    return file;
   }));
+}
+
+// Keep authorized readers local to this turn. Only plain file descriptors and
+// DSH attachment references may cross into the chat transcript.
+export function createWorkerDelivery(attachments) {
+  const presented = new Map();
+  return {
+    previewImages: Boolean(attachments?.saveImage),
+    addFiles(files) {
+      for (const file of files) presented.set(process.platform === 'win32' ? file.path.toLowerCase() : file.path, file);
+    },
+    async settle(complete, selected = [], signal) {
+      const files = [...presented.values()];
+      presented.clear();
+      if (!complete) return;
+      const presentedFiles = [];
+      const images = new Map();
+      for (const ref of selected) if (!images.has(ref.attachmentId)) images.set(ref.attachmentId, ref);
+      const { maxImageBytes = DEFAULT_MAX_IMAGE_BYTES, maxImagesPerMessage = DEFAULT_MAX_IMAGES_PER_MESSAGE,
+        maxMessageImageBytes = DEFAULT_MAX_MESSAGE_IMAGE_BYTES } = attachments?.imageLimits ?? {};
+      let remaining = maxMessageImageBytes;
+      for (const ref of images.values()) remaining -= ref.bytes ?? 0;
+      let slots = maxImagesPerMessage - images.size;
+      for (const { preview, ...file } of files) {
+        presentedFiles.push(file);
+        if (!preview || slots <= 0 || preview.source.bytes > Math.min(remaining, maxImageBytes)) continue;
+        // Bound decoding work, including failed attempts. Explicit selections
+        // keep their position and name even when the file contains the same image.
+        slots--;
+        remaining -= preview.source.bytes;
+        try {
+          const { bytes } = await preview.source.read(signal, maxImageBytes);
+          signal.throwIfAborted();
+          const ref = await attachments.saveImage({ data: bytes, mediaType: preview.mediaType, name: basename(file.path) });
+          signal.throwIfAborted();
+          if (images.has(ref.attachmentId)) continue;
+          const extra = Math.max(0, (ref.bytes ?? bytes.length) - bytes.length);
+          if (extra > remaining) continue;
+          remaining -= extra;
+          images.set(ref.attachmentId, ref);
+        } catch { signal.throwIfAborted(); } // Changed, malformed or unsupported images remain downloadable.
+      }
+      return {
+        ...(presentedFiles.length && { presentedFiles }),
+        ...(images.size && { replyImages: [...images.values()] }),
+      };
+    },
+  };
 }
 
 function ok(text) {
@@ -55,23 +113,7 @@ function ok(text) {
 
 const versionOf = info => [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
 
-export async function runOfficeTool(name, args, { workspace, kit, signal, beforeMutation, addFiles }) {
-  if (name === 'present') {
-    const files = await workspaceDeliverables(workspace, args.files, signal);
-    signal.throwIfAborted();
-    addFiles(files);
-    return ok(`Presented: ${files.map(file => file.path).join(', ')}`);
-  }
-  if (await realpath(workspace) !== workspace) throw new Error('工作区已移动，请重新打开。');
-  const path = await workspacePath(workspace, args.input, { directory: false });
-  if (!path) throw new Error('请选择工作区内的普通 Office 或 PDF 文件。');
-  const extension = extname(path).slice(1).toLowerCase();
-  const allowedExtensions = {
-    office_render: /^(?:docx?|odt|xlsx?|ods|pptx?|odp|pdf)$/,
-    office_convert: /^(?:docx?|odt|xlsx?|ods|pptx?|odp)$/,
-    office_recalculate: /^(?:xlsx?|ods)$/,
-  };
-  if (!allowedExtensions[name].test(extension)) throw new Error('此 Office 工具不支持该输入格式。');
+async function workspaceSource(workspace, path) {
   const initial = await lstat(path, { bigint: true });
   const version = versionOf(initial);
   async function authorizedRead(readSignal, maxBytes, metadataOnly = false) {
@@ -97,8 +139,28 @@ export async function runOfficeTool(name, args, { workspace, kit, signal, before
     }
     return { bytes: bytes.subarray(0, length), version };
   }
-  await authorizedRead(signal, 1, true);
-  const source = { key: path, version, bytes: Number(initial.size), read: authorizedRead };
+  return { key: path, version, bytes: Number(initial.size), read: authorizedRead };
+}
+
+export async function runOfficeTool(name, args, { workspace, kit, signal, beforeMutation, addFiles, previewImages }) {
+  if (name === 'present') {
+    const files = await workspaceDeliverables(workspace, args.files, signal, previewImages);
+    signal.throwIfAborted();
+    addFiles(files);
+    return ok(`Presented: ${files.map(file => file.path).join(', ')}`);
+  }
+  if (await realpath(workspace) !== workspace) throw new Error('工作区已移动，请重新打开。');
+  const path = await workspacePath(workspace, args.input, { directory: false });
+  if (!path) throw new Error('请选择工作区内的普通 Office 或 PDF 文件。');
+  const extension = extname(path).slice(1).toLowerCase();
+  const allowedExtensions = {
+    office_render: /^(?:docx?|odt|xlsx?|ods|pptx?|odp|pdf)$/,
+    office_convert: /^(?:docx?|odt|xlsx?|ods|pptx?|odp)$/,
+    office_recalculate: /^(?:xlsx?|ods)$/,
+  };
+  if (!allowedExtensions[name].test(extension)) throw new Error('此 Office 工具不支持该输入格式。');
+  const source = await workspaceSource(workspace, path);
+  await source.read(signal, 1, true);
   const { sheet, range, pages, format } = args;
   async function run(operation, options, consume) {
     const request = { source, extension, ...options };

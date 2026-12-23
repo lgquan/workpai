@@ -18,6 +18,7 @@ import {
   webMessageRequestAllowed,
 } from '../lib/index.js';
 import { attachVoiceSocket } from '../lib/voice-web.js';
+import { VoiceOperations } from '../lib/voice-operations.js';
 import { buildCaptureArgs } from '../lib/capture.js';
 import { defineToolCompat } from '../lib/define-tool.js';
 import {
@@ -30,9 +31,10 @@ import { DEFAULT_TTS_VOICE, TTS_MODEL, TTS_VOICES } from '../lib/tts-voices.js';
 const MODELGO_URL = 'wss://api.modelgo.ai/api-ws/v1/realtime';
 const BAILIAN_URL = 'wss://workspace-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime';
 const OLD_OMNI_MODEL = 'qwen3.8-omni-flash-realtime';
+const vision = { id: 'configured:' + 'a'.repeat(64), label: 'Vision', providerLabel: 'A' };
 
 test('declares the host services used by the plugin', () => {
-  assert.deepEqual(inject, ['attachments', 'sessionController', 'screenVoice', 'agents', 'systemPrompt']);
+  assert.deepEqual(inject, ['attachments', 'sessionController', 'screenVoice', 'agents', 'agentDefaultModel', 'systemPrompt']);
 });
 
 test('desktop voice settings use the same validation and storage as web settings', async (t) => {
@@ -105,6 +107,383 @@ test('desktop voice carrier transports frames and ends the provider when its win
   assert.deepEqual(observed, [
     ['open', 'session-1'], ['audio', 'voice-1', pcm], ['text', 'voice-1', '你好'], ['unsubscribe'], ['close', 'voice-1'],
   ]);
+});
+
+test('the native carrier enforces text-only desktop replies and safely reports changed configuration on retry', async () => {
+  const sent = [], changes = [];
+  const socket = Object.assign(new EventEmitter(), {
+    readyState: 1,
+    send(data, options) { sent.push(options?.binary ? data : JSON.parse(data)); },
+    close() { this.emit('close'); },
+  });
+  let emit, unavailable, failed = false;
+  const operations = async options => {
+    if (failed) throw new Error('private provider response');
+    emit = options.emit;
+    return { setSpeakerEnabled: enabled => changes.push(enabled), close() {} };
+  };
+  operations.callAvailable = async () => false;
+  const checks = [];
+  operations.unavailable = async options => { checks.push(options?.checkCredentials); return unavailable; };
+  const screenVoice = { reserveAudio: () => () => {} };
+  await attachVoiceSocket({ screenVoice }, socket, 'marina', { closeOnDisconnect: true, operations });
+  assert.equal(sent[0].allowDesktopControl, true);
+  const send = async frame => {
+    socket.emit('message', Buffer.from(JSON.stringify(frame)), false);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  assert.deepEqual(checks, [undefined]);
+  const begin = { type: 'operation.control', action: 'desktop', id: 'desktop' };
+  await send(begin);
+  await send({ type: 'speaker.set', enabled: true });
+  assert.deepEqual(changes, []);
+  assert.deepEqual(sent.at(-1), { type: 'speaker.updated', enabled: false });
+  emit({ type: 'output_audio.started', responseId: 'ignored' });
+  emit({ type: 'output_audio.delta', responseId: 'ignored', audio: Buffer.from([1, 2]) });
+  assert.equal(sent.at(-1).type, 'speaker.updated');
+  emit({ type: 'output_text.done', utteranceId: 'read', text: '文字答复' });
+  assert.equal(sent.at(-1).text, '文字答复');
+  await send({ type: 'operation.control', action: 'exit' });
+  unavailable = '请检查所选模型配置。';
+  failed = true;
+  await send(begin);
+  assert.equal(sent.at(-1).desktop.mode, 'disconnected');
+  assert.equal(sent.at(-1).message, unavailable);
+  assert.deepEqual(checks, [undefined, true]);
+  assert.doesNotMatch(JSON.stringify(sent), /private provider response/u);
+  socket.close();
+});
+
+test('the carrier starts with the host-bound Marina model and does not expose model selections', async () => {
+  for (const fail of [false, true]) {
+    const sent = [], selected = [];
+    const socket = Object.assign(new EventEmitter(), {
+      readyState: 1,
+      send(data) { sent.push(JSON.parse(data)); },
+      close() { this.emit('close'); },
+    });
+    const operations = async () => {
+      selected.push('started');
+      return { close() {} };
+    };
+    operations.callAvailable = async () => false;
+    operations.unavailable = async () => fail ? 'Marina 当前模型不可用。' : undefined;
+    const screenVoice = { reserveAudio: () => () => {} };
+    await attachVoiceSocket({ screenVoice }, socket, 'marina', { closeOnDisconnect: true, operations });
+    assert.equal(sent[0].allowDesktopControl, !fail);
+    assert.equal(sent[0].desktopOnly, true);
+    assert.equal('decisionModels' in sent[0], false);
+    const start = async () => {
+      const command = { type: 'operation.control', action: 'desktop', id: 'desktop' };
+      socket.emit('message', Buffer.from(JSON.stringify(command)), false);
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    await start();
+    assert.deepEqual(selected, fail ? [] : ['started']);
+    if (fail) {
+      assert.equal(sent.at(-1).type, 'operation.state');
+      assert.equal(sent.at(-1).active, false);
+      assert.match(sent.at(-1).message, /Marina 当前模型不可用/u);
+    } else assert.equal(sent.at(-1).active, true);
+    assert.doesNotMatch(JSON.stringify(sent), /private/u);
+    socket.close();
+  }
+});
+
+test('an unavailable Marina model preserves ordinary microphone input after a stale desktop start', async () => {
+  const sent = [], recorded = [];
+  const socket = Object.assign(new EventEmitter(), {
+    readyState: 1,
+    send(data) { sent.push(JSON.parse(data)); },
+    close() { this.readyState = 3; this.emit('close'); },
+  });
+  const screenVoice = {
+    async open() { return { id: 'call' }; },
+    subscribe() { return () => {}; },
+    isSpeakerEnabled: () => true,
+    isScreenSharing: () => false,
+    isManualSubmitEnabled: () => false,
+    currentCallActivity: () => undefined,
+    currentCallResult: () => undefined,
+    pendingSpokenTaskIds: () => [],
+    appendAudio(id, bytes) { recorded.push([id, bytes]); },
+    async close() {},
+  };
+  const operations = async () => assert.fail('a missing model cannot start control');
+  operations.unavailable = async () => 'Marina 当前模型不支持桌面控制。';
+  await attachVoiceSocket({ screenVoice }, socket, 'marina', { closeOnDisconnect: true, operations });
+  assert.equal(sent[0].desktopOnly, false);
+  assert.equal(sent[0].allowDesktopControl, false);
+  const oldStart = { type: 'operation.control', action: 'desktop', id: 'desktop' };
+  socket.emit('message', Buffer.from(JSON.stringify(oldStart)), false);
+  assert.equal(sent.at(-1).type, 'operation.state');
+  assert.equal(sent.at(-1).active, false);
+  assert.match(sent.at(-1).message, /Marina 当前模型不支持桌面控制/u);
+  assert.equal(socket.readyState, 1);
+  const pcm = Buffer.from([1, 2]);
+  socket.emit('message', pcm, true);
+  assert.deepEqual(recorded, [['call', pcm]]);
+  socket.close();
+});
+
+test('desktop ASR owns PCM, versions snapshots and freezes an interrupted utterance before resuming the same queue', async () => {
+  const sent = [], operationsSeen = [], microphones = [];
+  const socket = Object.assign(new EventEmitter(), {
+    readyState: 1,
+    send(data) { sent.push(JSON.parse(data)); },
+    close() { this.emit('close'); },
+  });
+  let ordinary, pendingHandshake, reserved = 0, calls = 0, speaker = false;
+  const screenVoice = {
+    async open() { calls++; return { id: 'voice-' + calls }; },
+    subscribe(id, emit) { ordinary = emit; return () => {}; },
+    reserveAudio() { reserved++; return () => { reserved--; }; },
+    async openTranscription(id, signal, emit) {
+      const mic = {
+        signal, emit, frames: [], commits: 0,
+        appendAudio(frame) { this.frames.push(frame); },
+        commitAudio() { this.commits++; },
+        async close() { this.closed = true; },
+      };
+      microphones.push(mic);
+      await pendingHandshake;
+      return mic;
+    },
+    isSpeakerEnabled: () => speaker,
+    setSpeakerEnabled(id, enabled) { speaker = enabled; },
+    isScreenSharing: () => false,
+    isManualSubmitEnabled: () => false,
+    currentCallActivity: () => undefined,
+    currentCallResult: () => undefined,
+    pendingSpokenTaskIds: () => [],
+    async close() { speaker = true; },
+  };
+  const operations = async () => ({
+    transcript(update) { operationsSeen.push(update); },
+    text(text) { operationsSeen.push(text); },
+    pause() { operationsSeen.push('pause'); },
+    resume() { operationsSeen.push('resume'); },
+    close() { operationsSeen.push('close'); },
+  });
+  await attachVoiceSocket({ screenVoice }, socket, 'marina', { closeOnDisconnect: true, operations });
+  const control = async (action, text) => {
+    socket.emit('message', Buffer.from(JSON.stringify({ type: 'operation.control', id: 'desktop', action, text })), false);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await control('desktop');
+  assert.equal(reserved, 1);
+  const mic = microphones[0];
+  const frame = Buffer.from([1, 2]);
+  socket.emit('message', frame, true);
+  socket.emit('message', Buffer.from('{"type":"audio.commit"}'), false);
+  assert.deepEqual(mic.frames, [frame]);
+  assert.equal(mic.commits, 1);
+  ordinary({ type: 'output_audio.delta', audio: frame });
+  mic.emit({ type: 'task.command' });
+  mic.emit({ type: 'transcription.started', utteranceId: 'u1' });
+  mic.emit({ type: 'transcription.updated', utteranceId: 'u1', text: '打开', provisional: '设' });
+  mic.emit({ type: 'transcription.completed', utteranceId: 'u1', text: '打开设置' });
+  mic.emit({ type: 'transcription.started', utteranceId: 'u2' });
+  mic.emit({ type: 'transcription.updated', utteranceId: 'u2', text: '先别' });
+  mic.emit({ type: 'closed', reason: 'sensitive reason' });
+  assert.equal(mic.signal.aborted, true);
+  assert.equal(mic.closed, true);
+  assert.equal(sent.findLast(event => event.type === 'operation.state').desktop.mode, 'paused');
+  assert.doesNotMatch(JSON.stringify(sent), /sensitive reason|task.command/u);
+  socket.emit('message', frame, true);
+  assert.equal(mic.frames.length, 1);
+  let ready;
+  pendingHandshake = new Promise(resolve => { ready = resolve; });
+  await control('desktopText', '只看标题');
+  await control('resume');
+  assert.equal(operationsSeen.at(-1), '只看标题', 'a duplicate resume cannot bypass ASR startup');
+  ready();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(microphones.length, 2);
+  mic.emit({ type: 'transcription.completed', utteranceId: 'u2', text: '保存' });
+  assert.deepEqual(operationsSeen, [
+    { id: 'u1', revision: 1, text: '', tail: '', final: false },
+    { id: 'u1', revision: 2, text: '打开', tail: '设', final: false },
+    { id: 'u1', revision: 3, text: '打开设置', tail: '', final: true },
+    { id: 'u2', revision: 1, text: '', tail: '', final: false },
+    { id: 'u2', revision: 2, text: '先别', tail: '', final: false },
+    'pause', { id: 'u2', revision: 3, text: '', tail: '', final: true },
+    '只看标题', 'resume',
+  ]);
+  await control('exit');
+  assert.equal(calls, 2);
+  assert.equal(speaker, false);
+  assert.equal(microphones[1].closed, true);
+  assert.equal(reserved, 0);
+  assert.equal(operationsSeen.at(-1), 'close');
+  socket.close();
+});
+
+test('resume drains the new opening before old work, rejects stale receipts and restores after microphone teardown', async () => {
+  const sent = [], seen = [];
+  const socket = Object.assign(new EventEmitter(), {
+    readyState: 1,
+    send(data) { sent.push(JSON.parse(data)); },
+    close() { this.emit('close'); },
+  });
+  let detection, closing, failAsr = false, failCall = false;
+  const screenVoice = {
+    async open() {
+      if (failCall) throw new Error('ordinary provider offline');
+      seen.push('call');
+      return { id: 'voice' };
+    },
+    subscribe() { return () => {}; },
+    reserveAudio() { return () => {}; },
+    async openTranscription(id, signal, emit) {
+      if (failAsr) throw new Error('unavailable');
+      return {
+        appendAudio(frame) { seen.push([...frame]); },
+        async drainAudio() {
+          if (!detection) return;
+          await detection;
+          emit({ type: 'transcription.started', utteranceId: 'correction' });
+        },
+        async close() { await closing; },
+      };
+    },
+    isSpeakerEnabled: () => true,
+    isScreenSharing: () => false,
+    isManualSubmitEnabled: () => false,
+    currentCallActivity: () => undefined,
+    currentCallResult: () => undefined,
+    pendingSpokenTaskIds: () => [],
+    async close() {},
+  };
+  const operations = async () => ({
+    transcript(update) { seen.push(update.id); },
+    pause() { seen.push('pause'); },
+    resume() { seen.push('resume'); },
+    close() { seen.push('close'); },
+  });
+  await attachVoiceSocket({ screenVoice }, socket, 'marina', { closeOnDisconnect: true, operations });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const send = async frame => {
+    socket.emit('message', Buffer.from(JSON.stringify(frame)), false);
+    await flush();
+  };
+  const control = action => send({ type: 'operation.control', id: 'desktop', action, buffering: true });
+  const state = () => sent.findLast(frame => frame.type === 'operation.state');
+  await control('desktop');
+  await control('pause');
+  await control('resume');
+  const stale = state().desktop.openingAudio;
+  assert.equal(state().mode, 'hold');
+  await control('pause');
+  await control('resume');
+  const revision = state().desktop.openingAudio;
+  assert.ok(revision > stale);
+  await send({ type: 'audio.ready', revision: stale });
+  assert.equal(seen.at(-1), 'pause');
+  socket.emit('message', Buffer.from([1, 2]), true);
+  let detected;
+  detection = new Promise(resolve => { detected = resolve; });
+  await send({ type: 'audio.ready', revision });
+  assert.deepEqual(seen.at(-1), [1, 2]);
+  detected();
+  await flush();
+  await send({ type: 'audio.ready', revision });
+  assert.deepEqual(seen.slice(-3), [[1, 2], 'correction', 'resume']);
+  assert.equal(state().mode, 'continuous');
+  await control('pause');
+  detection = undefined;
+  failAsr = true;
+  await control('resume');
+  assert.equal(state().desktop.mode, 'paused', 'lost correction keeps the existing queue frozen');
+  failAsr = false;
+  await control('resume');
+  await send({ type: 'audio.ready', revision: state().desktop.openingAudio });
+  let closed;
+  closing = new Promise(resolve => { closed = resolve; });
+  await control('exit');
+  assert.equal(seen.at(-1), 'close');
+  closed();
+  await flush();
+  assert.equal(seen.at(-1), 'call');
+  failCall = true;
+  await control('desktop');
+  await control('exit');
+  assert.equal(sent.at(-1).desktopOnly, true);
+  failCall = false;
+  await control('desktop');
+  await control('exit');
+  assert.equal(sent.at(-1).desktopOnly, false, 'a one-off call failure cannot disable later restores');
+  socket.close();
+});
+
+test('lost corrections require replacement speech or text before the old queue may resume', async t => {
+  let microphone;
+  const frames = [], queue = [];
+  const operations = new VoiceOperations('marina', async () => ({
+    transcript(update) { if (update.final) queue.push(update.text); },
+    text(text) { queue.push(text); },
+    pause() { queue.push('pause'); },
+    resume() { queue.push('review'); },
+    close() {},
+  }), event => frames.push(event), async () => {}, async () => {},
+  async (signal, emit) => {
+    microphone = emit;
+    return { appendAudio() {}, commitAudio() {}, async close() {} };
+  }, [vision]);
+  t.after(() => operations.close());
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const state = () => frames.findLast(frame => frame.type === 'operation.state');
+  const action = async (action, extra) => {
+    operations.control({ type: 'operation.control', action, ...extra });
+    await flush();
+  };
+  const replay = async () => {
+    await action('resume', { buffering: true });
+    operations.control({ type: 'audio.ready', revision: state().desktop.openingAudio });
+    await flush();
+    assert.equal(state().mode, 'continuous');
+    assert.match(state().message, /任务仍暂停/u);
+    assert.equal(state().desktop.needsCorrection, true);
+  };
+  const say = (utteranceId, type, text) => microphone({ type: 'transcription.' + type, utteranceId, text });
+  await action('desktop', { id: 'desktop' });
+  say('original', 'completed', '保存文件');
+  say('change', 'updated', '先别保存');
+  const stale = microphone;
+  say('change', 'failed');
+  assert.equal(state().desktop.mode, 'paused');
+  assert.equal(state().desktop.needsCorrection, true);
+  await replay();
+  stale({ type: 'transcription.completed', utteranceId: 'change', text: '保存' });
+  await action('resume');
+  say('noise', 'started');
+  say('noise', 'discarded');
+  say('retry', 'updated', '别保存');
+  await flush();
+  assert.deepEqual(queue, ['保存文件', 'pause', '', '']);
+  say('retry', 'completed', '先别保存');
+  await flush();
+  assert.deepEqual(queue.slice(-2), ['先别保存', 'review']);
+  microphone({ type: 'closed' });
+  await replay();
+  await action('pause');
+  await replay();
+  await action('desktopText', { text: '取消保存' });
+  assert.deepEqual(queue.slice(-4), ['pause', 'pause', '取消保存', 'review']);
+  say('truncated', 'updated', '不要');
+  say('truncated', 'discarded');
+  assert.equal(state().desktop.mode, 'paused');
+  await replay();
+  await action('desktopText', { text: '只读标题' });
+  assert.deepEqual(queue.slice(-2), ['只读标题', 'review']);
+  await action('pause', { openingLost: true });
+  await replay();
+  say('again', 'completed', '继续读标题');
+  await flush();
+  assert.deepEqual(queue.slice(-2), ['继续读标题', 'review']);
+  await action('pause');
+  await action('resume');
+  assert.deepEqual(queue.slice(-2), ['pause', 'review'], 'manual pause alone requires no replacement');
 });
 
 test('approval reminders identify the action and clear after a decision', () => {
@@ -593,8 +972,8 @@ test('native controls retain a light copy menu without hover labels', async () =
 test('muted microphone uses a persistent red warning state', async () => {
   const client = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8');
   assert.match(client, /\.dsc-control-mic\[data-muted="true"\]\{color:#d44840;background:rgba\(212,72,64,\.1\)\}/);
-  assert.match(client, /'data-muted': snapshot\.muted/);
-  assert.match(client, /snapshot\.muted \? icons\.muted\(\) : icons\.mic\(\)/);
+  assert.match(client, /'data-muted': micMuted/);
+  assert.match(client, /micMuted \? icons\.muted\(\) : icons\.mic\(\)/);
 });
 
 test('native call textarea grows with its content and only scrolls at the height limit', async () => {
@@ -607,7 +986,7 @@ test('native call textarea grows with its content and only scrolls at the height
   assert.match(client, /input\.style\.height = 'auto'/);
   assert.match(client, /Math\.min\(contentHeight, 92\)/);
   assert.match(client, /input\.style\.overflowY = contentHeight > 92 \? 'auto' : 'hidden'/);
-  assert.match(client, /React\.useLayoutEffect\(\(\) => \{ resizeInput\(\); \}, \[draft, compact\]\)/);
+  assert.match(client, /React\.useLayoutEffect\(\(\) => \{ resizeInput\(\); \}, \[draft, compact, showComposer, desktopCommand\]\)/);
   assert.match(client, /className: 'dsc-input', ref: inputRef/);
 });
 

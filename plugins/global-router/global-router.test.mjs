@@ -32,7 +32,8 @@ test('the global logo and wordmark can render independent actions in the install
   assert.doesNotThrow(() => new Script(patched));
   assert.match(patched, /hero&&!globalChat&&heroWorkspaceRow/u);
   assert.match(patched, /renderSlot\(`sidebar\.brand\.mark`,\{size:24,wide:true\}/u);
-  assert.match(patched, /label:globalLogoRail\?window\.workPaiGlobalRouterName:toggleLabel/u);
+  assert.ok(patched.includes('label:globalLogoRail?()=>window.workPaiGlobalRouterName+'));
+  assert.ok(patched.includes('` · 个人助理`:` · Personal assistant`):toggleLabel'));
 });
 
 test('only Marina can list current sidebar projects and read the local clock', async t => {
@@ -56,7 +57,7 @@ test('only Marina can list current sidebar projects and read the local clock', a
       section: section => { persona = section.text; },
       getSectionOrder() {}, suppressRuntimeContext() {}, context() {}, getContextOrder() {},
     },
-    tools: { register: tool => tools.set(tool.name, tool), restrict() {}, setExecutor() {} },
+    tools: { register: tool => tools.set(tool.name, tool), restrict() {}, setRoot() {} },
   };
   created({ agent: { id: 'unrelated', ctx: agentContext } });
   assert.equal(tools.has('list_projects'), false);
@@ -182,6 +183,7 @@ test('a confirmed reset resumes with the same replacement after a failed removal
   const original = await createGlobalRouter(ctx, directory, async () => { throw new Error('transient deletion error'); });
   assert.deepEqual(await (await request(original, 'open')).json(), { sessionId: globalRouterId });
   agents.get(globalRouterId).model.select(selected);
+  assert.deepEqual(await original.currentModel(), selected);
   ctx.sessionTitle.rename(agents.get(globalRouterId).session, '花花');
   assert.deepEqual(await (await request(original, 'open')).json(), { sessionId: globalRouterId });
   assert.equal(agents.get(globalRouterId).session.title.title, 'Marina');
@@ -196,6 +198,7 @@ test('a confirmed reset resumes with the same replacement after a failed removal
   assert.notEqual(next, globalRouterId);
   assert.equal(original.acceptsInput(next), false);
   assert.equal(original.acceptsInput(globalRouterId), false);
+  assert.equal(await original.currentModel(), undefined);
   await original.close();
 
   const restarted = await createGlobalRouter(ctx, directory, async id => {
@@ -205,6 +208,7 @@ test('a confirmed reset resumes with the same replacement after a failed removal
   await restarted.recover();
   assert.deepEqual(await (await request(restarted, 'reset', globalRouterId)).json(), { sessionId: next });
   assert.deepEqual(agents.get(next).model.current(), selected);
+  assert.deepEqual(await restarted.currentModel(), selected);
   assert.equal(agents.get(next).session.title.title, globalRouterName);
   assert.deepEqual([...agents.keys()], [next]);
   assert.equal(restarted.acceptsInput(next), true);

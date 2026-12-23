@@ -1,4 +1,4 @@
-import { appendPluginRecord } from '@deepseek-ai/dsh-session';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 import { z } from 'zod';
 
 const timingEvent = 'plugin:workpai-worker/trajectory-timing';

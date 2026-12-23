@@ -78,8 +78,13 @@ test('directory listing filters by name and modification age and sorts by size o
   await writeFile(old, 'x'.repeat(50));
   await writeFile(recentSmall, 'x');
   await writeFile(recentLarge, 'x'.repeat(500));
-  const yesterday = new Date(Date.now() - 2 * 86_400_000);
-  await utimes(old, yesterday, yesterday);
+  // Sequential writes can share the same millisecond on Windows.
+  const now = Date.now();
+  const earlier = new Date(now - 60_000);
+  const twoDaysAgo = new Date(now - 2 * 86_400_000);
+  await utimes(old, twoDaysAgo, twoDaysAgo);
+  await utimes(recentSmall, earlier, earlier);
+  await utimes(recentLarge, new Date(now), new Date(now));
   const recent = await browse({ action: 'list', path: root, type: 'file', modifiedWithinDays: 1,
     sortBy: 'size', order: 'desc' });
   assert.deepEqual(recent.entries.map(entry => entry.name), ['recent-large.txt', 'recent-small.txt']);

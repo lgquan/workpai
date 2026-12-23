@@ -4,12 +4,19 @@ import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { Context } from '@deepseek-ai/cordis';
+import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local';
+import SkillRegistry from '@deepseek-ai/dsh-skill';
+import * as officeProvider from '@deepseek-ai/dsh-skill-office';
+import sharp from 'sharp';
+import { isSensitiveWindowTarget, operateWindowInput, operateWindowTool, windowCheckInput, windowCheckTool,
+  windowScreenshotTool, presentScreenshotsTool } from '../../../plugins/playwright-check/tools.mjs';
 import { prepareWorkerDataDirectory } from '../data-directory.mjs';
 import { loadOfficeSkillTool, readSkillResourceTool, runClaudeWorker } from './claude.mjs';
-import { parseSkillMarkdown } from './skill-files.mjs';
+import { officeFormatSkills, readNativeSkill } from './native-skills.mjs';
 import { startWorkerGateway } from './gateway.mjs';
 import { applyPatchTool, workspaceCommandTool } from './workspace-mcp.mjs';
 import { anySearchTool } from './anysearch.mjs';
@@ -208,17 +215,29 @@ test('project and plan runs enforce the registered knowledge, memory and ledger 
   }
 });
 
-test('a DSH Office slash skill reaches Claude with the original user message and can load a format skill', { timeout: 20_000 }, async t => {
+test('Office format commands use the bundled skill and preserve the original Claude request', { timeout: 20_000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-native-office-')));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   const workspace = join(root, 'work');
   await mkdir(workspace);
-  const load = async name => {
-    const directory = resolve('node_modules/@deepseek-ai/dsh-skill-office/assets', name);
-    const { body, description } = parseSkillMarkdown(await readFile(join(directory, 'SKILL.md'), 'utf8'));
-    return { name, description, content: body, provider: 'dsh-office', resourceBase: { kind: 'directory', path: directory } };
-  };
+  const ctx = new Context();
+  const registry = await ctx.plugin(SkillRegistry, {});
+  const provider = await ctx.plugin(officeProvider, { pythonEnvironment: 'user' });
+  t.after(async () => {
+    await provider.dispose();
+    await registry.dispose();
+  });
+  const load = (name, signal, options) => readNativeSkill(ctx, undefined, workspace, name, signal, options);
   const nativeSkills = [await load('office')];
+  for (const name of officeFormatSkills) assert.deepEqual(await load(name), nativeSkills[0]);
+  const unregister = ctx.skills.register({
+    name: 'office-docx', description: 'Personal Word workflow', content: 'Use the project template.',
+    source: 'user', invocation: { userInvocable: true, modelInvocable: false },
+  });
+  assert.equal((await load('office-docx')).content, 'Use the project template.');
+  assert.equal(await load('office-docx', t.signal, { model: true }), undefined);
+  unregister();
+  assert.deepEqual(await load('office-docx'), nativeSkills[0]);
   const prompt = '/office prepare an Excel workbook';
   const activity = [];
   let first = false;
@@ -229,22 +248,26 @@ test('a DSH Office slash skill reaches Claude with the original user message and
     if (!body.tools?.length) return reply(response, body, 'msg_aux', [{ type: 'text', text: 'Office' }]);
     try {
       assert.match(JSON.stringify(body.messages), /\/office prepare an Excel workbook/u);
-      assert.match(JSON.stringify(body.messages), /Office task routing/u);
+      assert.match(JSON.stringify(body.messages), /Office tasks/u);
       assert.ok(body.tools.some(tool => tool.name === 'mcp__workpai_workspace__office_recalculate'));
       assert.ok(body.tools.some(tool => tool.name === loadOfficeSkillTool));
       const results = toolResults(body.messages);
       if (!first) {
+        assert.doesNotMatch(JSON.stringify(body.messages), /load_workspace_dependencies|document_render/u);
+        assert.match(JSON.stringify(body.messages), /office_render/u);
         first = true;
         return reply(response, body, 'msg_load_format', [toolUse('toolu_office_load', loadOfficeSkillTool, { name: 'office-xlsx' })]);
       }
       const format = results.find(item => item.tool_use_id === 'toolu_office_load');
       assert.equal(Boolean(format?.is_error), false);
-      assert.match(JSON.stringify(format), /Use `openpyxl` and `pandas`/u);
+      assert.match(JSON.stringify(format), /openpyxl writes formulas/u);
+      assert.match(JSON.stringify(format), /office_recalculate/u);
+      assert.doesNotMatch(JSON.stringify(format), /load_workspace_dependencies|document_render/u);
       if (!loaded) {
         loaded = true;
         return reply(response, body, 'msg_read_format', [toolUse('toolu_office_read', readSkillResourceTool, { name: 'office-xlsx', path: 'SKILL.md' })]);
       }
-      assert.match(JSON.stringify(results.find(item => item.tool_use_id === 'toolu_office_read')), /Excel workbooks/u);
+      assert.match(JSON.stringify(results.find(item => item.tool_use_id === 'toolu_office_read')), /# Office tasks/u);
       return reply(response, body, 'msg_office_done', [{ type: 'text', text: 'Office loaded.' }]);
     } catch (error) {
       t.diagnostic(error.stack);
@@ -671,6 +694,350 @@ test('Claude receives local page screenshots and records their attachment refere
   assert.deepEqual(toolResult.content.find(block => block.type === 'image')?.source,
     { type: 'base64', media_type: attachment.mediaType, data: data.toString('base64') });
   assert.deepEqual(activities.find(event => event.state === 'completed')?.resultImages, [attachment]);
+});
+
+test('a text-only SDK turn presents a workspace JPEG as a native reply image and a file card', { timeout: 25_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-file-reply-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const cwd = join(root, 'work');
+  await mkdir(join(cwd, 'images'), { recursive: true });
+  const files = [{ path: 'images/上海今天天气.jpg', description: '上海天气' }];
+  const path = join(cwd, files[0].path);
+  const data = await sharp({ create: { width: 40, height: 20, channels: 3, background: 'blue' } }).jpeg().toBuffer();
+  await writeFile(path, data);
+  const attachments = new LocalAttachmentStore(new Context(), { dshHome: root });
+  let result;
+  const server = createServer(async (request, response) => {
+    if (!request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+    const results = toolResults(body.messages);
+    if (body.tools?.length && !results.length) return reply(response, body, 'msg_present', [
+      toolUse('toolu_file', 'mcp__workpai_workspace__present', { files }),
+    ]);
+    result ??= results.find(item => item.tool_use_id === 'toolu_file');
+    return reply(response, body, 'msg_done', [{ type: 'text', text: '已交付。' }]);
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const promptId = randomUUID();
+  const messages = createChatInput({ id: promptId }, [], t.signal);
+  const turns = [];
+  await runClaudeWorker({
+    prompt: '展示上海今天天气。', promptId, messages, cwd, configDir: join(root, 'claude'), projectWorker: true,
+    model: 'claude-sonnet-4-6', apiKey: 'fixture-key', baseUrl: 'http://127.0.0.1:' + server.address().port,
+    signal: t.signal, access: 'workspace-write', acceptsImages: false, presentFiles: true, screenshotAttachments: attachments,
+    onEvent(event) {
+      if (event.type === 'chat-turn') {
+        turns.push(event);
+        messages.settle(event.inputIds);
+      }
+    },
+  });
+  assert.match(JSON.stringify(result.content), /Presented: images\/上海今天天气.jpg/u);
+  assert.doesNotMatch(JSON.stringify(result.content), /base64|"type":"image"|attachmentId/u);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0].presentedFiles, files);
+  assert.equal(turns[0].replyImages.length, 1);
+  const [ref] = turns[0].replyImages;
+  assert.equal(ref.name, '上海今天天气.jpg');
+  assert.equal(ref.mediaType, 'image/jpeg');
+  await rm(path);
+  assert.deepEqual((await attachments.readImage(ref)).ref, ref);
+});
+
+test('a text-only Worker can select a sidebar screenshot without receiving the pixels', { timeout: 25_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-browser-reply-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const cwd = join(root, 'work');
+  await mkdir(cwd);
+  const jpeg = await sharp({ create: { width: 90, height: 45, channels: 3, background: 'blue' } }).jpeg().toBuffer();
+  const attachments = new LocalAttachmentStore(new Context(), { dshHome: root });
+  let capture;
+  const server = createServer(async (request, response) => {
+    if (!request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+    const results = toolResults(body.messages);
+    if (body.tools?.length && !results.length) return reply(response, body, 'msg_capture', [
+      toolUse('toolu_sidebar', 'mcp__workpai_sidebar_browser__capture_screenshot', {}),
+    ]);
+    capture ??= results.find(item => item.tool_use_id === 'toolu_sidebar');
+    const id = /shot_[a-f0-9]{16}/u.exec(JSON.stringify(capture?.content))?.[0];
+    if (results.length === 1 && id) return reply(response, body, 'msg_select', [
+      toolUse('toolu_select', 'mcp__workpai_playwright__present_screenshots', { images: [{ id }] }),
+    ]);
+    return reply(response, body, 'msg_done', [{ type: 'text', text: '已截图。' }]);
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const promptId = randomUUID();
+  const messages = createChatInput({ id: promptId }, [], t.signal);
+  let turn, activity;
+  await runClaudeWorker({
+    prompt: '把右侧网页截图发给我。', promptId, messages, cwd, configDir: join(root, 'claude'), projectWorker: true,
+    model: 'claude-sonnet-4-6', apiKey: 'fixture-key', baseUrl: 'http://127.0.0.1:' + server.address().port,
+    signal: t.signal, access: 'read-only', acceptsImages: false, screenshotAttachments: attachments,
+    checkSite: () => assert.fail('Unexpected site check'),
+    sidebarBrowser(operation) {
+      assert.equal(operation, 'screenshot');
+      return { tab: 'active', image: { data: jpeg.toString('base64'), mimeType: 'image/jpeg' } };
+    },
+    onEvent(event) {
+      if (event.resultImages?.length) activity = event;
+      if (event.type === 'chat-turn') {
+        turn = event;
+        messages.settle(event.inputIds);
+      }
+    },
+  });
+  assert.match(JSON.stringify(capture.content), /当前模型不支持图像输入/u);
+  assert.doesNotMatch(JSON.stringify(capture.content), /base64|attachmentId/u);
+  assert.equal(activity.resultImagesOnlySaved, true);
+  assert.deepEqual(turn.replyImages, activity.resultImages);
+  assert.equal(turn.replyImages[0].name, 'browser-screenshot.jpg');
+});
+
+test('the Claude SDK can inspect a test window, capture a frame and select it for the final reply', { timeout: 30_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-window-reply-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const cwd = join(root, 'work');
+  await mkdir(cwd);
+  const title = 'Fixture';
+  const attachment = { attachmentId: 'b'.repeat(64), mediaType: 'image/png', width: 1, height: 1, name: 'window.png' };
+  const data = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC', 'base64');
+  const calls = [];
+  let advertised;
+  const server = createServer(async (request, response) => {
+    if (!request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+    const results = toolResults(body.messages);
+    if (body.tools?.length) advertised ??= body.tools.map(tool => tool.name);
+    const capture = results.find(item => item.tool_use_id === 'toolu_capture');
+    if (body.tools?.length && !results.length) return reply(response, body, 'msg_inspect', [
+      toolUse('toolu_inspect', 'mcp__workpai_playwright__check_test_window', { title, action: 'inspect' }),
+    ]);
+    if (results.length === 1) return reply(response, body, 'msg_capture', [
+      toolUse('toolu_capture', 'mcp__workpai_playwright__capture_test_window', { title }),
+    ]);
+    if (results.length === 2 && capture && !capture.is_error) {
+      const text = typeof capture.content === 'string' ? capture.content : capture.content.find(block => block.type === 'text')?.text;
+      const id = /shot_[a-f0-9]{16}/u.exec(text)?.[0];
+      if (id) return reply(response, body, 'msg_present', [
+        toolUse('toolu_present', 'mcp__workpai_playwright__present_screenshots', { images: [{ id }] }),
+      ]);
+    }
+    return reply(response, body, 'msg_done', [{ type: 'text', text: 'Checked.' }]);
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const promptId = randomUUID();
+  const messages = createChatInput({ id: promptId }, [], t.signal);
+  let turn;
+  await runClaudeWorker({
+    prompt: 'Check the test application.', promptId, messages, cwd, configDir: join(root, 'claude'), projectWorker: true,
+    model: 'claude-sonnet-4-6', apiKey: 'fixture-key', baseUrl: 'http://127.0.0.1:' + server.address().port,
+    signal: t.signal, access: 'full-access', acceptsImages: false,
+    checkSite: () => assert.fail('Unexpected site check'),
+    checkTestWindow(input) { calls.push(input.action); return { status: 'completed', controls: [], preview: title }; },
+    captureTestWindow(input) {
+      calls.push(input.title);
+      return { status: 'completed', frames: [{ data, mediaType: attachment.mediaType, attachment }] };
+    },
+    screenshotAttachments: {
+      async readImage(ref) { calls.push(ref.name); return { data, ref }; },
+      saveImage: () => assert.fail('Gallery selection must reuse saved screenshots'),
+    },
+    onEvent(event) {
+      if (event.type === 'chat-turn') {
+        turn = event;
+        messages.settle(event.inputIds);
+      }
+    },
+  });
+  assert.deepEqual(calls, ['inspect', title, attachment.name]);
+  assert.ok(advertised.includes(windowCheckTool));
+  assert.ok(!advertised.includes(operateWindowTool));
+  assert.equal(turn.output, 'Checked.');
+  assert.deepEqual(turn.replyImages, [attachment]);
+});
+
+test('operate_window validates one action at a time and handoff takes only the window title', () => {
+  const title = 'Fixture';
+  const handoff = { title, action: 'handoff' };
+  assert.equal(operateWindowTool, 'mcp__workpai_playwright__operate_window');
+  assert.deepEqual(operateWindowInput(handoff), handoff);
+  assert.equal(windowCheckInput(handoff), undefined);
+  for (const step of [{ action: 'inspect' }, { action: 'invoke', target: 'SpinButton' },
+    { action: 'select', target: 'Design Index' }, { action: 'setValue', target: 'query', value: '' },
+    { action: 'setValue', target: 'editor', value: '第一行\r\n第二行\t🎨' }, { action: 'scroll', target: 'list', direction: 'up' }]) {
+    assert.deepEqual(operateWindowInput({ title, ...step }), { title, ...step });
+  }
+  for (const target of ['登录', '动态验证码', '输入密码', 'txtPassword', 'captcha', 'OTPInput', 'pinCode',
+    'API_KEY', 'one-time-code', 'VerificationCode', 'security_code', 'Ｓｉｇｎ　ｉｎ', 'pass\u200bword']) {
+    assert.ok(isSensitiveWindowTarget(target), target);
+    assert.equal(operateWindowInput({ title, action: 'setValue', target, value: 'fixture' }), undefined);
+  }
+  for (const invalid of [{ ...handoff, value: '' }, { ...handoff, target: 'query' }, { ...handoff, code: 'a' },
+    { ...handoff, direction: 'up' }, { ...handoff, title: 'fixture\n' }, { action: 'inspect', x: 42 },
+    { action: 'invoke', target: 'x\u202e' }, { action: 'invoke' }, { action: 'setValue', target: 'x', value: '\0' },
+    { action: 'setValue', target: 'x', value: '\ud800' }, { action: 'setValue', target: 'x', value: '密码：fixture' },
+    { action: 'scroll', target: 'list' },
+    { action: 'select', target: 'x', value: 'fixture' }, { action: 'cua_run_code', code: 'fixture' }]) {
+    assert.equal(operateWindowInput({ title, ...invalid }), undefined, JSON.stringify(invalid));
+  }
+});
+
+for (const [access, acceptsImages, stop] of [
+  ['read-only', false], ['workspace-write', true], ['full-access', false, 'handoff'], ['full-access', false, 'unknown'],
+  ['full-access', true, 'skipped'], ['workspace-write', false, 'capture'],
+  ['read-only', false, 'revoked'], ['read-only', false, 'revoked-before-selection'],
+]) {
+  test(`Claude SDK operate_window uses UIA, approved captures and safe history (${access}, ${stop ?? 'success'})`,
+    { timeout: 30_000 }, async t => {
+      const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-operate-window-')));
+      t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+      const cwd = join(root, 'work');
+      const configDir = join(root, 'claude');
+      await mkdir(cwd);
+      const title = 'Fixture';
+      const value = 'fixture-value';
+      const data = await sharp({ create: { width: 40, height: 20, channels: 3, background: 'blue' } }).png().toBuffer();
+      const attachments = new LocalAttachmentStore(new Context(), { dshHome: root });
+      const attachment = await attachments.saveImage({ data, mediaType: 'image/png', name: 'window.png' });
+      const failed = stop && !stop.startsWith('revoked');
+      const actions = [
+        toolUse('toolu_legacy', windowCheckTool, { title, action: 'inspect' }),
+        toolUse('toolu_invalid', operateWindowTool, { title, action: 'handoff', value: 'invalid' }),
+        toolUse('toolu_extra', operateWindowTool, { title, action: 'inspect', code: 'invalid' }),
+        toolUse('toolu_inspect', operateWindowTool, { title, action: 'inspect' }),
+        toolUse('toolu_write', operateWindowTool, { title, action: 'setValue', target: 'query', value }),
+        toolUse('toolu_capture', windowScreenshotTool, { title }),
+      ];
+      let advertised, guidance, results, selection, revoked;
+      const server = createServer(async (request, response) => {
+        if (!request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
+        const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+        if (!body.tools?.length) return reply(response, body, 'msg_other', [{ type: 'text', text: 'OK' }]);
+        advertised ??= body.tools.map(tool => tool.name);
+        guidance ??= JSON.stringify(body.system);
+        results = toolResults(body.messages);
+        let next = actions[results.length];
+        if (results.length === actions.length) {
+          const id = /shot_[a-f0-9]{16}/u.exec(JSON.stringify(results.at(-1).content))?.[0];
+          if (id) {
+            if (stop === 'revoked-before-selection') revoked = true;
+            selection = { images: [{ id }] };
+            next = toolUse('toolu_present', presentScreenshotsTool, selection);
+          }
+        } else if (failed && results.length === actions.length + 1) {
+          next = stop === 'capture' ? toolUse('toolu_stop', windowScreenshotTool, { title })
+            : toolUse('toolu_stop', operateWindowTool, stop === 'handoff' ? { title, action: 'handoff' }
+              : { title, action: 'invoke', target: 'submit' });
+        } else if (failed && results.length === actions.length + 2) {
+          next = toolUse('toolu_stale', presentScreenshotsTool, selection);
+        }
+        if (!next && stop === 'revoked') revoked = true;
+        return reply(response, body, 'msg_window_' + results.length, [next ?? { type: 'text', text: 'Done.' }]);
+      }).listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+      const promptId = randomUUID();
+      const messages = createChatInput({ id: promptId }, [], t.signal);
+      const calls = [];
+      const events = [];
+      const output = await runClaudeWorker({
+        prompt: 'Fill query in the Fixture window and show a screenshot.', promptId, messages, cwd, configDir,
+        projectWorker: true, access, acceptsImages, signal: t.signal, screenshotAttachments: attachments,
+        model: 'claude-sonnet-4-6', apiKey: 'fixture-key', baseUrl: 'http://127.0.0.1:' + server.address().port,
+        checkSite: () => assert.fail('Unexpected site check'),
+        checkTestWindow() { calls.push('legacy'); },
+        isWindowRevoked: () => revoked,
+        operateWindow(input, signal) {
+          calls.push(input.action);
+          assert.ok(signal instanceof AbortSignal);
+          if (input.action === 'handoff') return { status: 'handoff', reason: 'unsafe error' };
+          if (input.action === 'invoke' && stop === 'skipped') return { status: 'skipped', reason: 'unsafe error' };
+          if (input.action === 'invoke') throw new Error('unsafe error ' + value);
+          return { status: 'completed', title, action: input.action, preview: 'spoofed preview ' + value,
+            ...(input.action === 'setValue' && { before: { name: 'query', value: 'empty' }, dispatched: true }),
+            controls: [{ name: 'query', actions: ['setValue'], value: input.value ?? 'empty' }] };
+        },
+        captureTestWindow(input) {
+          calls.push(input.title);
+          if (stop === 'capture' && selection) return { status: 'handoff', reason: 'unsafe error' };
+          return { status: 'completed', frames: [{ data, mediaType: 'image/png', attachment }] };
+        },
+        onEvent(event) {
+          if (event.type === 'activity' || event.type === 'chat-turn') events.push(event);
+          if (event.type === 'chat-turn') messages.settle(event.inputIds);
+        },
+      });
+      assert.ok(advertised.includes(operateWindowTool) && advertised.includes(windowScreenshotTool));
+      assert.ok(advertised.includes(presentScreenshotsTool));
+      assert.ok(!advertised.includes(windowCheckTool) && !advertised.some(name => /cua_run_code/u.test(name)));
+      assert.match(guidance, /action=handoff/u);
+      assert.doesNotMatch(guidance, /check_test_window/u);
+      assert.deepEqual(results.filter(item => item.is_error).slice(0, 3).map(item => item.tool_use_id),
+        ['toolu_legacy', 'toolu_invalid', 'toolu_extra']);
+      const lastAction = { capture: title, handoff: 'handoff', skipped: 'invoke', unknown: 'invoke' }[stop];
+      assert.deepEqual(calls, ['inspect', 'setValue', title, ...(lastAction ? [lastAction] : [])]);
+      assert.match(JSON.stringify(results[3].content), /query/u);
+      assert.match(JSON.stringify(results[4].content), /fixture-value/u);
+      assert.match(JSON.stringify(results[4].content), /before.*empty.*dispatched/u);
+      assert.equal(JSON.stringify(results).includes('"type":"image"'), acceptsImages);
+      assert.doesNotMatch(JSON.stringify(results), /unsafe error|spoofed preview/u);
+      const capture = events.find(event => event.id === 'toolu_capture' && event.state === 'completed');
+      assert.equal(capture.resultImagesOnlySaved, !acceptsImages);
+      assert.deepEqual(capture.resultImages, [attachment]);
+      const write = events.find(event => event.id === 'toolu_write' && event.state === 'completed');
+      assert.equal(write.target, title);
+      assert.match(write.resultPreview, /setValue/u);
+      const turn = events.find(event => event.type === 'chat-turn');
+      assert.equal(Boolean(results.find(item => item.tool_use_id === 'toolu_present').is_error), stop === 'revoked-before-selection');
+      if (failed) {
+        const status = stop === 'capture' ? 'handoff' : stop;
+        assert.ok(results.at(-2).is_error);
+        assert.match(JSON.stringify(results.at(-2).content), new RegExp(status, 'u'));
+        assert.ok(results.at(-1).is_error && results.at(-1).tool_use_id === 'toolu_stale');
+        const stopped = events.find(event => event.id === 'toolu_stop' && event.state === 'failed');
+        assert.match(stopped.resultPreview, { skipped: /未获授权/u, handoff: /自行处理/u, unknown: /结果不确定/u }[status]);
+      }
+      if (stop) assert.ok(!turn.replyImages?.length);
+      else assert.deepEqual(turn.replyImages, [attachment]);
+      const history = await readClaudeTranscript({ configDir, workspace: cwd, sessionId: output.sessionId, signal: t.signal });
+      const windowRows = history.filter(row => row.tool === operateWindowTool);
+      assert.ok(windowRows.some(row => row.state === 'completed'));
+      if (failed) assert.equal(history.find(row => row.id === 'tool:toolu_stop').state, 'failed');
+      assert.doesNotMatch(JSON.stringify([events, windowRows]), /fixture-value|spoofed preview|unsafe error/u);
+    });
+}
+
+test('the Claude SDK hides controlled windows outside normal project turns', { timeout: 30_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-no-window-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const cwd = join(root, 'work');
+  await mkdir(cwd);
+  let advertised;
+  const server = createServer(async (request, response) => {
+    if (!request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+    if (body.tools?.length) advertised ??= body.tools.map(tool => tool.name);
+    return reply(response, body, 'msg_hidden', [{ type: 'text', text: 'OK' }]);
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const unexpected = () => assert.fail('Unexpected tool call');
+  for (const flags of [{ projectWorker: false }, { projectReview: true }, { projectPlanning: true },
+    { reviewPlan: true }, { operateWindow: undefined, access: 'read-only' }]) {
+    advertised = undefined;
+    await runClaudeWorker({
+      prompt: 'Check the fixture.', cwd, configDir: join(root, 'claude'), signal: t.signal,
+      model: 'claude-sonnet-4-6', apiKey: 'fixture-key', baseUrl: 'http://127.0.0.1:' + server.address().port,
+      projectWorker: true, access: 'full-access', checkSite: unexpected, checkTestWindow: unexpected,
+      operateWindow: unexpected, ...flags,
+    });
+    assert.ok(advertised?.length, JSON.stringify(flags));
+    assert.ok(!advertised.includes(operateWindowTool) && !advertised.includes(windowCheckTool), JSON.stringify(flags));
+  }
 });
 
 test('read-only Claude SDK awaits one-shot approval for each sanctioned workspace mutation', { timeout: 25_000 }, async t => {

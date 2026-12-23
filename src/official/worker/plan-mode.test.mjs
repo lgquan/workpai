@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Session } from '@deepseek-ai/dsh-session';
+
+import { createTestSession } from '../test/session-fixture.mjs';
 import { createNativeWorkerHistory } from './native-history.mjs';
 import { createWorkerService, projectWorkerId } from './service.mjs';
 
@@ -222,7 +223,7 @@ for (const protocol of ['openai-completions', 'anthropic-messages']) {
     assert.equal((await snapshot()).projectPlan.review.id, first.id);
     const restored = await service.readWorkerSession(scope);
     assert.equal(restored.planReview.id, first.id);
-    const projection = Session.create('plan-history');
+    const projection = createTestSession('plan-history');
     createNativeWorkerHistory({ session: projection, model: route }).sync(restored);
     const call = projection.snapshotEvents().find(event => event.type === 'tool/call' && event.data.callId === restored.planReview.callId);
     assert.equal(call?.data.name, 'exit_plan_mode');

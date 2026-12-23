@@ -1,5 +1,23 @@
 # 更新记录
 
+## 0.3.0 for Windows x64
+
+- **Review screenshots in the final reply.** Ask the Worker for individual screenshots or a labeled grid of up to nine images from the current turn. The capture steps keep the originals. Delivered PNG, JPEG, WebP and GIF files now have inline previews alongside their download cards.
+- **Share your screen during a Marina call.** Turn on screen sharing to include a desktop screenshot with each question. Turn it off when you are done. Choose a model that accepts images.
+- **Try desktop control with Marina.** Open the floating window and choose **Control desktop**. Type or speak a task, add a follow-up or correct a step. Marina uses Windows controls when available and can operate the mouse and keyboard across apps. This experimental mode can send desktop images to your model. Keep sensitive data out of view.
+- **Test one app window with a project Worker.** The opt-in `WORKPAI_WORKER_WINDOW_TASKS=1` experiment checks the window identity and asks for approval before reading its controls, then again for each action and screenshot. We fixed a problem that could hide approval cards.
+- **Pick a model before starting work.** If the current model is unavailable, WorkPai prompts you to choose one before sending the first message or submitting an automation. We also fixed timestamps for older Worker messages and messages sent while a task is running.
+- **Build with DeepSeek Harness 0.3.0-rc.4.** Use Node.js `^24.22.3` or `>=26.13.1` and run `npm ci` after updating the source. Use a separate data folder for testing if you plan to switch back to an older version.
+
+### 简体中文
+
+- **在最终回复中看图验收。** 可以让 Worker 逐张展示截图，也可以把同一轮的最多九张截图拼成一张带标签的总览图。截图步骤保留原图。交付 PNG、JPEG、WebP 和 GIF 文件时，回复里会同时显示图片预览和下载卡片。
+- **与 Marina 通话时按需共享屏幕。** 选择支持图片输入的模型，开启共享后，每次提问都会附上当时的桌面截图。再次点击即可停止共享。
+- **试用 Marina 桌面控制。** 在浮窗选择「控制桌面」，用文字或语音交代任务，途中可以补充要求或改口。Marina 优先使用 Windows 控件，也可以跨应用操作键鼠。这项实验功能会按需向所选模型发送桌面画面，请先收起敏感信息。
+- **让项目 Worker 在指定窗口中测试。** 启用 `WORKPAI_WORKER_WINDOW_TASKS=1` 后，Worker 会核对窗口身份，先申请读取控件，再逐次申请操作和截图。这项实验功能默认关闭。修复了部分审批卡片无法显示的问题。
+- **开始任务前选好模型。** 首次发消息或提交自动化任务时，WorkPai 会在缺少可用模型时引导你选择。修复了 Worker 历史消息和任务执行中插话的时间显示。
+- **升级到 DeepSeek Harness 0.3.0-rc.4。** 从源码启动需 Node.js `^24.22.3` 或 `>=26.13.1`。更新源码后请重新执行 `npm ci`。如需切回旧版，建议试用时使用独立数据目录。
+
 ## 0.2.2 for Windows x64
 
 - **Ask Marina to follow up.** Choose desktop or WeChat from the menu of a running conversation. Switch channels or cancel follow-up without stopping the task. We fixed missed and duplicate reports in long conversations.

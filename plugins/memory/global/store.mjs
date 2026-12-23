@@ -23,6 +23,10 @@ export function openGlobalMemoryStore(dataRoot, tokenize) {
         batch_end INTEGER, attempts INTEGER NOT NULL DEFAULT 0, due INTEGER, failure TEXT,
         explicit_floor INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS pending_turns (
+        id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, source_id TEXT NOT NULL,
+        started_at INTEGER NOT NULL, messages TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS summaries (
         id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, started_at INTEGER NOT NULL,
         ended_at INTEGER NOT NULL, organized_at INTEGER NOT NULL, turn_count INTEGER NOT NULL,
@@ -67,6 +71,9 @@ export function openGlobalMemoryStore(dataRoot, tokenize) {
     FROM progress WHERE session_id = ?`);
   const clearPending = db.prepare(`UPDATE progress SET cursor = max(cursor, ?), batch_end = NULL, attempts = 0,
     due = NULL, failure = NULL WHERE session_id = ?`);
+  const pending = db.prepare(`SELECT source_id AS sessionId, started_at AS startedAt, messages
+    FROM pending_turns WHERE session_id = ? ORDER BY id`);
+  const discardCarry = db.prepare('DELETE FROM pending_turns WHERE session_id = ?');
   const fields = `s.id, s.session_id AS sessionId, s.started_at AS startedAt, s.ended_at AS endedAt,
     s.organized_at AS organizedAt, s.turn_count AS turnCount, s.title, s.summary, s.tags, s.sources, s.usage,
     coalesce(p.retired, 0) AS retired`;
@@ -78,8 +85,11 @@ export function openGlobalMemoryStore(dataRoot, tokenize) {
     WHERE summary_terms MATCH ? AND s.ended_at >= ? AND s.started_at <= ?
     ORDER BY bm25(summary_terms), s.ended_at DESC, s.id DESC LIMIT ?`);
   function record({ tags, sources, usage, retired, ...row }) {
-    return { ...row, tags: JSON.parse(tags), sources: JSON.parse(sources), usage: usage ? JSON.parse(usage) : undefined,
-      kind: row.turnCount ? 'batch' : 'explicit', sourceDeleted: Boolean(retired) };
+    const references = JSON.parse(sources);
+    const segments = new Set(references.map(ref => ref.sessionId).filter(id => id && id !== row.sessionId));
+    const sourceDeleted = Boolean(retired) || [...segments].some(id => progress.get(id)?.retired !== 0);
+    return { ...row, tags: JSON.parse(tags), sources: references, usage: usage ? JSON.parse(usage) : undefined,
+      kind: row.turnCount ? 'batch' : 'explicit', sourceDeleted };
   }
   function insertSummary(id, entry) {
     const { lastInsertRowid } = db.prepare(`INSERT INTO summaries
@@ -112,17 +122,38 @@ export function openGlobalMemoryStore(dataRoot, tokenize) {
     },
     initialize: (id, cursor) => db.prepare('INSERT OR IGNORE INTO progress(session_id, cursor) VALUES (?, ?)').run(id, cursor),
     resetProgress: (id, cursor) => clearPending.run(cursor, id),
+    carried(id) {
+      return pending.all(id).map(row => ({ ...row, messages: JSON.parse(row.messages) }));
+    },
+    discardCarry: id => discardCarry.run(id),
+    carry(id, nextId, cursor, turns) {
+      transaction(() => {
+        // Transfer ownership and advance the old cursor together so repeating a reset is harmless.
+        db.prepare('UPDATE pending_turns SET session_id = ? WHERE session_id = ?').run(nextId, id);
+        const insert = db.prepare(`INSERT INTO pending_turns(session_id, source_id, started_at, messages)
+          VALUES (?, ?, ?, ?)`);
+        for (const { startedAt, messages } of turns) {
+          const refs = messages.map(({ seq, time, role }) => ({ seq, time, role }));
+          insert.run(nextId, id, startedAt, JSON.stringify(refs));
+        }
+        clearPending.run(cursor, id);
+      });
+    },
     setEnabled(enabled, id, cursor) {
       transaction(() => {
         db.prepare('UPDATE settings SET enabled = ? WHERE id = 1').run(Number(enabled));
+        db.exec('DELETE FROM pending_turns');
         if (id) clearPending.run(cursor, id);
       });
     },
     retire(id) {
-      transaction(() => {
+      return transaction(() => {
+        const removed = db.prepare(`DELETE FROM pending_turns WHERE session_id = ? OR source_id = ?
+          RETURNING session_id AS owner`).all(id, id);
         db.prepare('DELETE FROM project_context_uses WHERE session_id = ?').run(id);
         db.prepare(`INSERT INTO progress(session_id, cursor, retired) VALUES (?, 0, 1)
           ON CONFLICT(session_id) DO UPDATE SET retired = 1, batch_end = NULL, attempts = 0, due = NULL, failure = NULL`).run(id);
+        return removed;
       });
     },
     begin(id, end) {
@@ -139,6 +170,7 @@ export function openGlobalMemoryStore(dataRoot, tokenize) {
     save(id, cursor, entry) {
       transaction(() => {
         insertSummary(id, entry);
+        discardCarry.run(id);
         clearPending.run(cursor, id);
       });
     },
@@ -181,7 +213,7 @@ export function openGlobalMemoryStore(dataRoot, tokenize) {
       transaction(() => {
         reviews.clearPersonal();
         db.exec('DELETE FROM global_profile_jobs;');
-        db.exec('DELETE FROM summary_terms; DELETE FROM summaries; DELETE FROM explicit_sources;');
+        db.exec('DELETE FROM summary_terms; DELETE FROM summaries; DELETE FROM explicit_sources; DELETE FROM pending_turns;');
         clearPending.run(cursor, id);
         db.prepare('UPDATE progress SET explicit_floor = max(explicit_floor, ?) WHERE session_id = ?').run(cursor, id);
       });

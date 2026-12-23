@@ -2,7 +2,7 @@ import { createShellTray, shellIcon } from './shell-icons.mjs';
 import { desktopSettings } from './desktop-settings.mjs';
 import { sources } from './updates.mjs';
 import { isMetered, restartWithUpdate } from './application-update.mjs';
-import { app, Notification, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, powerMonitor, protocol, safeStorage, screen, session, shell } from 'electron';
+import { app, Notification, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, nativeTheme, powerMonitor, protocol, safeStorage, screen, session, shell } from 'electron';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { readFile, stat, writeFile, rm } from 'node:fs/promises';
@@ -20,12 +20,16 @@ import { captureOpenWindow, createWindowFrameCapture } from '../../plugins/playw
 import { startHostProcess } from './process-bridge.mjs';
 import { superviseHost } from './host-health.mjs';
 import { skillFile } from './worker/skill-files.mjs';
+import { trackVoiceFocus } from './windows-target.mjs';
+import { createDesktopFeedback } from './marina-desktop-feedback.mjs';
 
 const require = createRequire(import.meta.url);
 const origin = 'dsh-app://app';
 const mainUrl = `${origin}/`;
 const preload = fileURLToPath(new URL('./preload.cjs', import.meta.url));
 const voiceEndpoint = 'screen-voice/session';
+const marinaShortcut = 'CommandOrControl+Alt+M';
+let marinaShortcutRegistered = false;
 // BrowserWindow bounds use device-independent pixels, like the call overlay CSS.
 const fullCall = { width: 280, height: 420, margin: 22 };
 const compactCall = { width: 232, height: 40, margin: 12 };
@@ -258,10 +262,12 @@ function registerIpc() {
     if (result.file) shell.showItemInFolder(result.file);
     else if (await shell.openPath(result.directory)) throw new Error('无法打开知识库文件夹。');
   });
-  ipcMain.handle('official:voice-open', (event, sessionId) => {
+  ipcMain.handle('official:voice-open', (event, sessionId, source) => {
     if (!window || senderWindow(event) !== window || typeof sessionId !== 'string'
         || !sessionId || sessionId.length > 128 || sessionId.trim() !== sessionId) throw new Error('语音通话请求无效。');
-    return openVoiceWindow(sessionId);
+    const originConversationId = window.isFocused() && typeof source?.originConversationId === 'string'
+        && /^session-[\w-]{1,120}$/.test(source.originConversationId) ? source.originConversationId : undefined;
+    return openVoiceWindow(sessionId, originConversationId, Boolean(originConversationId && source.originInForeground === true));
   });
   ipcMain.handle('official:voice-session', event => {
     if (!window || senderWindow(event) !== window) throw new Error('请求来源无效。');
@@ -270,6 +276,17 @@ function registerIpc() {
   ipcMain.on('screen-voice:set-compact', (event, compact) => {
     if (voiceCall && senderWindow(event) === voiceCall.browser && typeof compact === 'boolean') {
       setVoiceCompact(voiceCall, compact);
+    }
+  });
+  ipcMain.on('screen-voice:operating', (event, active, returnFocus, paused) => {
+    if (voiceCall && senderWindow(event) === voiceCall.browser && typeof active === 'boolean') {
+      voiceCall.operating = active;
+      voiceCall.paused = active && paused === true;
+      if (active) setVoiceCompact(voiceCall, false);
+      if (active && returnFocus === true) {
+        const outcome = voiceCall.focus?.restore() ?? 'unavailable';
+        void diagnostics.write('info', 'app.marina.desktop.focus', { category: 'feature', stage: 'handoff', outcome });
+      }
     }
   });
   ipcMain.on('screen-voice:close', event => {
@@ -287,17 +304,33 @@ function registerIpc() {
     }
     if (endpoint === 'screen-voice/read-message' && voiceCall) throw new Error('请先结束语音通话。');
     const sender = event.sender;
-    const input = endpoint === voiceEndpoint ? { sessionId: voiceCall.sessionId } : payload;
+    const input = endpoint === voiceEndpoint ? {
+      sessionId: voiceCall.sessionId, originConversationId: voiceCall.originConversationId,
+      originInForeground: voiceCall.originInForeground,
+    } : payload;
     const stream = host.openStream(endpoint, input, hasUplink, frame => {
       if (streams.get(id)?.stream !== stream) return;
-      if (frame.type !== 'item') streams.delete(id);
+      if (frame.type !== 'item') {
+        feedback?.dispose();
+        streams.delete(id);
+      } else feedback?.receive(frame.value?.text);
       if (senderWindow(event)) sender.send('official:stream-event', { id, ...frame });
     });
-    streams.set(id, { stream, sender });
+    const feedback = endpoint === voiceEndpoint && process.platform === 'win32' && process.arch === 'x64'
+      && input.sessionId.startsWith('session-workpai-global-router')
+      ? createDesktopFeedback({
+        screen, BrowserWindow, globalShortcut,
+        control: action => stream.uplink({ text: JSON.stringify({ type: 'operation.control', action }) }),
+        notify: (name, data) => {
+          if (!sender.isDestroyed()) sender.send('screen-voice:' + name, data);
+        },
+      }) : undefined;
+    streams.set(id, { stream, sender, feedback });
     try {
       await stream.opened;
     } catch (error) {
       if (streams.get(id)?.stream !== stream) return;
+      feedback?.dispose();
       streams.delete(id);
       throw error;
     }
@@ -313,7 +346,10 @@ function registerIpc() {
     ipcMain.on(`official:stream-${action}`, (event, id, value) => {
       if (!senderWindow(event)) return;
       const entry = streams.get(id);
-      if (entry?.sender === event.sender) handle(entry.stream, id, value);
+      if (entry?.sender !== event.sender) return;
+      if (action === 'close' || action === 'end') entry.feedback?.dispose();
+      if (action === 'send') entry.feedback?.request(value?.text);
+      handle(entry.stream, id, value);
     });
   }
 }
@@ -321,6 +357,7 @@ function registerIpc() {
 function clearStreams(sender) {
   for (const [id, entry] of streams) {
     if (sender && entry.sender !== sender) continue;
+    entry.feedback?.dispose();
     streams.delete(id);
     entry.stream.close();
   }
@@ -464,6 +501,8 @@ function createWindow(hidden) {
   browserControl = createBrowserControl(window.webContents, sidebarBrowser.guest);
   window.on('page-title-updated', event => event.preventDefault());
   configureContents(window, mainUrl);
+  window.webContents.on('before-input-event', onVoiceKey);
+  window.webContents.on('did-attach-webview', (_event, guest) => guest.on('before-input-event', onVoiceKey));
   window.webContents.on('did-start-navigation', event => {
     if (event.isMainFrame && !event.isSameDocument) documentPreviews.clear();
   });
@@ -497,8 +536,51 @@ function notifyVoiceSession() {
   sendWindowState('official:voice-state', voiceCall?.sessionId ?? null);
 }
 
+function summonMarina() {
+  if (quitting || !windowReady || !window || window.isDestroyed()) return;
+  if (voiceCall) {
+    setVoiceCompact(voiceCall, false);
+    // A repeated shortcut must not take the foreground away from the
+    // current operation. Only starting or resuming hands focus back.
+    if (voiceCall.operating && !voiceCall.paused && voiceCall.focus) {
+      voiceCall.browser.showInactive();
+      voiceCall.browser.moveTop();
+      return;
+    }
+    voiceCall.focus?.remember();
+    voiceCall.browser.show();
+    voiceCall.browser.focus();
+    if (voiceCall.paused) voiceCall.browser.webContents.send('screen-voice:command');
+    return;
+  }
+  sendWindowState('official:marina-voice', window.isFocused());
+}
+
+function onVoiceKey(event, input) {
+  if (input.type !== 'keyDown' || input.isAutoRepeat || input.isComposing) return;
+  if (input.key === 'Escape' && voiceCall?.operating) {
+    event.preventDefault();
+    voiceCall.browser.webContents.send('screen-voice:stop');
+  }
+  const command = process.platform === 'darwin' ? input.meta : input.control;
+  if (!marinaShortcutRegistered && input.code === 'KeyM' && command && input.alt && !input.shift) {
+    event.preventDefault();
+    summonMarina();
+  }
+}
+
+function registerVoiceShortcut() {
+  try { marinaShortcutRegistered = globalShortcut.register(marinaShortcut, summonMarina); }
+  catch { /* The same command remains available from the active window and the conversation menu. */ }
+  const revoke = () => {
+    if (voiceCall?.operating) voiceCall.browser.destroy();
+  };
+  powerMonitor.on('lock-screen', revoke);
+  powerMonitor.on('suspend', revoke);
+}
+
 function setVoiceCompact(call, compact) {
-  if (call.compact === compact) return;
+  if (call.compact === compact || (compact && call.operating)) return;
   const current = call.browser.getBounds();
   const area = screen.getDisplayMatching(current).workArea;
   const layout = compact ? compactCall : fullCall;
@@ -516,12 +598,15 @@ function setVoiceCompact(call, compact) {
   call.browser.webContents.send('screen-voice:layout', compact);
 }
 
-async function openVoiceWindow(sessionId) {
+async function openVoiceWindow(sessionId, originConversationId, originInForeground) {
   if (voiceCall) {
     const current = voiceCall;
     if (current.sessionId !== sessionId) return 'active-call';
     await current.loading;
-    if (voiceCall === current) current.browser.focus();
+    if (voiceCall === current) {
+      current.focus?.remember();
+      current.browser.focus();
+    }
     return;
   }
   const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
@@ -542,7 +627,8 @@ async function openVoiceWindow(sessionId) {
     },
   });
   const fragment = new URLSearchParams({ screenVoiceNative: '1', screenVoiceSession: sessionId });
-  const call = { browser, sessionId, url: `${mainUrl}#${fragment}`, compact: false };
+  const call = { browser, sessionId, originConversationId, originInForeground,
+    url: `${mainUrl}#${fragment}`, compact: false, operating: false };
   voiceCall = call;
   configureContents(browser, call.url);
   browser.setContentProtection(true);
@@ -561,8 +647,16 @@ async function openVoiceWindow(sessionId) {
     await call.loading;
     if (voiceCall === call) {
       browser.setBounds(bounds);
-      browser.show();
-      browser.focus();
+      if (process.platform === 'win32' && process.arch === 'x64' && sessionId.startsWith('session-workpai-global-router')) {
+        call.focus = trackVoiceFocus(browser, { mainWindow: window });
+      }
+      // Keep the current work window active when Marina is summoned.
+      // Clicking the panel still records the actual window at that instant.
+      if (call.focus?.remember()) browser.showInactive();
+      else {
+        browser.show();
+        browser.focus();
+      }
     }
   } catch (error) {
     if (!browser.isDestroyed()) browser.destroy();
@@ -613,6 +707,7 @@ export function startOfficialDesktop() {
     event.preventDefault();
     if (quitting) return;
     quitting = true;
+    if (marinaShortcutRegistered) globalShortcut.unregister(marinaShortcut);
     hostNotice?.close();
     settings?.close();
     voiceCall?.browser.destroy();
@@ -643,7 +738,6 @@ async function start() {
     mkdirSync(chromiumData, { recursive: true });
     app.setPath('userData', chromiumData);
     if (!app.requestSingleInstanceLock()) return app.exit(0);
-    if (process.platform === 'win32' && app.isPackaged) app.setAppUserModelId('com.workpai.desktop');
     await app.whenReady();
     currentVersion = app.isPackaged ? JSON.parse(await readFile(join(applicationRoot, 'package.json'), 'utf8')).version : app.getVersion();
     if (process.argv.includes('--workpai-restore')) {
@@ -671,6 +765,10 @@ async function start() {
       }
       if (!request.control) return checkBrowser(request, signal);
       if (!browserControl) throw new Error('右侧浏览器当前不可用。');
+      if (request.control.operation === 'voice' && !['clear', 'clearPreview'].includes(request.control.input?.kind)
+          && (!voiceCall?.operating || !window || window.isDestroyed() || !window.isVisible() || window.isMinimized())) {
+        return { status: 'unavailable' };
+      }
       return browserControl.handle(request.control, signal, confirmAction);
     };
     const notifyProject = text => {
@@ -708,6 +806,7 @@ async function start() {
     });
     const hidden = app.isPackaged && !manualLaunch && process.argv.includes('--workpai-login') && settings.preferences.quiet;
     await createWindow(hidden);
+    registerVoiceShortcut();
     tray = createShellTray(window);
     tray.setToolTip(productName);
     tray.setContextMenu(Menu.buildFromTemplate([

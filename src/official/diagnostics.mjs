@@ -2,6 +2,7 @@ import { appendFile, mkdir, readFile, readdir, stat, unlink } from 'node:fs/prom
 import { readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { arch, platform, release } from 'node:os';
 import { zipSync, strToU8 } from 'fflate';
 import { z } from 'zod';
@@ -16,17 +17,38 @@ const eventCode = /^[a-z][a-z0-9_.-]{2,95}$/u;
 const componentCode = /^[a-z][a-z0-9-]{1,31}$/u;
 const categoryValues = ['app', 'feature', 'model', 'error'];
 const categories = new Set(categoryValues);
+const desktopTimingFields = [
+  'frameAgeMs', 'captureMs', 'sampleIntervalMs', 'encodeMs', 'quotaWaitMs',
+  'headersMs', 'firstContentMs', 'bodyCompleteMs', 'finishMs', 'validatedMs',
+];
 const safeFields = new Set([
   'operationId', 'batchId', 'sessionId', 'workspaceId', 'category', 'stage', 'outcome', 'attempt', 'turnCount',
   'firstTurnId', 'lastTurnId', 'durationMs', 'modelProvider', 'model', 'modelRouteId', 'artifactId', 'errorName', 'errorCode',
   'errorCategory', 'httpStatus', 'sdkSubtype', 'sdkErrorCode', 'retryAt', 'startedAt', 'finishedAt',
   'appVersion', 'runtimeVersion', 'platform', 'loggerName', 'logSequence',
-  'modelCalls', 'inputTokens', 'outputTokens',
+  'modelCalls', 'inputTokens', 'cachedInputTokens', 'outputTokens', 'audioTokens', 'imageTokens', 'reasoningTokens', 'monotonicMs',
+  'requestedEffort', 'actualEffort', 'controlCount', 'targetCount', 'imageCount', 'goalVersion',
+  'proposalId', 'observation', 'priorStep', 'previous', 'prerequisite', 'misses', 'samples', 'remainingInputs', 'remainingObservations',
+  'sequenceIndex', 'visited', 'truncated',
+  ...desktopTimingFields, 'imageBytes', 'requestBytes', 'streamed',
+  'nativeDispatchMs', 'nativeCompleteMs', 'firstChangeMs', 'pointerArrived', 'localChanged', 'remoteChanged', 'surfaceChanged', 'focusChanged', 'caretChanged',
 ]);
+// Validate the desktop-specific fields both on the channel and at the
+// file boundary. In particular a rejection reason can be a provider error.
+const desktopCodes = new Map([
+  ['native', new Set(['expand', 'collapse', 'select', 'toggle', 'invoke', 'setValue'])],
+  ['uiaKind', new Set(['tree', 'hit-test'])],
+  ['reason', new Set(['authority', 'surface', 'focus', 'identity', 'condition', 'invalid', 'unsupported',
+    'receipt', 'shadow', 'expired', 'rejected', 'dependency'])],
+]);
+const desktopCode = (key, value) => desktopCodes.get(key)?.has(value) ? value : undefined;
+const proposalParent = value => typeof value === 'string' &&
+  /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(value) ? value : undefined;
 const stringFields = new Set([
   'operationId', 'batchId', 'sessionId', 'workspaceId', 'category', 'stage', 'outcome', 'firstTurnId', 'lastTurnId',
   'modelProvider', 'model', 'modelRouteId', 'artifactId', 'errorName', 'errorCode', 'errorCategory', 'sdkSubtype', 'sdkErrorCode',
   'retryAt', 'startedAt', 'finishedAt', 'appVersion', 'runtimeVersion', 'platform', 'loggerName', 'logSequence',
+  'requestedEffort', 'actualEffort', 'proposalId', 'previous', 'prerequisite',
 ]);
 const endpoint = z.strictObject({
   range: z.enum(['24h', '7d', '30d', 'all', 'custom']).default('24h'),
@@ -53,6 +75,8 @@ function timestampRange(input, now) {
 function sanitizeFields(fields = {}) {
   const result = {};
   for (const [key, value] of Object.entries(fields)) {
+    if (key === 'parentProposalId' && proposalParent(value)) result[key] = value;
+    if (desktopCode(key, value)) result[key] = value;
     if (!safeFields.has(key)) continue;
     if (stringFields.has(key)) {
       if (['errorCode', 'sdkErrorCode'].includes(key) && (typeof value !== 'string' || !/^[A-Za-z0-9_.-]{1,96}$/u.test(value))) continue;
@@ -275,6 +299,86 @@ export function createDiagnostics(dataRoot, component, { now = Date.now, pid = p
 }
 
 export const newOperationId = () => randomUUID();
+
+export function connectDesktopDiagnostics(diagnostics, detailed = process.env.WORKPAI_DESKTOP_TRACE === '1') {
+  const trace = channel('workpai.marina.desktop');
+  const actions = new Set(['click', 'clickAt', 'clickText', 'next', 'sequence', 'finish', 'askCount', 'point', 'pass', 'wait', 'auto']);
+  const blocked = new Set(['foreground', 'window-changed', 'stale', 'expired', 'unclear', 'pending', 'count',
+    'missing-frame', 'pass', 'click-mismatch', 'unmatched']);
+  const stages = new Set(['connect', 'preview', 'preview-result', 'preview-missed', 'capture', 'frame', 'upload',
+    'shortcut', 'prepare', 'authority', 'annotation',
+    'resolution', 'evidence', 'watch', 'replan', 'blackboard', 'experience', 'goal-wait', 'prediction', 'coverage',
+    'speech', 'transcribed', 'text', 'observe', 'proposal', 'dispatch', 'sent', 'early', 'recheck', 'blocked',
+    'commit', 'progress', 'response', 'parse', 'audit', 'interrupt', 'utterance-start', 'utterance-end',
+    'task-result', 'usage', 'yield', 'revoke', 'stop', 'segment', 'disconnect', 'receipt', 'request', 'stable', 'video',
+    'first', 'retry', 'model-error', 'quota-wait', 'locate', 'uia', 'intent-input', 'intent-snapshot', 'intent-tail', 'intent-rewrite', 'intent-applied', 'intent-goal', 'goal-result']);
+  const labels = new Set(['speech', 'observation', 'preview', 'move', 'click', 'double_click', 'right_click',
+    'offered', 'picked', 'missed', 'ready', 'started', 'annotate', 'point', 'circle', 'box', 'label', 'clear',
+    'full', 'crop', 'before', 'reference', 'detail', 'missing-receipt', 'quota-refresh', 'final-disputed',
+    'audit-recheck', 'dependency', 'surface', 'focus', 'target', 'overlay', 'stable', 'uncertain-input',
+    'scroll', 'mouse_down', 'mouse_up', 'drag', 'drag_path', 'key', 'hotkey', 'type', 'wait', 'observe', 'zoom',
+    'ask', 'done', 'stop', 'paused', 'missing-frame', 'stale', 'invalid-proposal', 'invalid-region',
+    'target-or-focus-changed', 'pending', 'unconfirmed-repeat', 'rejected-scroll', 'window-changed', 'timeout', 'interrupted',
+    'invalid-size', 'invalid-json', 'invalid-shape', 'invalid-done', 'invalid-fields', 'invalid-evidence',
+    'missing-field', 'invalid-schema', 'invalid-coordinate', 'invalid-control', 'invalid-prerequisite', 'invalid-combination', 'invalid-input',
+    'invalid-expect', 'missing-kind', 'native-frame', 'pause', 'segment', 'audit', 'escape', 'takeover', 'activity', 'locked', 'unavailable',
+    'local', 'native', 'audio', 'video', 'prefix', 'replay', 'pass', 'accepted', 'rejected', 'dispatched', 'unknown',
+    'observed', 'add', 'revise', 'cancel', 'resume', 'hit', 'miss', 'ambiguous', 'blocked', 'aborted', 'proposed',
+    'partial', 'complete', 'learned', 'suggested', 'adopted', 'invalidated', 'eligible', 'derived', 'discarded', 'fallback',
+    'structured', 'incomplete', 'canvas', 'changed', 'visual', 'fused', 'marker', 'tree', 'hit-test',
+    'cancelled', 'message', 'suggest', 'selection', 'prepare', 'image', 'stream', 'invalid',
+    'match', 'mismatch', 'held', 'budget', 'loop', 'available', 'empty', 'foreground', 'semantic', 'decision', 'verification']);
+  const effortLabel = value => ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'].includes(value) ? value : undefined;
+  const uuid = value => typeof value === 'string' && /^(?:(?:speech|prefix|observation):)?[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(value) ? value : undefined;
+  const time = value => Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
+  const flag = value => typeof value === 'boolean' ? Number(value) : undefined;
+  function record({ event, kind, status, reason, source, task, request, frame, at, input, cachedInput, output, audio,
+    image, imageCount, reasoning, step, ready, duration, model, requested, effort, controls, targets, version,
+    proposalId, observation, priorStep, previous, prerequisite, misses, samples, remainingInputs, remainingObservations,
+    dispatchedAt, completedAt, response, parentProposalId, sequenceIndex, native, visited, truncated, timing }) {
+    if (detailed && stages.has(event)) {
+      const label = typeof status === 'string' ? status : reason ?? kind;
+      const routeId = typeof source === 'string' && /^configured:[a-f0-9]{64}$/u.test(source)
+        ? source.slice('configured:'.length) : undefined;
+      let outcome = labels.has(label) ? label : undefined;
+      if (event === 'preview-result' && typeof ready === 'boolean') outcome = ready ? 'ready' : 'missed';
+      const durations = {};
+      if (timing) {
+        for (const field of desktopTimingFields) durations[field] = time(timing[field]);
+      }
+      void diagnostics.write('info', 'app.marina.desktop.trace', {
+        category: 'feature', stage: event, outcome,
+        ...durations, imageBytes: timing?.imageBytes, requestBytes: timing?.requestBytes, streamed: timing?.streamed,
+        durationMs: Number.isFinite(duration) && duration >= 0 ? Math.round(duration) : undefined,
+        modelProvider: routeId ? 'configured' : ['uia', 'deepseek', 'verification'].includes(source) ? source : undefined,
+        modelRouteId: routeId,
+        model: !routeId && model === 'deepseek-v4-1-flash-261214' ? model : undefined,
+        requestedEffort: effortLabel(requested), actualEffort: effortLabel(effort),
+        httpStatus: Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined,
+        operationId: uuid(task), batchId: uuid(request), artifactId: uuid(frame), attempt: step,
+        proposalId: uuid(proposalId), observation, priorStep, misses, samples, remainingInputs, remainingObservations,
+        parentProposalId: proposalParent(parentProposalId), sequenceIndex, native: desktopCode('native', native),
+        uiaKind: event === 'uia' ? desktopCode('uiaKind', kind) : undefined, visited, truncated: flag(truncated),
+        reason: desktopCode('reason', reason),
+        previous: ['none', 'applied', 'absent', 'unclear'].includes(previous) ? previous : undefined,
+        prerequisite: ['independent', 'dependent', 'observe'].includes(prerequisite) ? prerequisite : undefined,
+        controlCount: controls, targetCount: targets, goalVersion: version,
+        monotonicMs: time(at), nativeDispatchMs: time(dispatchedAt), nativeCompleteMs: time(completedAt),
+        firstChangeMs: time(response?.firstChangeMs), pointerArrived: flag(response?.arrived),
+        localChanged: flag(response?.localChanged), remoteChanged: flag(response?.remoteChanged),
+        surfaceChanged: flag(response?.surfaceChanged), focusChanged: flag(response?.focusChanged), caretChanged: flag(response?.caretChanged),
+        inputTokens: input, cachedInputTokens: cachedInput, outputTokens: output, audioTokens: audio,
+        imageTokens: image, imageCount, reasoningTokens: reasoning,
+      });
+    }
+    if ((event !== 'reject' && event !== 'result') || !blocked.has(status)) return;
+    void diagnostics.write('info', 'app.marina.desktop.blocked', {
+      category: 'feature', stage: actions.has(kind) ? kind : 'other', outcome: status,
+    });
+  }
+  trace.subscribe(record);
+  return () => trace.unsubscribe(record);
+}
 
 export function connectCordisLogger(ctx, diagnostics) {
   return ctx.logger.exporter({

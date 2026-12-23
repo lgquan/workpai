@@ -1,4 +1,4 @@
-import { historyIndex, historyPage, readLog, segmentBoundary } from './history.mjs';
+import { historyIndex, idleBoundaryEligible, readLog, segmentBoundary } from './history.mjs';
 import { createManagement, managementGuidance } from './management.mjs';
 import { createProjectProgress, progressGuidance } from './progress.mjs';
 import { registerRecallTools } from './recall.mjs';
@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, realpath } from 'node:fs/promises';
 import { basename, join, relative } from 'node:path';
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain';
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native';
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native';
 import { z } from 'zod';
 import { taskFileAccess } from '../../src/official/worker/attachments.mjs';
 import { anySearchQuery, searchAnySearch } from '../../src/official/worker/anysearch.mjs';
@@ -125,6 +125,9 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
   let tail = Promise.resolve();
   let resetting;
   let fenced;
+  let busyComposer;
+  let nextIdleCheck = 0;
+  let retrySwitchAt = 0;
   let closing = false;
 
   function acceptsInput(id) {
@@ -132,8 +135,6 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
     const state = readState();
     return state.sessionId === id && !state.retiringId && resetting !== id && fenced !== id;
   }
-  const browser = controlBrowser && createNativeSidebarBrowser(ctx, controlBrowser,
-    id => !closing && isGlobalRouter(id) && acceptsInput(id));
   const stopReadAloud = readAloud && observeGlobalReadAloud(ctx, readAloud,
     id => !closing && isGlobalRouter(id) && acceptsInput(id));
 
@@ -220,9 +221,12 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
       }
     },
     locate: progress.resolveSource,
+    resolveRecipient: progress.resolveRecipient,
     openDesktop: () => enqueue(open),
     recordDesktop: (id, references) => recordProgress(ctx.sessions.get(id), references),
   });
+  const browser = controlBrowser && createNativeSidebarBrowser(ctx, controlBrowser,
+    id => !closing && isGlobalRouter(id) && acceptsInput(id) && !management?.isVoiceTurn(id));
   const stop = ctx.on('agent/created', ({ agent }) => {
     if (!isGlobalRouter(agent.id)) return;
     const prompt = agent.ctx.systemPrompt;
@@ -240,7 +244,8 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
         + (progress ? progressGuidance : '')
         + (management ? managementGuidance : '')
         + (projects ? '用户询问项目历史或需要补充背景时，用 search_project_memory 查已保存的项目记忆。答复说明记录日期，避免把历史进度说成当前状态。' : '')
-        + (browser ? sidebarBrowserGuidance : ''),
+        + (browser ? sidebarBrowserGuidance
+          + '用户要看网页截图时，用 browser_capture_screenshot 截取可见区域，再用 browser_present_screenshots 选择返回的 screenshots[].id，图片会随最终答复显示。只有实际看过画面才能描述视觉效果。' : ''),
     });
     prompt.suppressRuntimeContext();
     // DSH marks the working-directory context as required in ordinary chats.
@@ -369,11 +374,11 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
     management?.register(agent, references => recordProgress(agent.session, references));
     browser?.register(agent);
     agent.ctx.tools.restrict({ allow: [] });
-    agent.ctx.tools.setExecutor(new NativeToolExecutor(agent.ctx, () => 1));
+    agent.ctx.tools.setRoot(new NativeToolRegistry());
   });
 
   function enqueue(run) {
-    const result = tail.then(run);
+    const result = tail.then(() => run());
     tail = result.catch(() => {});
     return result;
   }
@@ -418,45 +423,56 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
     }
   }
 
-  async function segmentIfReady(state) {
+  function logSource(id, events) {
+    return { id, seq: events.length, snapshotEvents: (start, end) => events.slice(start, end) };
+  }
+
+  async function segmentIfReady(state, now) {
     const id = state.sessionId;
     const live = ctx.sessions.get(id);
     const agent = ctx.agents?.get(id);
-    if (closing || voiceStreams.has(id) || management?.hasPending(live)) return;
-    if (live && (!agent || agent.status !== 'idle' || agent.inbox.hasPending || !live.seq)) return;
-    if (live && memory && !memory.canSegment(live)) return;
+    const busy = () => closing || voiceStreams.has(id) || busyComposer === id || management?.hasPending(live, id)
+      || live && (!agent || agent.status !== 'idle' || agent.inbox.hasPending || !live.seq);
+    if (busy()) return;
     const stored = live ?? await ctx.sessionPersistence.stat(id);
     if (!stored || stored.formatStatus === 'migration-required') return;
     const { header } = stored;
     if (!ctx.sessionPersistence.open || header?.agentPreset !== coordinatorPreset || !header.cwd || header.origin || header.parentSession
         || relative(header.cwd, await realpath(directory))) return;
     const events = live ? live.snapshotEvents() : await readLog(ctx.sessionPersistence, id);
-    const boundary = segmentBoundary(events);
+    const boundary = segmentBoundary(events, now);
     if (!boundary) return;
-    const source = live ?? { id, seq: events.length, snapshotEvents: (start, end) => events.slice(start, end) };
-    if (!live && memory && !memory.canSegment(source)) return;
+    const source = live ?? logSource(id, events);
+    if (memory && !memory.canSegment(source, boundary.idle)) return;
     resetting = id;
     try {
       if (live && !await ctx.sessions.flush(live)) return;
-      if (closing || voiceStreams.has(id) || fenced === id || ctx.sessions.get(id) !== live) return;
-      if (live && (live.seq !== events.length || agent.status !== 'idle' || agent.inbox.hasPending)) return;
-      if (memory && !memory.canSegment(source)) return;
+      if (busy() || fenced === id || ctx.sessions.get(id) !== live || source.seq !== events.length) return;
+      if (memory && !memory.canSegment(source, boundary.idle)) return;
       const next = { sessionId: globalRouterId + '-' + randomUUID(), retiringId: id, preserveRetiring: true,
         model: agent?.model.current() ?? boundary.model, continuation: boundary.context,
         history: [{ sessionId: id, endedAt: Date.now(), length: events.length }, ...state.history ?? []] };
       await stateTable.put(stateKey, next);
       try { archive.save(id, events); }
       catch (error) { ctx.logger.warn('Could not index Marina history: %s', error.name); }
-      return await finishReset(next);
+      return await finishReset(next, source);
     } finally {
       resetting = undefined;
     }
   }
 
-  async function finishReset(state) {
+  async function finishReset(state, source) {
     const { sessionId, retiringId, model, history = [], preserveRetiring } = state;
     if (retiringId === sessionId) throw new Error('Global reset cannot delete the replacement session');
     readAloud?.closeSession(retiringId);
+    if (preserveRetiring && memory) {
+      if (!state.continuation) memory.discardCarry?.(retiringId);
+      else if (memory.shouldResume(retiringId)) {
+        // A crash after recording retiringId may have left the old batch in place.
+        source ??= logSource(retiringId, await readLog(ctx.sessionPersistence, retiringId));
+        memory.carry(source, sessionId);
+      }
+    }
     const agent = await ensureSession(sessionId, model);
     if (state.continuation && projects) {
       const references = memory.projectUses(retiringId);
@@ -477,7 +493,7 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
     return { sessionId };
   }
 
-  async function open() {
+  async function open(trigger) {
     const state = readState();
     if (state.retiringId) return finishReset(state);
     if (projects) {
@@ -495,11 +511,46 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
         return finishReset(next);
       }
     }
-    const rotated = await segmentIfReady(state);
-    if (rotated) return rotated;
+    // Memory recovery runs before the desktop can report its saved draft.
+    if (trigger !== 'recovery') {
+      const rotated = await segmentIfReady(state, trigger === 'chat' ? Date.now() : undefined);
+      if (rotated) return rotated;
+    }
     const agent = await ensureSession(state.sessionId);
     memory?.open(agent.session);
     return { sessionId: state.sessionId };
+  }
+
+  // A desktop can stay open for days. Reuse its status poll before any draft,
+  // upload or native submission becomes bound to the current session.
+  async function checkComposer(request) {
+    const id = request.headers.get('x-workpai-marina');
+    if (!id) return;
+    const state = readState();
+    if (state.preserveRetiring && id === state.retiringId && Date.now() >= retrySwitchAt) {
+      // The old view is still polling if creating its replacement failed.
+      retrySwitchAt = Date.now() + 5000;
+      await enqueue(() => {
+        const latest = readState();
+        if (!closing && latest.preserveRetiring && latest.retiringId === id) return finishReset(latest);
+      });
+      return;
+    }
+    if (id !== state.sessionId) return;
+    if (request.headers.get('x-workpai-composer') !== 'idle') {
+      busyComposer = id;
+      return;
+    }
+    const now = Date.now();
+    if (busyComposer === id) nextIdleCheck = 0;
+    busyComposer = undefined;
+    if (now < nextIdleCheck || !acceptsInput(id)) return;
+    nextIdleCheck = now + 60_000;
+    const live = ctx.sessions.get(id);
+    if (!live?.seq || !idleBoundaryEligible(live.snapshotEvents(), now)) return;
+    await enqueue(() => {
+      if (!closing && !request.signal.aborted && acceptsInput(id) && busyComposer !== id) return open('chat');
+    });
   }
 
   async function reset(expectedId) {
@@ -521,7 +572,7 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
 
   async function submitWechat(requestId, text, signal, attachments = []) {
     signal.throwIfAborted();
-    const { sessionId } = await open();
+    const { sessionId } = await open('chat');
     signal.throwIfAborted();
     if (!ensureCurrentReferences(sessionId)) throw new Error('global-conversation-unavailable');
     const notices = new Set();
@@ -596,6 +647,17 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
 
   return {
     activeSessionId: () => readState().sessionId,
+    async currentModel() {
+      const id = readState().sessionId;
+      if (!ensureCurrentReferences(id)) return undefined;
+      const agent = ctx.agents.get(id) ?? await ensureSession(id);
+      return ensureCurrentReferences(id) ? agent.model.current() : undefined;
+    },
+    bindVoiceRequest(input) {
+      if (!management) throw new Error('Marina 工作会话服务尚未就绪。');
+      return management.bindVoiceRequest(input);
+    },
+    endVoiceOperation(callId) { management?.endVoiceOperation(callId); },
     async *usageHistory(signal) {
       const state = readState();
       for (const { sessionId: id } of [state, ...state.history ?? []]) {
@@ -629,7 +691,7 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
     acceptsInput: ensureCurrentReferences,
     async recover() {
       if (readState().retiringId) await enqueue(open);
-      else if (memory?.shouldResume(readState().sessionId)) void enqueue(open).catch(error => {
+      else if (memory?.shouldResume(readState().sessionId)) void enqueue(() => open('recovery')).catch(error => {
         ctx.logger.warn('Could not resume the global memory source: %s', error.name);
       });
     },
@@ -659,11 +721,15 @@ export async function createGlobalRouter(ctx, dataRoot, deleteConversation, memo
           const input = await request.json();
           const state = readState();
           if (input.sessionId !== state.sessionId || state.retiringId || !Number.isSafeInteger(input.before) || input.before > 0) return reply({}, 409);
-          const page = await historyPage(state.history ?? [], input.before, (row, end) => archive.block(row, end, request.signal));
+          const page = await archive.page(state.history ?? [], input.before, request.signal);
           return acceptsInput(input.sessionId) ? reply(page) : reply({}, 409);
         }
-        if (pathname === openPath) return reply(await enqueue(open));
+        if (pathname === openPath) {
+          if (request.headers.get('x-workpai-composer') === 'busy') await checkComposer(request);
+          return reply(await enqueue(() => open('chat')));
+        }
         if (pathname === statusPath) {
+          await checkComposer(request);
           const state = readState();
           const pending = Boolean(state.retiringId || fenced === state.sessionId);
           return reply({ sessionId: pending ? state.retiringId ?? state.sessionId : state.sessionId, pending, history: state.history ?? [] });

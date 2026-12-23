@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Session, SessionId } from '@deepseek-ai/dsh-session';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { createTestSession } from '../../../src/official/test/session-fixture.mjs';
 import { apply, CallTurnTracker, ensureCallAgent } from '../lib/index.js';
 
 async function callHost(t, initialSelection) {
@@ -23,8 +24,8 @@ async function callHost(t, initialSelection) {
   const dispose = await apply({
     on(name, handler) { hooks.set(name, handler); return () => hooks.delete(name); },
     agents: { get: () => agent },
+    agentDefaultModel: { currentSelection() { assert.fail('a live session must keep its own model selection'); } },
     sessionController: {
-      modelCatalog() { assert.fail('a live session must not require reasoning metadata'); },
       async prompt(request) {
         requests.push(request);
         if (failure) throw failure;
@@ -188,7 +189,7 @@ test('Agent output keeps split native speech tags in session history and passes 
     { voiceId: host.session.id, taskId, text: taggedSecondSentence },
   ]);
   const event = host.hooks.get('session/event');
-  const session = Session.create(SessionId(host.agent.id));
+  const session = createTestSession(SessionId(host.agent.id));
   const committed = session.append('assistant/message', {
     turn: 1, step: 1,
     message: { id: 'assistant-1', role: 'assistant', source: { kind: 'model', ...host.agent.model.current() }, content: [block] },
@@ -269,7 +270,7 @@ test('tracker cleanup and session matching do not access model controls', () => 
   assert.equal(tracker.pending.size, 0);
 });
 
-test('cold sessions preserve saved selection and only use the catalog for an unconfigured session', async () => {
+test('cold sessions preserve saved selection and only read the host default for an unconfigured session', async () => {
   const cases = [
     { pending: { provider: 'custom', model: 'new', reasoningEffort: 'off' }, lastUsed: { provider: 'old', model: 'old' } },
     { lastUsed: { provider: 'custom', model: 'saved', reasoningEffort: 'high' } },
@@ -278,18 +279,18 @@ test('cold sessions preserve saved selection and only use the catalog for an unc
   ];
   for (const state of cases) {
     let agent;
-    let catalogReads = 0;
+    let defaultReads = 0;
     const fallback = { provider: 'fallback', model: 'default' };
+    const agentDefaultModel = { currentSelection() { defaultReads += 1; return fallback; } };
     const expected = state.pending ?? state.lastUsed ?? fallback;
     const controller = {
       async projections() { return { values: { modelSelection: state } }; },
-      async modelCatalog() { catalogReads += 1; return { default: fallback }; },
       async selectModel(request) {
         assert.deepEqual(request, { sessionId: 'session-1', ...expected });
         agent = { id: 'session-1' };
       },
     };
-    assert.equal(await ensureCallAgent({ get: () => agent }, controller, 'session-1'), agent);
-    assert.equal(catalogReads, state.pending || state.lastUsed ? 0 : 1);
+    assert.equal(await ensureCallAgent({ get: () => agent }, controller, 'session-1', undefined, agentDefaultModel), agent);
+    assert.equal(defaultReads, state.pending || state.lastUsed ? 0 : 1);
   }
 });

@@ -6,6 +6,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { chromium } from 'playwright-core';
+import { historyPage } from '../global-router/history.mjs';
 
 function projectChatViews(workPaiUnattendedEnabled) {
   const client = readFileSync(new URL('./client.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
@@ -13,9 +14,12 @@ function projectChatViews(workPaiUnattendedEnabled) {
   assert.ok(client.includes(registration));
   const window = {
     workPaiUnattendedEnabled,
+    isWorkPaiGlobalRouter: id => id === 'marina',
     __ModuleLoader__: {
       load({ factory }) {
-        factory(name => name === 'react' ? React : new Proxy({}, {
+        factory(name => name === 'react' ? { ...React,
+          useSyncExternalStore: (subscribe, read) => React.useSyncExternalStore(subscribe, read, read),
+        } : new Proxy({}, {
           get: (_target, key) => {
             if (key === 'createSnapshotStore') return createSnapshotStore;
             return key === 'MarkdownText' ? ({ text }) => text : () => null;
@@ -26,10 +30,137 @@ function projectChatViews(workPaiUnattendedEnabled) {
   };
   runInNewContext(client.replace(registration,
     `    window.views = { workerTaskDefinition, groupRouterTurnRows, hasCurrentTurn, retainRegisteredSession,
-      completedProjectReply, observeProjectReply, unattendedReminders };\n${registration}`),
+      approvalCard(approval, locale, renderFactorySlot) {
+        uiLocale = { getSnapshot: () => ({ active: locale }), resolveText: text => text[locale] };
+        return h(WorkerApprovalCard, { sessionId: 'fixture', approval, renderFactorySlot });
+      },
+      completedProjectReply, observeProjectReply, unattendedReminders, withWorkerMessageTime, installAssistantInspection };\n${registration}`),
   { window, setTimeout, clearTimeout });
   return window.views;
 }
+
+test('Worker approval cards mount the native slot for window actions, handoff and file writes', () => {
+  const { approvalCard } = projectChatViews();
+  function render(approval, locale) {
+    let props;
+    const markup = renderToStaticMarkup(approvalCard({ id: 'check', ...approval }, locale, (name, options) => {
+      assert.equal(name, 'conversation.approval.card');
+      props = options;
+      return options.title;
+    }));
+    assert.match(markup, /data-worker-approval-id="check"/u);
+    assert.equal(props.requestKey, 'check');
+    assert.equal(typeof props.onAllow, 'function');
+    assert.equal(typeof props.onReject, 'function');
+    return props;
+  }
+  const approval = { tool: 'WindowOperation', path: 'Sample', scope: 'editor.exe', windowAction: 'inspect' };
+  for (const [locale, consent, transfer] of [['zh', '单独询问', '我来处理'], ['en', 'separate approval', 'I’ll take over']]) {
+    const read = render(approval, locale);
+    assert.ok(read.description.includes(consent));
+    const preview = { role: 'Edit', name: 'Description', automationId: 'textField', value: 'sample\ninput' };
+    const edit = render({ ...approval, windowAction: 'setValue', preview }, locale);
+    for (const text of ['Sample', 'editor.exe', 'Description', 'textField', JSON.stringify(preview.value)]) {
+      assert.ok(edit.description.includes(text));
+    }
+    const handoff = render({ ...approval, tool: 'WindowHandoff', preview, uncertain: true }, locale);
+    assert.equal(handoff.allowLabel, transfer);
+    assert.doesNotMatch(handoff.description, /textField|sample/);
+    assert.match(handoff.title, /可能已执行|may have run/);
+    for (const tool of ['Write', 'Edit', 'NotebookEdit']) {
+      const file = render({ tool, path: 'sample.txt' }, locale);
+      assert.equal(file.description, 'sample.txt');
+      assert.doesNotMatch(file.title, /undefined|Write|Edit/u);
+    }
+  }
+});
+
+test('Marina adds only the last successful selection to the native closing reply, including archived turns', async t => {
+  const { installAssistantInspection } = projectChatViews();
+  let rendered;
+  const Assistant = props => { rendered = props; return null; };
+  const entry = { options: { key: 'assistant-step' }, component: Assistant };
+  const dispose = installAssistantInspection({ slots: {
+    entriesOfSlot: name => name === 'conversation.chat.node' ? [entry] : [],
+    subscribe: () => () => {},
+  } });
+  t.after(() => { dispose(); assert.equal(entry.component, Assistant); });
+  const [first, second, old] = ['a', 'b', 'c'].map(key => ({
+    attachmentId: key.repeat(64), mediaType: 'image/png', bytes: 42, width: 40, height: 20,
+  }));
+  const events = [
+    { type: 'turn/start' },
+    { type: 'tool/result', meta: { workPaiReplyImages: [old] } },
+    { type: 'tool/result', meta: { workPaiReplyImages: [second, first] } },
+    { type: 'assistant/message' },
+    { type: 'turn/end', reason: { kind: 'completed' } },
+  ].map(({ type, ...data }, seq) => ({ type, seq, data: { turn: 1, ...data } }));
+  const page = await historyPage([{ sessionId: 'earlier', length: events.length }], 0, () => events);
+  for (const [start, previous, selected, answer, end] of [events, page.entries.map(entry => entry.event)]) {
+    const turn = start.data.turn;
+    const finalNode = Object.freeze({ seq: answer.seq, messageId: 'answer' });
+    const blocks = Object.freeze([{ kind: 'text', text: 'Screenshots' }]);
+    const data = Object.freeze({ turn, status: 'settled', finalNode, blocks });
+    const location = { status: 'closed', end, data: new Map([['turn-tail', { closing: data }]]) };
+    const node = Object.freeze({ kind: 'assistant-step', data, location: { kind: 'step', turn: location } });
+    const tool = (event, extra) => ({ kind: 'tool-call', data: { root: {
+      kind: 'tool-result', name: 'browser_present_screenshots', seq: event.seq, meta: event.data.meta, ...extra,
+    } } });
+    const nodes = new Map([
+      ['selection', tool(selected)], ['earlier', tool(previous)],
+      ['preparing', { kind: 'tool-call', data: { root: undefined } }],
+      ['failed', tool(selected, { isError: true, meta: previous.data.meta })],
+      ['capture', tool(selected, { name: 'browser_capture', meta: previous.data.meta })],
+      ['later', tool(previous, { seq: end.seq })],
+    ]);
+    const snapshot = { timeline: { turns: new Map([[turn, location]]) }, nodes,
+      locations: { getTurn(id) { assert.equal(id, turn); return [...nodes.keys()]; } } };
+    const render = (overrides = {}) => {
+      renderToStaticMarkup(React.createElement(entry.component, {
+        sessionId: 'marina', node, useChat: select => select(snapshot), ...overrides,
+      }));
+      return rendered.node;
+    };
+    const reply = render({ groupPart: 'response' });
+    assert.deepEqual(Array.from(reply.data.blocks, block => block.kind), ['text', 'image', 'image']);
+    assert.equal(reply.data.blocks[1].attachment, second);
+    assert.equal(reply.data.blocks[2].attachment, first);
+    assert.equal(reply.data.finalNode, finalNode);
+    assert.equal(data.blocks.length, 1);
+    assert.equal(render({ sessionId: 'workpai-claude-test' }), node);
+    assert.equal(render({ groupPart: 'reasoning' }), node);
+    for (const change of [{ status: 'running' }, { status: 'interrupted' }, { finalNode: { seq: previous.seq } },
+      { blocks: [...blocks, { kind: 'tool-call' }] }]) {
+      const partial = { ...node, data: { ...data, ...change } };
+      assert.equal(render({ node: partial }), partial);
+    }
+    location.end = { data: { reason: { kind: 'error' } } };
+    assert.equal(render(), node);
+    location.end = end;
+    nodes.delete('selection');
+    nodes.delete('earlier');
+    assert.equal(render(), node);
+  }
+});
+
+test('Worker message clocks use original times without changing DSH events or other sessions', () => {
+  const { withWorkerMessageTime } = projectChatViews();
+  for (const time of [8000, 9000]) {
+    for (const kind of ['user', 'steering']) {
+      const original = { kind, data: { time, source: { kind: 'user', workPaiTime: 1000 } } };
+      assert.equal(withWorkerMessageTime(original).data.time, 1000);
+      assert.equal(original.data.time, time);
+    }
+    const tail = { kind: 'turn-tail', data: { time, closing: { time } },
+      location: { turn: { end: { data: { workPaiReplyTime: 2000 } } } } };
+    const display = withWorkerMessageTime(tail);
+    assert.equal(display.data.closing.time, 2000);
+    assert.equal(display.data.time, time);
+    assert.equal(tail.data.closing.time, time);
+  }
+  const other = { kind: 'user', data: { time: 3000, source: { kind: 'user' } } };
+  assert.equal(withWorkerMessageTime(other), other);
+});
 
 test('project chat tolerates late registration and releases listeners on a fast switch', async () => {
   const { retainRegisteredSession } = projectChatViews();
@@ -42,7 +173,8 @@ test('project chat tolerates late registration and releases listeners on a fast 
       subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     },
     async refresh() {},
-    retain(id) {
+    retain(id, options) {
+      assert.equal(options.facets?.conversation, true);
       if (!byId[id]) throw new Error(`sessions.retain: unknown session ${id}`);
       retained.push(id);
       return { sessionId: id };

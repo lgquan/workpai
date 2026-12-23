@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { appendPluginRecord, Session } from '@deepseek-ai/dsh-session';
+import { appendPluginRecord, Session } from '@deepseek-ai/dsh-session-store';
 import { snapshotSubagentDescriptor } from '@deepseek-ai/dsh-subagent';
+import { transientSessionData, prepareTransientSession } from './transient-session.mjs';
 import { WorkerError } from './errors.mjs';
 import { createNativeWorkerHistory } from './native-history.mjs';
 import { answerTaskQuestion, readTaskQuestionProjects } from './task-question.mjs';
@@ -120,7 +121,7 @@ export function createNativeTaskQuestions(ctx, workers, resolveModel, generate, 
   }
 
   function restoreHistory(id, model, turns) {
-    const session = Session.create(id);
+    const session = Session.fromData(transientSessionData(ctx, id), { mode: 'create' });
     session.append('subagent/descriptor', snapshotSubagentDescriptor({ mode: 'continuable', provider: 'workpai-task-question', label: '项目助手' }));
     const view = { session, history: createNativeWorkerHistory({ session, model }) };
     const times = [turns.length ? Date.parse(turns[0].askedAt) : Date.now()];
@@ -183,7 +184,7 @@ export function createNativeTaskQuestions(ctx, workers, resolveModel, generate, 
         const id = prefix + randomUUID();
         const turns = records.list.all(key);
         const { events: seed, usage } = restoreHistory(id, model, turns);
-        const session = ctx.sessions.prepare(id, { seed, meta: workspaceId === undefined
+        const session = prepareTransientSession(ctx, id, { seed, meta: workspaceId === undefined
           ? { cwd, origin: 'subagent', parentSession: conversationId, createdAt: seed[0].time, delegationDepth: 1 }
           : { cwd, createdAt: seed[0].time } });
         const detach = ctx.sessions.enter(session);

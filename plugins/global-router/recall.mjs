@@ -22,21 +22,25 @@ async function readSource({ id, cursor }, { session, rows, memory, archive, sign
   const unavailable = { status: 'unavailable', messages: [] };
   const entry = memory.sourceFor(id);
   if (!entry) return unavailable;
-  const live = entry.sessionId === session.id;
-  const row = rows.find(item => item.sessionId === entry.sessionId);
-  if (!live && !row) return unavailable;
+  const history = new Map(rows.map(row => [row.sessionId, row]));
+  const accessible = source => source === session.id || history.has(source);
+  if (!accessible(entry.sessionId) || entry.sources.some(ref => !accessible(ref.sessionId ?? entry.sessionId))) return unavailable;
   const messages = [];
   let block;
+  let blockSession;
   let remaining = 6000;
   let { index = 0, offset = 0 } = cursor ?? {};
   while (index < entry.sources.length && remaining > 0 && messages.length < 20) {
     const ref = entry.sources[index];
-    if (live) block = session.snapshotEvents(ref.seq, ref.seq + 1);
-    else if (!block || ref.seq > block.at(-1).seq || ref.seq < block[0].seq) {
-      block = await archive.block(row, ref.seq + 1, signal);
+    const sessionId = ref.sessionId ?? entry.sessionId;
+    const seq = ref.originalSeq ?? ref.seq;
+    if (sessionId === session.id) block = session.snapshotEvents(seq, seq + 1);
+    else if (blockSession !== sessionId || seq > block.at(-1).seq || seq < block[0].seq) {
+      block = await archive.block(history.get(sessionId), seq + 1, signal);
       checkAccess();
     }
-    const event = block.find(item => item.seq === ref.seq);
+    blockSession = sessionId;
+    const event = block.find(item => item.seq === seq);
     const message = event && globalMessage(event);
     if (!message || message.role !== ref.role || message.time !== ref.time || offset >= message.text.length) return unavailable;
     let end = offset + remaining;
@@ -46,7 +50,7 @@ async function readSource({ id, cursor }, { session, rows, memory, archive, sign
     offset += text.length;
     remaining -= text.length;
     const partial = offset < message.text.length;
-    messages.push({ ...message, text, partial });
+    messages.push({ ...message, seq: ref.seq, text, partial });
     if (partial) break;
     index++;
     offset = 0;

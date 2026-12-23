@@ -39,6 +39,15 @@ export async function readWorkerEntries(records, { readTranscript, configDir, wo
   }
   for (const task of records) mergeTask(rows, task, histories.get(task.sessionId) ?? [], live);
   for (const row of liveEntries) mergeLiveEntry(rows, row, liveSession);
+  if (!forMemory && !forSource) {
+    for (const task of records) {
+      for (const metric of task.turnMetrics ?? []) {
+        if (!metric.replyImages?.length || metric.outcome !== 'completed') continue;
+        const reply = rows.get(metric.assistantId) ?? rows.get('result:' + metric.inputIds.at(-1));
+        if (reply?.type === 'assistant' && !reply.partial) reply.imageAttachments = metric.replyImages;
+      }
+    }
+  }
   if (!messagesOnly) attachReviews(rows, records, live, liveSession);
   const ordinary = [];
   const progress = [];
@@ -90,6 +99,7 @@ function mergeTask(rows, task, history, live) {
     const entry = input.resumeFrom ? { type: 'resume' } : { type: 'user', text: isAssignment ? assignmentText : input.text };
     // A queued prompt may have been written long before the step that first used it.
     rows.set(id, { id, ...entry, state, at: input.admittedAt ?? input.at, ...(isAssignment && assignment),
+      ...(input.admittedAt && { submittedAt: input.at }),
       ...(input.id === task.attemptInputId && interruptedProjectTurn(task) && {
         turnOutcome: { status: task.status, error: task.error, errorCode: task.errorCode },
       }),

@@ -46,7 +46,6 @@ export interface SessionControllerPort {
     };
   } | null>;
   selectModel?(request: ModelSelection & { sessionId: string }): Promise<unknown>;
-  modelCatalog(): Promise<{ default?: ModelSelection }>;
 }
 export interface WebServerPort {
   getOrigin(): string;
@@ -61,6 +60,7 @@ export interface ConnectionPort {
 export interface HostServices {
   attachments: { saveImage(input: { data: Uint8Array; mediaType: string; name: string }): Promise<AttachmentRef> };
   agents: AgentsPort;
+  agentDefaultModel: { currentSelection(): ModelSelection };
   sessionController: SessionControllerPort;
   systemPrompt: {
     context(contribution: {

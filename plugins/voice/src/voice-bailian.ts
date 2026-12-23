@@ -286,7 +286,7 @@ function readIntent(text: string): BusyVoiceIntent | undefined {
 export class BailianVoiceSession implements VoiceProviderSession {
   readonly audio;
   readonly interactionMode = 'frontend-agent' as const;
-  private vad = new AdaptiveVoiceVad();
+  private readonly vad = new AdaptiveVoiceVad();
   private vadQueue = Promise.resolve();
   private vadGeneration = 0;
   private vadQueuedBytes = 0;
@@ -343,7 +343,9 @@ export class BailianVoiceSession implements VoiceProviderSession {
     private waitForContinuation = false,
     private projectContinuation = false,
     private reportReadAloudFailure = () => {},
+    private readonly transcriptionOnly = false,
   ) {
+    this.speakerEnabled = !transcriptionOnly;
     this.audio = {
       inputSampleRate: 16_000,
       outputSampleRate: 24_000,
@@ -624,7 +626,7 @@ export class BailianVoiceSession implements VoiceProviderSession {
     return {
       modalities: ['text'],
       turn_detection: null,
-      instructions: isClassifier ? ROUTER_INSTRUCTIONS : INSTRUCTIONS,
+      ...(!this.transcriptionOnly && { instructions: isClassifier ? ROUTER_INSTRUCTIONS : INSTRUCTIONS }),
       input_audio_format: 'pcm',
       ...(channel === 'microphone' && { input_audio_transcription: bailianTranscriptionSettings(this.settings.hotwords) }),
     };
@@ -651,6 +653,10 @@ export class BailianVoiceSession implements VoiceProviderSession {
       await this.classifyAudio(detector, pcm, now, generation, continuationRevision);
       if (this.vadGeneration === generation) this.vadQueuedBytes -= pcm.byteLength;
     });
+  }
+
+  drainAudio(): Promise<void> {
+    return this.vadQueue;
   }
 
   private queueVad(action: (generation: number) => void | Promise<void>): void {
@@ -696,9 +702,14 @@ export class BailianVoiceSession implements VoiceProviderSession {
     this.vad.reset();
   }
 
-  commitAudio(): void {
-    if (this.detector) this.queueVad(() => this.commitVoice());
-    else this.commitVoice();
+  commitAudio(onEmpty?: () => void): void {
+    const commit = () => {
+      const empty = !this.vad.isRecording;
+      this.commitVoice();
+      if (empty) onEmpty?.();
+    };
+    if (this.detector) this.queueVad(commit);
+    else commit();
   }
 
   private commitVoice(): void {
@@ -823,7 +834,7 @@ export class BailianVoiceSession implements VoiceProviderSession {
         this.finishContinuation();
         this.recording = turn;
         this.speechQueue.push(turn);
-        this.interruptResponse();
+        if (!this.transcriptionOnly) this.interruptResponse();
         if (turn.previous) {
           this.emit({ type: 'transcription.continued', previousUtteranceId: turn.previous.utterance.id, utteranceId: utterance.id,
             ...(withdraw && { withdraw: true }) });
@@ -843,7 +854,7 @@ export class BailianVoiceSession implements VoiceProviderSession {
         const turn = this.recording;
         turn.ended = true;
         this.recording = undefined;
-        if ((!this.worker || this.projectContinuation) && !turn.draft
+        if (!this.transcriptionOnly && (!this.worker || this.projectContinuation) && !turn.draft
           && event.reason === 'silence' && continuationRevision === this.continuationRevision) {
           const time = eventTime(event.sample);
           this.continuation = { turn, sample: event.sample, time };
@@ -1035,6 +1046,7 @@ export class BailianVoiceSession implements VoiceProviderSession {
   }
 
   setSpeakerEnabled(enabled: boolean): void {
+    if (this.transcriptionOnly) return;
     this.speakerEnabled = enabled;
     if (enabled) return;
     this.interruptSpeech();
@@ -1517,7 +1529,7 @@ export class BailianVoiceSession implements VoiceProviderSession {
     if (utterance) {
       this.receiveTranscript(type, event, utterance);
       this.pump();
-    } else if (turn?.sentAudio && !turn.itemId && !this.seenSpeechItems.has(itemId)) {
+    } else if (turn?.sentAudio && !turn.discard && !turn.itemId && !this.seenSpeechItems.has(itemId)) {
       if (turn.earlyTranscript?.itemId === itemId && turn.earlyTranscript.type !== 'conversation.item.input_audio_transcription.delta') return;
       turn.earlyTranscript = { itemId, type, event };
       if (type === 'conversation.item.input_audio_transcription.delta') {
@@ -1693,7 +1705,7 @@ export class BailianVoiceSession implements VoiceProviderSession {
   private pump(): void {
     if (!this.ready || this.closed) return;
     for (const channel of ROTATING_CHANNELS) this.promoteRotation(channel);
-    this.pumpText('classification');
+    if (!this.transcriptionOnly) this.pumpText('classification');
     const speech = this.speechQueue[0];
     if (speech) {
       if (!speech.itemId && !speech.commit) this.flushSpeechAudio(speech);
@@ -1701,6 +1713,12 @@ export class BailianVoiceSession implements VoiceProviderSession {
       clearTimeout(speech.finalTranscriptTimer);
       this.speechQueue.shift();
       this.deleteConversationItem('microphone', speech.itemId);
+      if (this.transcriptionOnly) {
+        // The ASR events already carry the full snapshots. Never convert a
+        // desktop transcript to an ordinary route_transcription command.
+        this.pump();
+        return;
+      }
       const transcript = speech.utterance.failed ? '' : speech.utterance.text;
       const prefix = speech.previous?.mergedText;
       speech.mergedText = prefix && transcript ? `${prefix} ${transcript}` : prefix || transcript;
@@ -1711,7 +1729,7 @@ export class BailianVoiceSession implements VoiceProviderSession {
       return;
     }
 
-    if (!this.activeSpeech && !this.playingSpeech) this.pumpText('narration');
+    if (!this.transcriptionOnly && !this.activeSpeech && !this.playingSpeech) this.pumpText('narration');
   }
 
   private pumpText(channel: TextChannel): void {
@@ -1870,6 +1888,7 @@ export async function connectBailian(
   waitForContinuation = false,
   projectContinuation = false,
   reportReadAloudFailure?: () => void,
+  transcriptionOnly = false,
 ): Promise<BailianVoiceSession> {
   signal?.throwIfAborted();
   const key = apiKey.trim();
@@ -1890,13 +1909,16 @@ export async function connectBailian(
   let session: BailianVoiceSession | undefined;
   const cancel = () => { void session?.close().catch(() => {}); };
   try {
-    const channels: BailianSockets = { microphone, narration: createRealtimeSocket() };
+    const channels: BailianSockets = { microphone };
     sockets = channels;
-    if (!worker && !decideBusyInput) channels.classification = createRealtimeSocket();
+    if (!transcriptionOnly) {
+      channels.narration = createRealtimeSocket();
+      if (!worker && !decideBusyInput) channels.classification = createRealtimeSocket();
+    }
     session = new BailianVoiceSession(channels, settings, emit,
       { websocketUrl: settings.websocketUrl, apiKey: key, voice: settings.ttsVoice, createSocket },
       detector, decideBusyInput, decideBusyInput ? createRealtimeSocket : undefined, createRealtimeSocket, worker,
-      waitForContinuation && !worker, projectContinuation, reportReadAloudFailure);
+      waitForContinuation && !worker, projectContinuation, reportReadAloudFailure, transcriptionOnly);
     signal?.addEventListener('abort', cancel, { once: true });
     signal?.throwIfAborted();
     await session.start();
@@ -1918,13 +1940,14 @@ export function apply(ctx: Context, { desktop = false } = {}): () => void {
   return ctx.screenVoice.registerProvider({
     id: 'bailian',
     available: () => true,
-    async connect({ emit, signal, worker, projectBusyRouting }) {
+    async connect({ emit, signal, worker, projectBusyRouting, transcriptionOnly }) {
       const settings = await readCallSettings();
       const apiKey = await readBailianApiKey(ctx);
       return connectBailian(settings, apiKey, emit, undefined, undefined,
-        worker && !projectBusyRouting ? undefined
+        transcriptionOnly || (worker && !projectBusyRouting) ? undefined
           : (input, requestSignal) => classifyDecisionModel(settings.websocketUrl, apiKey, input, requestSignal),
-        signal, worker, desktop, projectBusyRouting, () => ctx.logger.warn('Automatic reply synthesis unavailable in the call.'));
+        signal, worker, desktop && !transcriptionOnly, projectBusyRouting,
+        () => ctx.logger.warn('Automatic reply synthesis unavailable in the call.'), transcriptionOnly);
     },
   });
 }

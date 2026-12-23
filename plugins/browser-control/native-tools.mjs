@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { sidebarBrowserHandoffMs, sidebarBrowserTools, sidebarBrowserToolTimeoutMs } from './tools.mjs';
+import { createScreenshotSelection, screenshotSelectionSchema } from '../playwright-check/screenshots.mjs';
+import { saveSidebarScreenshot, sidebarBrowserHandoffMs, sidebarBrowserTools, sidebarBrowserToolTimeoutMs } from './tools.mjs';
 
 const actions = { read: '读取网页', screenshot: '截取网页', click: '点击', fill: '填写', press: '按键' };
 
@@ -12,18 +13,24 @@ export function createNativeSidebarBrowser(ctx, controlBrowser, acceptsSession) 
     if (!run || (turn !== undefined && run.turn !== turn)) return;
     runs.delete(sessionId);
     run.controller.abort();
+    run.screenshots.settle();
     await controlBrowser({ operation: 'end', runId: run.id }, AbortSignal.timeout(2000)).catch(() => {});
   }
 
-  const stopPrepare = ctx.on('agent/pre-step', async ({ agent, turn, signal }, next) => {
-    if (acceptsSession(agent.id) && runs.get(agent.id)?.turn !== turn) {
+  const stopPrepare = ctx.on('agent/pre-step', async ({ agent, turn, signal, modelSelection }, next) => {
+    if (!acceptsSession(agent.id)) return next();
+    if (runs.get(agent.id)?.turn !== turn) {
       await end(agent.id);
       signal.throwIfAborted();
-      const run = { id: randomUUID(), turn, controller: new AbortController() };
+      const controller = new AbortController();
+      const run = { id: randomUUID(), turn, controller,
+        screenshots: createScreenshotSelection(ctx.attachments, controller.signal) };
       runs.set(agent.id, run);
       run.target = await controlBrowser({ operation: 'capture', sessionId: agent.id },
         AbortSignal.any([signal, run.controller.signal, AbortSignal.timeout(1000)])).catch(() => undefined);
     }
+    const run = runs.get(agent.id);
+    if (run) run.modelSelection = modelSelection;
     return next();
   });
   const stopEnd = ctx.on('session/event', (session, event) => {
@@ -33,9 +40,13 @@ export function createNativeSidebarBrowser(ctx, controlBrowser, acceptsSession) 
     if (status === 'idle') void end(agent.id);
   });
 
-  async function operate(agent, operation, input, exec) {
+  function currentRun(agent) {
     const run = runs.get(agent.id);
     if (!run || !acceptsSession(agent.id)) throw new Error('请在当前 Marina 会话中使用右侧浏览器。');
+    return run;
+  }
+
+  async function operate(run, agent, operation, input, exec) {
     const live = AbortSignal.any([exec.signal, run.controller.signal]);
     function control(action, data, signal = live, timeout = 120_000) {
       return controlBrowser({ operation: action, input: data, access: 'full-access', runId: run.id, sessionId: agent.id, target: run.target },
@@ -86,26 +97,50 @@ export function createNativeSidebarBrowser(ctx, controlBrowser, acceptsSession) 
           timeoutMs: sidebarBrowserToolTimeoutMs,
           output: {
             schema: { type: 'object', additionalProperties: true },
-            render(_input, { attachment, ...value }) {
+            render(_input, { attachment, savedImage, ...value }) {
               return [{ type: 'text', text: JSON.stringify(value) }, ...(attachment ? [{ type: 'image', attachment }] : [])];
             },
+            ...(tool.operation === 'screenshot' && {
+              presentationMeta(_input, { savedImage }) {
+                return savedImage ? { workPaiImagesOnlySaved: true, workPaiSavedImage: savedImage } : {};
+              },
+            }),
           },
           async execute(input, exec) {
-            const { image, ...value } = await operate(agent, tool.operation, tool.input.parse(input), exec);
+            const run = currentRun(agent);
+            const { image, ...value } = await operate(run, agent, tool.operation, tool.input.parse(input), exec);
             exec.signal.throwIfAborted();
             if (!image) return value;
-            const attachment = await ctx.attachments.saveImage({
-              data: Buffer.from(image.data, 'base64'), mediaType: image.mimeType, name: 'browser-screenshot.jpg',
-            });
-            exec.signal.throwIfAborted();
-            return { ...value, attachment };
+            const live = AbortSignal.any([exec.signal, run.controller.signal]);
+            const { attachment } = await saveSidebarScreenshot(image, ctx.attachments, live);
+            const selection = run.modelSelection;
+            const info = selection && await ctx.llm.resolveModelInfo(selection.provider, selection.model, live).catch(() => undefined);
+            live.throwIfAborted();
+            currentRun(agent);
+            const screenshots = run.screenshots.register([{ attachment }]);
+            return info?.inputModalities?.includes('image')
+              ? { ...value, screenshots, attachment }
+              : { ...value, screenshots, savedImage: attachment, imageNote: '截图已保存供用户查看。当前模型不支持图像输入。' };
           },
-        }, tool.requiresImages ? { async when({ modelSelection, signal }) {
-          const info = await ctx.llm.resolveModelInfo(modelSelection.provider, modelSelection.model, signal).catch(() => undefined);
-          signal.throwIfAborted();
-          return info?.inputModalities?.includes('image') === true;
-        } } : undefined);
+        });
       }
+      agent.ctx.tools.register({
+        name: 'browser_present_screenshots',
+        description: 'Select 1–9 screenshots from this turn by screenshots[].id for display after the final answer. Each successful selection replaces the previous one. Gallery keeps the originals. Grid makes a labeled contact sheet.',
+        parameters: z.toJSONSchema(screenshotSelectionSchema, { io: 'input' }),
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          // Display only. Assistant images in model history can break the next request.
+          render(_input, { preview }) { return [{ type: 'text', text: preview }]; },
+          presentationMeta(_input, { images }) { return { workPaiReplyImages: images }; },
+        },
+        async execute(input, exec) {
+          const run = currentRun(agent);
+          const { preview } = await run.screenshots.present(screenshotSelectionSchema.parse(input), exec.signal);
+          currentRun(agent);
+          return { preview, images: run.screenshots.current() };
+        },
+      });
     },
     async close() {
       stopPrepare();

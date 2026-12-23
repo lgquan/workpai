@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { assertUsableApiKey } from '@deepseek-ai/dsh-llm';
+import { normalizeApiKey } from '@deepseek-ai/dsh-credentials';
 import { getBuiltinModels } from '@earendil-works/pi-ai/providers/all';
 import { workerDataDirectory } from '../data-directory.mjs';
 import { WorkerError } from './errors.mjs';
@@ -8,6 +8,7 @@ import { isArkReasoningRoute, isXiaomiReasoningRoute } from './gateway-chat.mjs'
 import { readLegacyAdaptiveReasoning } from './reasoning-evidence.mjs';
 
 const supportedProtocols = new Set(['anthropic-messages', 'openai-completions']);
+const desktopProtocols = new Set([...supportedProtocols, 'openai-responses']);
 const credentialReference = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const keyMissing = '请在「设置 → 模型」为所选模型配置 API Key。';
 const modelMissing = '所选模型已移除，请检查「设置 → 模型」。';
@@ -130,12 +131,19 @@ function configuredProvider(directory, namespaces, provider) {
     sharedProtocol: protocols.size === 1 ? installed[0].api : undefined };
 }
 
-function modelRoute(configured, { provider, model }) {
+function requireDesktopInputs(modalities) {
+  if (!Array.isArray(modalities) || !modalities.includes('text') || !modalities.includes('image')) {
+    throw new WorkerError('桌面控制模型需要支持文本和图片输入。');
+  }
+}
+
+function modelRoute(configured, { provider, model }, target) {
   if (!configured) throw new WorkerError('请在「设置 → 模型」配置该模型的提供商。');
   const { entry, profile, installed, sharedProtocol } = configured;
   const builtin = installed.get(model);
   const protocol = profile.api ?? builtin?.api ?? sharedProtocol;
-  if (!supportedProtocols.has(protocol)) {
+  const protocols = target === 'desktop' ? desktopProtocols : supportedProtocols;
+  if (!protocols.has(protocol)) {
     throw new WorkerError('当前会话支持 Anthropic Messages 和 OpenAI Chat Completions 协议。');
   }
 
@@ -144,6 +152,7 @@ function modelRoute(configured, { provider, model }) {
     : profile.models?.find(candidate => candidate.id === model);
   if (!configuredModel) throw new WorkerError(modelMissing);
   const modalities = configuredModel.input?.length ? configuredModel.input : builtin?.input ?? profile.defaultInput ?? ['text'];
+  if (target === 'desktop') requireDesktopInputs(modalities);
   if (!modalities.includes('text')) throw new WorkerError('所选模型需要支持文本输入。');
   if (hasSetting(profile.headers) || hasSetting(builtin?.headers) || hasSetting(profile.compat) || hasSetting(configuredModel.compat)
     || (profile.transport && !['sse', 'auto'].includes(profile.transport))) {
@@ -182,11 +191,11 @@ function modelRoute(configured, { provider, model }) {
 }
 
 export function createWorkerModels(ctx, { dataRoot } = {}) {
-  const { llm, settings, sessionController, credentials } = ctx;
+  const { llm, settings, modelController, credentials } = ctx;
   const hasLegacyAdaptiveReasoning = readLegacyAdaptiveReasoning(dataRoot && join(workerDataDirectory(dataRoot), 'reasoning-evidence.json'));
 
   function readRoutes() {
-    if (!llm || !settings || !sessionController || !credentials) {
+    if (!llm || !settings || !modelController || !credentials) {
       throw new WorkerError('暂时无法读取桌面的模型设置。', 503);
     }
     return {
@@ -195,19 +204,19 @@ export function createWorkerModels(ctx, { dataRoot } = {}) {
     };
   }
 
-  function current(selection) {
+  function current(selection, target) {
     if (typeof selection?.provider !== 'string' || !selection.provider
       || typeof selection.model !== 'string' || !selection.model) {
       throw new WorkerError('请在会话中选择可用模型。');
     }
     const { directory, namespaces } = readRoutes();
-    return modelRoute(configuredProvider(directory, namespaces, selection.provider), selection);
+    return modelRoute(configuredProvider(directory, namespaces, selection.provider), selection, target);
   }
 
-  function pinned(binding) {
+  function pinned(binding, target) {
     let route;
     try {
-      route = current(binding);
+      route = current(binding, target);
     } catch (error) {
       if (error instanceof WorkerError && error.status === 400) throw new WorkerError(routeChanged, 409);
       throw error;
@@ -216,26 +225,35 @@ export function createWorkerModels(ctx, { dataRoot } = {}) {
     return route;
   }
 
-  async function list() {
-    const { groups } = await sessionController?.modelCatalog();
+  async function list(target, selection) {
     const { directory, namespaces } = readRoutes();
+    const { groups } = await modelController.catalog();
     const keys = new Map();
     const routes = groups.flatMap(group => {
+      if (selection && group.id !== selection.provider) return [];
       const configured = configuredProvider(directory, namespaces, group.id);
-      return configured ? group.models.map(model => ({ group, model, configured })) : [];
+      if (!configured) return [];
+      const models = selection ? group.models.filter(model => model.id === selection.model) : group.models;
+      return models.map(model => ({ group, model, configured }));
     });
     const results = await Promise.all(routes.map(async ({ group, model, configured }) => {
       try {
-        const route = modelRoute(configured, { provider: group.id, model: model.id });
+        const route = modelRoute(configured, { provider: group.id, model: model.id }, target);
         if (!keys.has(route.keyRef)) keys.set(route.keyRef, credentials.describe(route.keyRef).catch(() => undefined));
         if (!(await keys.get(route.keyRef))?.configured) throw new WorkerError(keyMissing);
         const { display, routeId } = route;
+        const option = { ...display, label: model.name, providerLabel: group.name };
+        if (target === 'desktop') {
+          const info = await llm.resolveModelInfo(group.id, model.id).catch(() => undefined);
+          requireDesktopInputs(info?.inputModalities);
+          return { ...option, routeId };
+        }
         const adaptiveReasoning = await hasLegacyAdaptiveReasoning(route);
         const resolved = { ...route, ...display, modelReasoning: model.reasoning, adaptiveReasoning };
         const { efforts, defaultEffort } = resolveWorkerReasoning(resolved);
         const sessionDefaultEffort = model.reasoning?.defaultEffort;
         const labels = Object.fromEntries((model.reasoning?.efforts ?? []).filter(level => level.name).map(level => [level.id, level.name]));
-        return { ...display, label: model.name, providerLabel: group.name,
+        return { ...option,
           ...(efforts.length && { reasoning: { efforts, defaultEffort, routeId,
             ...(sessionDefaultEffort && { sessionDefaultEffort }), ...(Object.keys(labels).length && { labels }) } }),
         };
@@ -247,8 +265,41 @@ export function createWorkerModels(ctx, { dataRoot } = {}) {
     return results.filter(Boolean);
   }
 
+  async function resolve(binding, target) {
+    const { display, routeId, baseUrl, auth, keyRef, maxTokens } = pinned(binding, target);
+    const [credential, modelInfo] = await Promise.all([
+      credentials.resolve(keyRef).catch(() => undefined),
+      llm.resolveModelInfo(display.provider, display.model).catch(() => undefined),
+    ]);
+    const configured = pinned(binding, target);
+    if (target === 'desktop') requireDesktopInputs(modelInfo?.inputModalities);
+    const { reasoningDisabled, reasoningEfforts, incompatibleChatEffort } = configured;
+    if (!credential?.value) throw new WorkerError(keyMissing);
+    const key = typeof credential.value === 'string' && normalizeApiKey(credential.value);
+    if (!key || !key.ok) throw new WorkerError('所选模型的 API Key 格式无效，请在「设置 → 模型」重新填写。');
+    const apiKey = key.value;
+    if (auth === 'api-key' && apiKey.includes('sk-ant-oat')) {
+      throw new WorkerError('所选 Anthropic Messages 提供商需要 API Key。');
+    }
+    const contextWindow = modelInfo?.context?.contextWindow;
+    const acceptsImages = modelInfo?.inputModalities?.includes('image');
+    const adaptiveReasoning = await hasLegacyAdaptiveReasoning(configured);
+    return {
+      ...display, routeId, baseUrl, auth, apiKey, maxTokens,
+      ...(contextWindow && { contextWindow }), ...(acceptsImages && { acceptsImages }),
+      ...(reasoningDisabled && { reasoningDisabled }),
+      ...(reasoningEfforts && { reasoningEfforts }),
+      ...(incompatibleChatEffort && { incompatibleChatEffort: true }),
+      ...(adaptiveReasoning && { adaptiveReasoning: true }),
+      ...(modelInfo?.reasoning && { modelReasoning: modelInfo.reasoning }),
+    };
+  }
+
   return {
-    list,
+    list: () => list('worker'),
+    listDesktop: selection => list('desktop', selection),
+    resolve: binding => resolve(binding, 'worker'),
+    resolveDesktop: binding => resolve(binding, 'desktop'),
 
     async select(selection) {
       const { display, routeId, keyRef } = current(selection);
@@ -263,38 +314,6 @@ export function createWorkerModels(ctx, { dataRoot } = {}) {
       }
       if (!key?.configured) throw new WorkerError(keyMissing);
       return { ...display, label: modelInfo.name, routeId };
-    },
-
-    async resolve(binding) {
-      const { display, routeId, baseUrl, auth, keyRef, maxTokens } = pinned(binding);
-      const [credential, modelInfo] = await Promise.all([
-        credentials.resolve(keyRef).catch(() => undefined),
-        llm.resolveModelInfo(display.provider, display.model).catch(() => undefined),
-      ]);
-      const configured = pinned(binding);
-      const { reasoningDisabled, reasoningEfforts, incompatibleChatEffort } = configured;
-      if (!credential?.value) throw new WorkerError(keyMissing);
-      let apiKey;
-      try {
-        apiKey = assertUsableApiKey(credential.value, '模型', keyRef);
-      } catch {
-        throw new WorkerError('所选模型的 API Key 格式无效，请在「设置 → 模型」重新填写。');
-      }
-      if (auth === 'api-key' && apiKey.includes('sk-ant-oat')) {
-        throw new WorkerError('所选 Anthropic Messages 提供商需要 API Key。');
-      }
-      const contextWindow = modelInfo?.context?.contextWindow;
-      const acceptsImages = modelInfo?.inputModalities?.includes('image');
-      const adaptiveReasoning = await hasLegacyAdaptiveReasoning(configured);
-      return {
-        ...display, routeId, baseUrl, auth, apiKey, maxTokens,
-        ...(contextWindow && { contextWindow }), ...(acceptsImages && { acceptsImages }),
-        ...(reasoningDisabled && { reasoningDisabled }),
-        ...(reasoningEfforts && { reasoningEfforts }),
-        ...(incompatibleChatEffort && { incompatibleChatEffort: true }),
-        ...(adaptiveReasoning && { adaptiveReasoning: true }),
-        ...(modelInfo?.reasoning && { modelReasoning: modelInfo.reasoning }),
-      };
     },
   };
 }

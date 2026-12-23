@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { globalMessage } from './sources.mjs';
+import { readGlobalMessages } from './sources.mjs';
 
 const candidate = z.object({
   text: z.string().trim().min(1).max(500),
@@ -24,6 +24,9 @@ export function createProfileStore(db, transaction) {
     CREATE TABLE IF NOT EXISTS global_profile_checkpoint (
       id INTEGER PRIMARY KEY CHECK (id = 1), summary_id INTEGER NOT NULL, session_id TEXT NOT NULL, seq INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS global_profile_source_floors (
+      session_id TEXT PRIMARY KEY, seq INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS global_profile_jobs (
       summary_id INTEGER PRIMARY KEY, attempts INTEGER NOT NULL, finished INTEGER NOT NULL, due INTEGER NOT NULL
     );
@@ -36,7 +39,8 @@ export function createProfileStore(db, transaction) {
     JOIN progress ON progress.session_id = s.session_id WHERE (p.summary_id IS NULL OR (p.finished = 0 AND p.due <= ?))
       AND s.id > coalesce((SELECT summary_id FROM global_profile_checkpoint), 0)
       AND progress.retired = 0 AND s.ended_at < ? ORDER BY s.id LIMIT 1`);
-  const floor = db.prepare('SELECT seq FROM global_profile_checkpoint WHERE session_id = ?');
+  const floor = db.prepare(`SELECT seq FROM global_profile_checkpoint WHERE session_id = ?
+    UNION ALL SELECT seq FROM global_profile_source_floors WHERE session_id = ?`);
   const state = db.prepare('SELECT attempts FROM global_profile_jobs WHERE summary_id = ?');
   const finish = db.prepare(`INSERT INTO global_profile_jobs VALUES (?, ?, ?, ?)
     ON CONFLICT(summary_id) DO UPDATE SET attempts=excluded.attempts, finished=excluded.finished, due=excluded.due`);
@@ -52,7 +56,7 @@ export function createProfileStore(db, transaction) {
     list: () => list.all().map(record),
     confirmed: () => confirmed.iterate(),
     pending: (now, cutoff) => pending.get(now, cutoff)?.id,
-    firstSeq: sessionId => floor.get(sessionId)?.seq ?? 0,
+    firstSeq: sessionId => floor.get(sessionId, sessionId)?.seq ?? 0,
     isCurrent: (id, attempt) => state.get(id)?.attempts === attempt,
     begin(id, now) {
       const attempt = (state.get(id)?.attempts ?? 0) + 1;
@@ -70,8 +74,10 @@ export function createProfileStore(db, transaction) {
         for (const value of candidates) {
           const normalized = identity(value.text);
           if (!normalized || db.prepare('SELECT 1 FROM global_profile WHERE identity = ?').get(normalized)) continue;
+          const ref = summary.sources.find(item => item.seq === value.seq);
           replace.run(randomUUID(), summary.id, normalized, 'candidate', value.scope, value.text,
-            JSON.stringify({ sessionId: summary.sessionId, summaryId: summary.id, seq: value.seq, quote: value.quote }), now, 1);
+            JSON.stringify({ sessionId: ref.sessionId ?? summary.sessionId, summaryId: summary.id,
+              seq: value.seq, originalSeq: ref.originalSeq, quote: value.quote }), now, 1);
         }
         finish.run(summary.id, attempt, 1, 0);
       });
@@ -81,6 +87,10 @@ export function createProfileStore(db, transaction) {
         // A later summary can contain both old and new turns. Keep both boundaries.
         db.prepare(`INSERT OR REPLACE INTO global_profile_checkpoint
           SELECT 1, coalesce(max(id), 0), ?, ? FROM summaries`).run(sessionId, seq);
+        // Earlier segments can still contribute to the next ten-turn summary.
+        db.exec(`DELETE FROM global_profile_source_floors;
+          INSERT INTO global_profile_source_floors SELECT session_id, cursor FROM progress
+            WHERE session_id IN (SELECT source_id FROM pending_turns);`);
         db.exec('DELETE FROM global_profile; DELETE FROM global_profile_jobs;');
       });
     },
@@ -109,25 +119,29 @@ export function createProfileStore(db, transaction) {
   };
 }
 
-export function createProfileOrganizer(store, { runner, readEvent, modelSession, now, diagnostics, logger }) {
+export function createProfileOrganizer(store, { runner, readEvent, observeSession, modelSession, now, diagnostics, logger }) {
   return async function organize(cutoff, signal) {
     const id = store.profile.pending(now(), cutoff);
     if (id === undefined) return false;
     const summary = store.get(id);
-    if (!summary || summary.sourceDeleted) return false;
+    if (!summary) return false;
     const attempt = store.profile.begin(id, now());
-    const firstSeq = store.profile.firstSeq(summary.sessionId);
+    if (summary.sourceDeleted) {
+      store.profile.saveCandidates(summary, [], now(), attempt);
+      return true;
+    }
     const current = () => store.profile.isCurrent(id, attempt) && store.get(id)?.sourceDeleted === false;
     const storageId = randomUUID();
     try {
-      const users = [];
+      const refs = [];
       for (const source of summary.sources) {
-        if (source.role !== 'user' || source.seq < firstSeq) continue;
-        signal.throwIfAborted();
-        const value = await readEvent(summary.sessionId, source.seq, signal);
-        const message = value && globalMessage(value);
-        if (message?.role === 'user') users.push(message);
+        if (source.role !== 'user') continue;
+        const sessionId = source.sessionId ?? summary.sessionId;
+        const firstSeq = store.profile.firstSeq(sessionId);
+        if ((source.originalSeq ?? source.seq) < firstSeq) continue;
+        refs.push({ ...source, sessionId });
       }
+      const users = (await readGlobalMessages(refs, { readEvent, observeSession }, signal)).filter(Boolean);
       signal.throwIfAborted();
       if (!current()) return true;
       if (!users.length) {

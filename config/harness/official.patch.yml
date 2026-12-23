@@ -1,19 +1,14 @@
 # Keep the official client and Remote service graph, with Electron as its carrier.
-- id: web-startup
-  disabled: true
-
 - id: webserver
   disabled: true
+  config: {}
 
 - id: web-runtime
   disabled: true
+  config: {}
 
 - id: harness-dev-context
   disabled: true
-
-- id: connection
-  inject: []
-  config: {}
 
 - id: credentials
   disabled: true
@@ -24,8 +19,9 @@
 - insert:
     - id: desktop-directory-picker
       name: '@deepseek-ai/dsh-host-directory-picker-native'
-    - id: ui-directory-picker
-      name: '@deepseek-ai/dsh-client-ui-directory-picker-native'
+
+- id: ui-directory-picker-browse
+  disabled: true
 
 - id: open-in-app
   disabled: true
@@ -47,6 +43,28 @@
   disabled: true
 
 - id: ui-account-notifications
+  disabled: true
+
+- id: deepseek-chat-import
+  disabled: true
+
+# The account and upstream plugin store aren't part of the WorkPai desktop.
+- id: action-cards
+  disabled: true
+
+- id: client-ui-action-cards
+  disabled: true
+
+- id: creation-recommendations
+  disabled: true
+
+- id: client-ui-creation-recommendations
+  disabled: true
+
+- id: plugin-recommendations
+  disabled: true
+
+- id: client-ui-plugin-recommendations
   disabled: true
 
 # Model providers are added by the user through the generic adapter and Models page.
@@ -72,12 +90,6 @@
 
 # The desktop bundles its extensions through the profile.
 - id: ui-plugin-manager
-  disabled: true
-
-- id: ui-settings-plugins
-  disabled: true
-
-- id: ui-settings-plugin-inventory
   disabled: true
 
 # These cards only contribute to the Plugins page.
@@ -135,13 +147,13 @@
 - id: command-compact
   disabled: false
 
-- id: tool-executor-native
-  disabled: true
+# Scheduled sessions need a root even when the coordinator offers no tools.
+- id: tool-registry-native
+  disabled: false
+  config:
+    allow: []
 
-- id: tool-executor-ptc
-  disabled: true
-
-- id: tool-working-directory
+- id: tool-registry-ptc
   disabled: true
 
 # The product owns Worker dispatch and task state.
@@ -193,4 +205,16 @@
   disabled: true
 
 - id: product-analytics
+  disabled: true
+
+- id: ui-cua
+  disabled: true
+
+- id: cua-runtime
+  disabled: true
+
+- id: remote-connection
+  disabled: true
+
+- id: mcp-account
   disabled: true

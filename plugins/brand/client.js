@@ -239,6 +239,16 @@ window.__ModuleLoader__.load({
         historyError && h('p', { role: 'status' }, uiText('暂时无法更新浏览历史。', 'Could not update browsing history.'))));
     }
 
+    // Native DSH stores drafts under the session ID, including before the
+    // conversation is mounted. Tell the host only whether that ID is in use.
+    function hasMarinaDraft(id) {
+      try {
+        const draft = JSON.parse(window.localStorage.getItem('dsh.conversation.' + id))?.draft;
+        if (typeof draft === 'string') return Boolean(draft);
+        return Boolean(draft?.text || draft?.references?.length || draft?.quotes?.length);
+      } catch { return false; }
+    }
+
     function installGlobalHistoryReset(ctx) {
       const pending = createSnapshotStore(null);
       const label = () => uiText('删除所有聊天记录', 'Delete all chat history');
@@ -564,7 +574,7 @@ window.__ModuleLoader__.load({
           ungroupedLabel: uiText('未分组会话', 'Ungrouped chats'),
           columnsLabel: uiText('会话栏目', 'Workspace sections'),
           emptyLabels: {
-            favorites: uiText('右键项目或会话，选择「添加到收藏」。', 'Right-click a project or chat to add it to favorites.'),
+            favorites: uiText('右键项目或「聊天」中的会话，选择「添加到收藏」。', 'Right-click a project or a conversation in Chats and choose Add to favorites.'),
             projects: uiText('还没有项目', 'No projects yet'),
             chats: uiText('还没有聊天记录', 'No chats yet'),
             archive: uiText('暂无已归档的会话', 'No archived chats yet'),
@@ -626,9 +636,25 @@ window.__ModuleLoader__.load({
         },
         syncChats(ids) {
           const standaloneIds = new Set(ids);
-          if (standaloneIds.size !== snapshot.standaloneIds.size || ids.some(id => !snapshot.standaloneIds.has(id))) {
-            update({ ...snapshot, standaloneIds });
+          // Resolve older individual favorites only after the host identifies standalone workspaces.
+          const favoriteSessions = new Set(snapshot.favoriteSessions);
+          const favoriteProjects = new Set(snapshot.favoriteProjects);
+          if (favoriteSessions.size) {
+            for (const { workspaceId, sessionIds } of ctx.workspaces.list.getSnapshot().items) {
+              if (standaloneIds.has(workspaceId)) continue;
+              for (const id of sessionIds) {
+                if (favoriteSessions.delete(id)) favoriteProjects.add(workspaceId);
+              }
+            }
           }
+          if (favoriteSessions.size !== snapshot.favoriteSessions.size ||
+              standaloneIds.size !== snapshot.standaloneIds.size || ids.some(id => !snapshot.standaloneIds.has(id))) {
+            update({ ...snapshot, standaloneIds, favoriteSessions, favoriteProjects });
+          }
+        },
+        chatWorkspace(sessionId) {
+          const row = ctx.workspaces.list.getSnapshot().items.find(item => item.sessionIds.includes(sessionId));
+          return snapshot.standaloneIds.has(row?.workspaceId) ? row : undefined;
         },
         getSnapshot: () => snapshot,
         subscribe(listener) {
@@ -677,7 +703,7 @@ window.__ModuleLoader__.load({
       const stopMenu = ctx.contextMenus.register({
         id: 'workpai.workspace.pin', target: 'workspace', order: 200, observe,
         resolve({ workspaceId }) {
-          if (!window.workPaiWorkspaceTreeReady) return [];
+          if (!window.workPaiWorkspaceTreeReady || snapshot.standaloneIds.has(workspaceId)) return [];
           const current = ctx.workspaces.list.getSnapshot();
           if (current.phase === 'ready' && !current.items.some(row => row.workspaceId === workspaceId)) return [];
           const pinKey = snapshot.activeColumn === 'favorites' ? 'favoriteProjectPins' : 'ids';
@@ -692,7 +718,7 @@ window.__ModuleLoader__.load({
       const stopSessionMenu = ctx.contextMenus.register({
         id: 'workpai.session.favorite', target: 'session', order: 150, observe,
         resolve({ sessionId }) {
-          if (!window.workPaiWorkspaceTreeReady || window.isWorkPaiGlobalRouter?.(sessionId)) return [];
+          if (!window.workPaiWorkspaceTreeReady || window.isWorkPaiGlobalRouter?.(sessionId) || !pins.chatWorkspace(sessionId)) return [];
           const session = ctx.sessions.list.getSnapshot().byId[sessionId];
           if (!session || session.blank || ctx.workspaces.list.getSnapshot().archivedSessionIds.includes(sessionId)) return [];
           return [favoriteAction('favoriteSessions', sessionId)];
@@ -826,8 +852,10 @@ window.__ModuleLoader__.load({
       return h(MarinaButton, { openGlobal, globalLabel }, image);
     }
 
-    function MarinaButton({ openGlobal, globalLabel, side = 'bottom', children }) {
-      return h(Tooltip, { label: globalLabel, side, delayMs: 500, portal: true },
+    function MarinaButton({ openGlobal, globalLabel, side = 'bottom', disabledTooltip, children }) {
+      useUiLocale();
+      const label = uiText('{0} · 个人助理', '{0} · Personal assistant', globalLabel);
+      return h(Tooltip, { label, side, disabled: disabledTooltip, delayMs: 500, portal: true },
         h('button', { type: 'button', className: 'workpai-brand-action', 'aria-label': globalLabel, onClick: openGlobal }, children));
     }
 
@@ -845,6 +873,31 @@ window.__ModuleLoader__.load({
       return globalLabel ? h('button', {
         type: 'button', className: 'workpai-brand-action workpai-brand-name', ref: wordmark, onClick: openHome,
       }, 'WorkPai') : h('span', { className: 'workpai-brand-name', ref: wordmark }, 'WorkPai');
+    }
+
+    // Only a successful first-run acknowledgement opts a profile in. Existing
+    // profiles have no pending hint, even if they predate this preference.
+    const marinaHintKey = 'workpai.home.marinaHintPending';
+    const marinaHint = createSnapshotStore(false);
+    function setMarinaHint(pending) {
+      if (marinaHint.getSnapshot() === pending) return;
+      marinaHint.set(pending);
+      try {
+        if (pending) window.localStorage.setItem(marinaHintKey, '1');
+        else window.localStorage.removeItem(marinaHintKey);
+      } catch { /* Session only. */ }
+    }
+
+    function MarinaHint() {
+      useUiLocale();
+      return h('aside', { className: 'workpai-marina-hint' },
+        h('strong', null, uiText('我是 Marina，你的个人助理', 'I’m Marina, your personal assistant')),
+        h('span', { className: 'workpai-hint-wide' }, uiText('点我聊聊，也可以点左上角的海獭。', 'Click me or the otter at the top left to chat.')),
+        h('span', { className: 'workpai-hint-drawer' }, uiText('点我聊聊，也可以展开侧栏找我。', 'Click me or the otter in the sidebar to chat.')),
+        h('button', {
+          type: 'button', 'aria-label': uiText('关闭 Marina 提示', 'Dismiss Marina tip'),
+          onClick: () => setMarinaHint(false),
+        }, h(IconCloseOutlineRegular, { size: 14, 'aria-hidden': true })));
     }
 
     const heatmapPreference = 'workpai.home.usageHeatmap';
@@ -880,6 +933,7 @@ window.__ModuleLoader__.load({
 
     function HomePanel({ error, openGlobal, globalLabel }) {
       const visible = useSyncExternalStore(heatmapVisible.subscribe, heatmapVisible.getSnapshot);
+      const showHint = useSyncExternalStore(marinaHint.subscribe, marinaHint.getSnapshot);
       const message = useSyncExternalStore(error.subscribe, error.getSnapshot);
       return h('section', { className: 'workpai-home', 'aria-labelledby': 'workpai-home-title' },
         h('div', { className: 'workpai-home-heading' },
@@ -887,7 +941,8 @@ window.__ModuleLoader__.load({
             h('h1', { id: 'workpai-home-title' },
               h('img', { src: '/workpai-light.svg', alt: 'WorkPai', draggable: false }),
               h('img', { src: '/workpai-dark.svg', alt: 'WorkPai', draggable: false })),
-            globalLabel && h(MarinaButton, { openGlobal, globalLabel, side: 'top' })),
+            globalLabel && h(MarinaButton, { openGlobal, globalLabel, side: 'top', disabledTooltip: showHint }),
+            globalLabel && showHint && h(MarinaHint)),
           h('p', { className: 'workpai-home-tagline', lang: 'en' }, 'Personal AI for Work.'),
           message && h('p', { role: 'alert' }, message),
           visible && h(HomeUsage)));
@@ -1078,7 +1133,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'layout', 'contextMenus', 'locale', 'sessions', 'workspaces', 'uiWorkspace', 'remote', 'remote.workspaceFiles'],
+      inject: ['slots', 'layout', 'contextMenus', 'locale', 'sessions', 'workspaces', 'uiWorkspace', 'sidebarRight', 'remote', 'remote.workspaceFiles'],
       apply(ctx) {
         uiLocale = ctx.locale;
         if (new URLSearchParams(location.hash.slice(1)).has('screenVoiceNative')) return;
@@ -1093,6 +1148,14 @@ window.__ModuleLoader__.load({
         const homeError = createSnapshotStore('');
         const globalLabel = window.workPaiGlobalRouterName;
         const lifetime = new AbortController();
+        if (globalId && globalLabel) {
+          try { marinaHint.set(window.localStorage.getItem(marinaHintKey) === '1'); } catch { /* Storage unavailable. */ }
+          window.addEventListener('workpai:welcome-complete', () => setMarinaHint(true), { signal: lifetime.signal });
+        }
+        const draftHeaders = { 'x-workpai-marina': globalId, 'x-workpai-composer': 'busy' };
+        if (globalId && hasMarinaDraft(globalId)) {
+          void fetch('/api/global-router/status', { method: 'POST', signal: lifetime.signal, headers: draftHeaders }).catch(() => {});
+        }
         const profileStore = createSnapshotStore({ profile: null, loadError: '' });
         const rootStyle = document.documentElement.style;
         async function updateProfile(path = profilePath, method = 'GET', body) {
@@ -1120,19 +1183,105 @@ window.__ModuleLoader__.load({
           homeError.set('');
           ctx.layout.selectPanel(homePanel);
         };
+        async function marinaSession(signal) {
+          // A click can reach the host before the initial draft notification.
+          const headers = hasMarinaDraft(globalId) ? draftHeaders : undefined;
+          const response = await fetch('/api/global-router/open', { method: 'POST', signal, headers });
+          const { sessionId } = await response.json();
+          if (!response.ok || !window.isWorkPaiGlobalRouter?.(sessionId)) throw new Error('Global conversation unavailable');
+          return sessionId;
+        }
+        function foregroundConversation() {
+          if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null) return;
+          // The mounted sidebar belongs to the work conversation, even inside a projected Worker view.
+          const id = ctx.sidebarRight.mounted.getSnapshot();
+          if (!id || window.isWorkPaiGlobalRouter?.(id)) return;
+          const { items, archivedSessionIds } = ctx.workspaces.list.getSnapshot();
+          if (!archivedSessionIds.includes(id) && items.some(row => row.sessionIds.includes(id))) return id;
+        }
+        let marinaOrigin;
         const openGlobal = globalId ? () => {
           const signal = AbortSignal.any([ctx.layout.beginNavigation(), lifetime.signal]);
+          const source = desktop?.onMarinaVoice && foregroundConversation();
           homeError.set('');
-          void fetch('/api/global-router/open', { method: 'POST', signal }).then(async response => {
-            const { sessionId } = await response.json();
-            if (!response.ok || !window.isWorkPaiGlobalRouter?.(sessionId)) throw new Error('Global conversation unavailable');
-            if (!signal.aborted) ctx.uiWorkspace.openSession(sessionId);
+          void marinaSession(signal).then(sessionId => {
+            if (signal.aborted) return;
+            ctx.uiWorkspace.openSession(sessionId);
+            marinaOrigin = source ? { sessionId, originConversationId: source, originInForeground: false } : undefined;
+            setMarinaHint(false);
           }).catch(() => {
             if (signal.aborted) return;
             homeError.set(uiText('暂时无法打开 Marina，请再点一次 Logo 重试。', 'Could not open Marina. Click the logo to retry.'));
             ctx.layout.selectPanel(homePanel);
           });
         } : openHome;
+        if (globalId && desktop?.onMarinaVoice) {
+          const forgetOrigin = () => {
+            const mounted = ctx.sidebarRight.mounted.getSnapshot();
+            if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null
+                || (mounted && mounted !== marinaOrigin?.sessionId)) marinaOrigin = undefined;
+          };
+          window.workPaiMarinaOrigin = sessionId => {
+            forgetOrigin();
+            if (marinaOrigin?.sessionId === sessionId && sessionId === ctx.sidebarRight.mounted.getSnapshot()) return marinaOrigin;
+          };
+          let opening = false;
+          async function summon(foreground) {
+            if (opening) return;
+            opening = true;
+            try {
+              const originConversationId = foreground ? foregroundConversation() : undefined;
+              const sessionId = await marinaSession(lifetime.signal);
+              if (lifetime.signal.aborted) return;
+              let source;
+              if (originConversationId) {
+                source = { originConversationId, originInForeground: originConversationId === foregroundConversation() };
+              } else if (foreground) source = window.workPaiMarinaOrigin(sessionId);
+              if (await desktop.openVoice(sessionId, source) === 'active-call') {
+                ctx.contextMenus.notify(uiText('请先结束当前通话。', 'End the current call first.'), false);
+              }
+            } catch {
+              if (!lifetime.signal.aborted) ctx.contextMenus.notify(uiText('暂时无法发起 Marina 语音通话。', 'Could not start a Marina voice call.'), false);
+            } finally { opening = false; }
+          }
+          const offShortcut = desktop.onMarinaVoice(summon);
+          const offPanel = ctx.layout.panelInfo.subscribe(forgetOrigin);
+          const offSession = ctx.sidebarRight.mounted.subscribe(forgetOrigin);
+          const voiceMenuIcon = 'workpai.session.marina-voice';
+          const stopVoiceIcon = ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
+            name: 'contextMenu.icon', key: voiceMenuIcon,
+          }, function MarinaVoiceMenuIcon({ size = 16 }) {
+            const mask = 'url("/workpai-small.svg")';
+            return h('span', {
+              'aria-hidden': true,
+              style: {
+                display: 'inline-block', width: size, height: size, backgroundColor: 'currentColor',
+                maskImage: mask, maskMode: 'alpha', maskRepeat: 'no-repeat', maskPosition: 'center', maskSize: 'contain',
+                WebkitMaskImage: mask, WebkitMaskRepeat: 'no-repeat', WebkitMaskPosition: 'center', WebkitMaskSize: 'contain',
+              },
+            });
+          }));
+          const offMenu = ctx.contextMenus.register({
+            id: voiceMenuIcon, target: 'sessionHeader', order: 245,
+            observe: () => [ctx.locale, ctx.sidebarRight.mounted, ctx.workspaces.list],
+            resolve() {
+              const source = foregroundConversation();
+              if (!source) return [];
+              return [{
+                id: 'call', label: uiText('语音唤起 Marina', 'Call Marina'), icon: { key: voiceMenuIcon },
+                run: () => { if (foregroundConversation() === source) return summon(true); },
+              }];
+            },
+          });
+          lifetime.signal.addEventListener('abort', () => {
+            offShortcut();
+            offPanel();
+            offSession();
+            offMenu();
+            stopVoiceIcon();
+            delete window.workPaiMarinaOrigin;
+          }, { once: true });
+        }
         const stopGlobalHistory = globalId && installGlobalHistoryReset(ctx);
         const stopFollowups = desktop && globalId && installFollowupMenu(ctx, lifetime.signal);
         const stopProjectNotes = desktop && installProjectNotes(ctx);
@@ -1160,8 +1309,8 @@ window.__ModuleLoader__.load({
           id: 'workpai.session.open-folder', target: 'session', order: 250,
           observe: () => [ctx.locale, ctx.workspaces.list],
           resolve({ sessionId }) {
-            const row = ctx.workspaces.list.getSnapshot().items.find(item => item.sessionIds.includes(sessionId));
-            if (!desktop?.openWorkspaceFolder || !window.workPaiWorkspacePins.getSnapshot().standaloneIds.has(row?.workspaceId)) return [];
+            const row = window.workPaiWorkspacePins.chatWorkspace(sessionId);
+            if (!desktop?.openWorkspaceFolder || !row) return [];
             return [{
               id: 'open-folder', label: uiText('在文件夹中打开', 'Open in folder'),
               icon: { key: 'workpai.workspace.open-folder' },
@@ -1215,8 +1364,8 @@ window.__ModuleLoader__.load({
         const stopDraftHero = ctx.slots.inject('conversation.hero.brand.mark', () => ctx.slots.register({
           name: 'conversation.hero.brand.mark', priority: -10,
         }, BlankDraftHeroMark));
-        const stopHeatmap = ctx.slots.inject('settings.general.item', () => ctx.slots.register({
-          name: 'settings.general.item', id: 'workpai-usage-heatmap', order: 30.5,
+        const stopHeatmap = ctx.slots.inject('settings.general.group.display.item', () => ctx.slots.register({
+          name: 'settings.general.group.display.item', id: 'workpai-usage-heatmap', order: 30.5,
         }, HeatmapSetting));
         const stopFeedback = ctx.slots.inject('settings.section', () => ctx.slots.register({
           ...feedbackSection, name: 'settings.section', label: feedbackTitle,

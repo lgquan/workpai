@@ -3,7 +3,10 @@ import { link, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { officeToolNames, runOfficeTool } from './office.mjs';
+import { Context } from '@deepseek-ai/cordis';
+import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local';
+import sharp from 'sharp';
+import { createWorkerDelivery, officeToolNames, runOfficeTool } from './office.mjs';
 
 const signal = new AbortController().signal;
 
@@ -25,6 +28,79 @@ test('Office exposure follows workspace access and model image capability', () =
       ['office_render', 'office_convert', 'office_recalculate', 'present']);
   }
   assert.deepEqual(officeToolNames({ presentFiles, access: 'workspace-write', acceptsImages: true }), ['present']);
+});
+
+test('present keeps file cards and adds native DSH previews after explicitly selected screenshots', async t => {
+  const { root, workspace } = await workspaceFixture(t);
+  const attachments = new LocalAttachmentStore(new Context(), { dshHome: root });
+  const delivery = createWorkerDelivery(attachments);
+  const context = { workspace, signal, ...delivery };
+  const files = ['first.PNG', 'second.jpeg', 'third.webp', 'fourth.gif', 'copy.jpg', 'notes.txt'].map(path => ({ path }));
+  const image = sharp({ create: { width: 20, height: 10, channels: 3, background: 'blue' } });
+  const [png, jpeg, webp, gif] = await Promise.all(['png', 'jpeg', 'webp', 'gif']
+    .map(format => image.clone().toFormat(format).toBuffer()));
+  const data = [png, jpeg, webp, gif, jpeg, 'notes'];
+  for (const [index, file] of files.entries()) await writeFile(join(workspace, file.path), data[index]);
+  const result = await runOfficeTool('present', { files }, context);
+  assert.deepEqual(result.content.map(block => block.type), ['text']);
+  const description = 'Updated';
+  await runOfficeTool('present', { files: [{ ...files[0], description }] }, context);
+  const selected = await attachments.saveImage({ data: webp, name: 'selected.webp', mediaType: 'image/webp' });
+  const settled = await delivery.settle(true, [selected], signal);
+  assert.deepEqual(settled.presentedFiles, [{ ...files[0], description }, ...files.slice(1)]);
+  assert.deepEqual(settled.replyImages.map(ref => ref.name), ['selected.webp', 'first.PNG', 'second.jpeg', 'fourth.gif']);
+  assert.deepEqual(structuredClone(settled), settled);
+  for (const ref of settled.replyImages) assert.deepEqual((await attachments.readImage(ref)).ref, ref);
+  assert.deepEqual(await delivery.settle(true, [], signal), {});
+});
+
+test('invalid, replaced or newly linked images fall back to file cards without leaking other files', async t => {
+  const { root, workspace } = await workspaceFixture(t);
+  const attachments = new LocalAttachmentStore(new Context(), { dshHome: root });
+  const delivery = createWorkerDelivery(attachments);
+  const context = { workspace, signal, ...delivery };
+  const png = await sharp({ create: { width: 10, height: 10, channels: 3, background: 'red' } }).png().toBuffer();
+  const files = ['broken.png', 'wrong.jpg', 'changed.png', 'linked.png', 'other.svg'].map(path => ({ path }));
+  for (const file of files) await writeFile(join(workspace, file.path), file.path === 'wrong.jpg' ? png : 'invalid');
+  await writeFile(join(workspace, 'linked.png'), png);
+  await runOfficeTool('present', { files }, context);
+  await writeFile(join(workspace, 'changed.png'), png);
+  await link(join(workspace, 'linked.png'), join(root, 'outside.png'));
+  assert.deepEqual(await delivery.settle(true, [], signal), { presentedFiles: files });
+  await assert.rejects(runOfficeTool('present', { files: [{ path: 'changed.png' }, { path: '../outside.png' }] }, context),
+    /超出工作区/);
+  assert.deepEqual(await delivery.settle(true, [], signal), {});
+});
+
+test('image preview work respects DSH limits and discards cancelled and failed turns', async t => {
+  const { workspace } = await workspaceFixture(t);
+  const files = ['large.jpg', 'one.jpg', 'two.jpg', 'three.jpg'].map(path => ({ path }));
+  for (const file of files) await writeFile(join(workspace, file.path), file.path === 'large.jpg' ? '12345' : '12');
+  const calls = [];
+  const controller = new AbortController();
+  const imageLimits = { maxImageBytes: 4, maxImagesPerMessage: 3, maxMessageImageBytes: 6 };
+  const delivery = createWorkerDelivery({ imageLimits, async saveImage({ name }) {
+    calls.push(name);
+    if (name === 'three.jpg') controller.abort();
+    return { attachmentId: name, bytes: 3 };
+  } });
+  const present = files => runOfficeTool('present', { files }, { workspace, signal, ...delivery });
+  const selected = { attachmentId: 'selection', bytes: 2 };
+  await present(files);
+  assert.equal(await delivery.settle(false, [selected], signal), undefined);
+  assert.deepEqual(calls, []);
+  await present(files);
+  assert.deepEqual(await delivery.settle(true, [selected], signal), {
+    presentedFiles: files, replyImages: [selected, { attachmentId: 'one.jpg', bytes: 3 }],
+  });
+  assert.deepEqual(calls, ['one.jpg']);
+  imageLimits.maxMessageImageBytes = 20;
+  await present(files);
+  assert.equal((await delivery.settle(true, [selected], signal)).replyImages.length, 3);
+  assert.deepEqual(calls, ['one.jpg', 'one.jpg', 'two.jpg']);
+  await present([files.at(-1)]);
+  await assert.rejects(delivery.settle(true, [], controller.signal), { name: 'AbortError' });
+  assert.deepEqual(await delivery.settle(true, [], signal), {});
 });
 
 test('Office preview returns native MCP images and rechecks deferred workspace reads', async t => {

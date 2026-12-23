@@ -1,9 +1,14 @@
 // Executed in a dedicated isolated world of the bound Chromium guest.
-export function browserPage(command, input, origin) {
+export function browserPage(command, input, origin, voice) {
   if (location.origin !== origin || !document.body) return { error: '页面已导航或尚未就绪。' };
   const state = globalThis.workPaiBrowserPage ??= {
     refs: new Map(), next: 0, page: crypto.getRandomValues(new Uint32Array(2)).join('-'),
   };
+  if (command === 'voice' && (input.kind === 'clear' || input.kind === 'clearPreview')) {
+    if (state.voicePreview?.runId === input.runId) state.voicePreview.clear();
+    if (input.kind === 'clear' && state.voice?.runId === input.runId) state.voice.clear();
+    return { status: 'stopped' };
+  }
   function remember(node, description) {
     const ref = `${state.page}-e${++state.next}`;
     state.refs.set(ref, { node, ...description });
@@ -30,10 +35,17 @@ export function browserPage(command, input, origin) {
   for (const field of document.querySelectorAll('input:not([type=hidden])')) {
     if (field.type === 'password' || /password|one-time-code/iu.test(field.autocomplete)
       || verification.test([field.placeholder, field.getAttribute('aria-label'), field.name, field.id].join(' '))) {
-      if (visible(field)) return { status: 'needs_user' };
+      if (visible(field)) {
+        state.voicePreview?.clear();
+        state.voice?.clear();
+        return { status: 'needs_user' };
+      }
     }
   }
   if (command === 'inspect') return { documentId: state.page, url: location.href };
+  if (command === 'voice') {
+    return voice(input, { state, visible, describe, remember, operate: (kind, args) => browserPage(kind, args, origin) });
+  }
   const matches = (node, target) => visible(node) && !sensitive(node)
     && (!target.role || role(node) === target.role) && name(node).toLowerCase() === target.name.toLowerCase();
   function resolveTarget(target) {

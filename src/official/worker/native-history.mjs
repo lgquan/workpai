@@ -1,5 +1,5 @@
 import { AssistantStreamAccumulator, createToolResultMessage } from '@deepseek-ai/dsh-llm';
-import { appendPluginRecord } from '@deepseek-ai/dsh-session';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { parseSpeechTags, SpeechTagParser } from 'voice/call-text';
 import { anySearchTool } from './anysearch.mjs';
@@ -114,12 +114,13 @@ function isPartial(row) {
 
 function userMessage(row) {
   const rpcId = row.id.startsWith('user:') ? row.id.slice(5) : undefined;
+  const submittedAt = Date.parse(row.submittedAt ?? row.at);
   const content = [textBlock(row.text)];
   for (const attachment of row.imageAttachments ?? []) content.push({ type: 'image', attachment });
   for (const attachment of row.fileAttachments ?? []) content.push({ type: 'file', attachment });
   return {
     id: row.id, role: 'user', content,
-    source: { kind: 'user', ...(rpcId && { rpcId }) },
+    source: { kind: 'user', ...(rpcId && { rpcId }), ...(Number.isFinite(submittedAt) && { workPaiTime: submittedAt }) },
   };
 }
 
@@ -299,7 +300,8 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
       push({ type: 'block-end', index, block });
       content.push(block);
     }
-    for (const block of attempt.calls.values()) {
+    const images = !isPartial(row) && !attempt.calls.size ? row.imageAttachments ?? [] : [];
+    for (const block of [...attempt.calls.values(), ...images.map(attachment => ({ type: 'image', attachment }))]) {
       const index = content.length;
       push({ type: 'block-start', index, blockType: block.type });
       push({ type: 'block-end', index, block });
@@ -320,9 +322,14 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
       message: { id, role: 'assistant', source: { kind: 'model', ...attempt.model }, content },
       ...(interrupted && { interrupted: true }),
     }, appendSurface);
-    const request = requestForAssistant(row,
-      assistantKeys(row.id).map(key => metricsByAssistant.get(key)).find(Boolean) ?? currentMetric());
+    const metric = assistantKeys(row.id).map(key => metricsByAssistant.get(key)).find(Boolean) ?? currentMetric();
+    const request = requestForAssistant(row, metric);
     if (request) recordTrajectoryTiming(session, event, request.startedAt, request.finishedAt, request.firstOutputAt);
+    // DSH renders one footer for the last text reply, even after several steering steps.
+    if (content.some(block => block.type === 'text' && block.text.trim())) {
+      const settledAt = sameAssistant(id, metric?.assistantId) ? metric.settledAt : undefined;
+      current.replyTime = Date.parse(request?.finishedAt ?? settledAt ?? row.at);
+    }
     if (!interrupted && row.text) {
       current.lastReply = { step: location.step, seq: event.seq, messageId: id };
       replyTurns.set(row.id, { ...current.lastReply, turn: location.turn });
@@ -367,7 +374,10 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
     if (files?.length) session.append('deliverables/presented', {
       turn: current.turn, callId: `workpai:${current.turn}`, files,
     });
-    session.append('turn/end', { turn: current.turn, reason: turnEnd(current.turnOutcome ?? task) });
+    session.append('turn/end', {
+      turn: current.turn, reason: turnEnd(current.turnOutcome ?? task),
+      ...(Number.isFinite(current.replyTime) && { workPaiReplyTime: current.replyTime }),
+    });
     current = undefined;
   }
 

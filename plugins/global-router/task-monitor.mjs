@@ -92,6 +92,8 @@ export async function createTaskMonitor(ctx, { read, deliver, onChoice }) {
 
   async function subscribe(input, reserve, validate) {
     const item = watch.parse(input);
+    // Cover the gap before the serialized storage write makes this watch visible.
+    preparing.add(item);
     await edit(rows => {
       if (closed) throw new Error('Marina 跟进服务已关闭。');
       validate?.();
@@ -105,8 +107,9 @@ export async function createTaskMonitor(ctx, { read, deliver, onChoice }) {
       const retained = rows.filter(row => !sameRun(row) || row === existing);
       if (!existing) return [...retained, item];
       return retained.length === rows.length ? rows : retained;
+    }).finally(() => {
+      if (!reserve || !watches.includes(item)) preparing.delete(item);
     });
-    if (reserve && watches.includes(item)) preparing.add(item);
     refresh();
     return () => {
       if (preparing.delete(item)) refresh();
@@ -153,6 +156,13 @@ export async function createTaskMonitor(ctx, { read, deliver, onChoice }) {
   refresh();
   return {
     refresh: conversationId => refresh(conversationId, true),
+    hasPending(matchesOrigin) {
+      for (const item of preparing) {
+        if (matchesOrigin(item.origin)) return true;
+      }
+      // Active watches include questions, approvals and reports awaiting delivery or retry.
+      return watches.some(item => matchesOrigin(item.origin));
+    },
     isFollowing(workspace, conversationId) {
       return watches.some(item => item.workspaceId === workspace.id && item.directory === workspace.path
         && item.conversationId === conversationId);

@@ -20,10 +20,17 @@ if (process.isMainFrame) {
     contextBridge.exposeInMainWorld('screenVoiceNative', {
       logoUrl: '/workpai-small.svg',
       setCompact: compact => ipcRenderer.send('screen-voice:set-compact', compact),
+      setOperating: (active, returnFocus, paused) => ipcRenderer.send('screen-voice:operating', active, returnFocus === true, paused === true),
       close: () => ipcRenderer.send('screen-voice:close'),
     });
     ipcRenderer.on('screen-voice:layout', (_event, compact) => {
       window.dispatchEvent(new CustomEvent('screen-voice-layout', { detail: { compact } }));
+    });
+    ipcRenderer.on('screen-voice:stop', () => window.dispatchEvent(new Event('screen-voice-stop')));
+    ipcRenderer.on('screen-voice:command', () => window.dispatchEvent(new Event('screen-voice-command')));
+    ipcRenderer.on('screen-voice:resume', () => window.dispatchEvent(new Event('screen-voice-resume')));
+    ipcRenderer.on('screen-voice:shortcuts', (_event, detail) => {
+      window.dispatchEvent(new CustomEvent('screen-voice-shortcuts', { detail }));
     });
   } else {
     desktop.publishDocumentPreview = (html, interactive) => ipcRenderer.invoke('official:document-preview-publish', html, interactive);
@@ -53,7 +60,12 @@ if (process.isMainFrame) {
     ipcRenderer.on('official:update-available', () => {
       window.dispatchEvent(new Event('workpai-update-changed'));
     });
-    desktop.openVoice = sessionId => ipcRenderer.invoke('official:voice-open', sessionId);
+    desktop.openVoice = (sessionId, source) => ipcRenderer.invoke('official:voice-open', sessionId, source);
+    desktop.onMarinaVoice = listener => {
+      const receive = (_event, foreground) => listener(foreground);
+      ipcRenderer.on('official:marina-voice', receive);
+      return () => ipcRenderer.removeListener('official:marina-voice', receive);
+    };
     desktop.browserHistory = () => ipcRenderer.invoke('official:browser-history');
     desktop.removeBrowserHistory = url => ipcRenderer.invoke('official:browser-history-remove', url);
     desktop.onBrowserControl = listener => {

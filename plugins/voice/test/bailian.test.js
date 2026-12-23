@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setImmediate as tick } from 'node:timers/promises';
 import { apply, connectBailian } from '../lib/voice-bailian.js';
 import { AUDIO_REALTIME_MODEL, normalizeCallSettings } from '../lib/settings.js';
 
@@ -203,12 +204,14 @@ async function connect(t, {
   worker = false,
   waitForContinuation = false,
   projectContinuation = false,
+  transcriptionOnly = false,
+  emit,
 } = {}) {
   const socket = new MockVoiceSockets(autoConfirmDeletes);
   const events = [];
-  const pending = connectBailian(settings, key, (event) => events.push(event), (url, options) => socket.create(url, options),
-    loadDetector, decideBusyInput, undefined, worker, waitForContinuation, projectContinuation);
-  const initialChannels = worker || decideBusyInput ? [socket.microphone, socket.narration] : socket.channels;
+  const pending = connectBailian(settings, key, emit ?? (event => events.push(event)), (url, options) => socket.create(url, options),
+    loadDetector, decideBusyInput, undefined, worker, waitForContinuation, projectContinuation, undefined, transcriptionOnly);
+  const initialChannels = socket.channels.slice(0, socket.connections.length);
   for (const channel of initialChannels) channel.open();
   assert.equal(socket.count('session.update'), 0);
   for (const channel of initialChannels) channel.receive('session.created');
@@ -1254,6 +1257,34 @@ test('streams microphone audio and forwards only the final transcript to DSH onc
   ]);
   assert.deepEqual(submissions(events), [{ type: 'route_transcription', input: '今天天气很好。' }]);
   assert.equal(socket.count('response.create'), 0);
+});
+
+test('desktop transcription publishes live and final snapshots on one ASR socket without chat or speech synthesis', async t => {
+  const settings = normalizeCallSettings({ websocketUrl: BAILIAN_URL, hotwords: ['外滩'] });
+  const { socket, session, events } = await connect(t, { transcriptionOnly: true, settings });
+  assert.equal(socket.connections.length, 1);
+  const config = socket.microphone.last('session.update').session;
+  assert.deepEqual(config.modalities, ['text']);
+  assert.equal(config.instructions, undefined);
+  assert.deepEqual(config.input_audio_transcription, { model: 'fun-asr', corpus: { vocabulary: { 外滩: 5 } } });
+  for (const id of ['one', 'two']) {
+    sendVoice(session, 250);
+    socket.receive('conversation.item.input_audio_transcription.delta', { item_id: id, text: '打开', stash: '外' });
+    assert.equal(events.at(-1).provisional, '外');
+    assert.equal(events.at(-1).text, '打开');
+    session.commitAudio();
+    socket.confirmAudio(id);
+    socket.finishUser(id, '打开外滩。');
+    socket.finishUser(id, '过期事件');
+  }
+  const done = events.filter(event => event.type === 'transcription.completed');
+  assert.equal(done.length, 2);
+  assert.notEqual(done[0].utteranceId, done[1].utteranceId);
+  assert.equal(events.some(event => event.type === 'transcription.continued'), false);
+  assert.deepEqual(submissions(events), []);
+  assert.deepEqual(socket.deletedItemIds(), ['one', 'two']);
+  assert.equal(socket.count('response.create'), 0);
+  assert.equal(socket.tts.length, 0);
 });
 
 test('sends casual text, progress questions and project requests directly to DSH', async (t) => {

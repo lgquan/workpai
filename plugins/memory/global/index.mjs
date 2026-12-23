@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { normalizeMemoryUsage, summarizeMemoryUsage } from '../usage.mjs';
 import { openGlobalMemoryStore } from './store.mjs';
-import { currentGlobalUserMessage, globalMessage, readGlobalTurns } from './sources.mjs';
+import { currentGlobalUserMessage, globalSources, readGlobalMessage, readGlobalTurns, restoreGlobalTurns } from './sources.mjs';
 import { createDream, localDay } from './dream.mjs';
 import { createProfileOrganizer, findProfile } from './profile.mjs';
 
@@ -60,7 +60,7 @@ function parseOutput(text) {
   catch { throw new Error(invalidOutput); }
 }
 
-export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, logger, flush, readEvent,
+export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, logger, flush, readEvent, observeSession,
   retryMs = 30_000, now = Date.now, reviews }) {
   const store = openGlobalMemoryStore(dataRoot, tokenize);
   const cleanup = runner.prune?.(new Set()).catch(error => {
@@ -80,7 +80,8 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
   }
   const dream = reviews && createDream(store, { runner, diagnostics, logger, now, ...reviews,
     canRun: () => !active && (reviews.canRun?.() ?? true), updated: notifyReviewChange,
-    organizeProfile: createProfileOrganizer(store, { runner, diagnostics, logger, now, readEvent, modelSession: reviews.modelSession }),
+    organizeProfile: createProfileOrganizer(store, { runner, diagnostics, logger, now, readEvent, observeSession,
+      modelSession: reviews.modelSession }),
   });
 
   function record(level, event, fields) {
@@ -123,8 +124,10 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
     const id = source.id;
     const state = store.progress(id);
     if (!state || state.retired) return;
-    const { cut, turns } = readGlobalTurns(source, state, batchSize);
-    if (turns.length < batchSize) {
+    const carried = store.carried(id);
+    const { cut, turns: recent } = readGlobalTurns(source, state, batchSize - carried.length);
+    const turnCount = carried.length + recent.length;
+    if (turnCount < batchSize) {
       // Release a short batch reserved by the former idle trigger. Keep its unprocessed turns.
       if (state.batchEnd) {
         store.resetProgress(id, cut);
@@ -143,17 +146,20 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
     if (!await flush(source)) return retryMs;
     await cleanup;
     signal.throwIfAborted();
-    const end = turns.at(-1).next;
-    const endedAt = turns.at(-1).endedAt;
+    const { next: end, endedAt } = recent.at(-1);
     const operationId = randomUUID();
     const attempt = store.begin(id, end);
-    const metadata = { sessionId: id, operationId, attempt, turnCount: turns.length, batchId: `${id}:${end}` };
+    const metadata = { sessionId: id, operationId, attempt, turnCount, batchId: `${id}:${end}` };
     const storageId = randomUUID();
     const samples = [];
     let model;
-    let stage = 'model';
+    let stage = 'source';
     record('info', 'started', { ...metadata, outcome: 'started' });
     try {
+      const previous = await restoreGlobalTurns(carried, { readEvent, observeSession }, signal);
+      signal.throwIfAborted();
+      const turns = [...previous, ...recent];
+      stage = 'model';
       model = await runner.model(id);
       signal.throwIfAborted();
       stage = 'organize';
@@ -164,9 +170,8 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
       signal.throwIfAborted();
       const summary = parseOutput(result.text);
       const usage = summarizeMemoryUsage(samples);
-      const sources = turns.flatMap(({ messages }) => messages.map(({ seq, time, role }) => ({ seq, time, role })));
-      store.save(id, end, { ...summary, usage, sources, startedAt: turns[0].startedAt, endedAt,
-        organizedAt: now(), turnCount: turns.length });
+      store.save(id, end, { ...summary, usage, sources: globalSources(turns, id), startedAt: turns[0].startedAt,
+        endedAt, organizedAt: now(), turnCount });
       revision += 1;
       dream?.changed();
       record('info', 'completed', { ...metadata, model: model.route?.model, outcome: 'succeeded' });
@@ -205,6 +210,13 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
     if (entry && !entry.sourceDeleted) return { sessionId: entry.sessionId, sources: entry.sources };
   }
 
+  function detach(id) {
+    if (session?.id !== id) return;
+    session = undefined;
+    active?.controller.abort();
+    clearTimeout(timer);
+  }
+
   function lookup(input) {
     const { query, from = 0, to = Number.MAX_SAFE_INTEGER } = searchInput.parse(input);
     const periods = dream?.search(query, { project: false, from: localDay(from) ?? '0000-01-01', to: localDay(to) ?? '9999-12-31' });
@@ -220,13 +232,26 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
       idleListeners.add(listener);
       return () => idleListeners.delete(listener);
     },
-    canSegment(source) {
+    canSegment(source, allowCarry = false) {
       const state = store.progress(source.id);
       if (!store.enabled() || !state) return true;
       if (state.batchEnd || state.failure || active && session?.id === source.id) return false;
-      // A short batch must remain in its original session until it reaches ten turns.
-      const pending = readGlobalTurns(source, state, batchSize).turns.length;
-      return pending === 0;
+      const carried = store.carried(source.id).length;
+      const pending = carried + readGlobalTurns(source, state, batchSize - carried).turns.length;
+      return allowCarry ? pending < batchSize : pending === 0;
+    },
+    carry(source, nextId) {
+      const state = store.progress(source.id);
+      if (!store.enabled() || !state || state.retired) return;
+      const carried = store.carried(source.id).length;
+      const { turns } = readGlobalTurns(source, state, batchSize - carried);
+      if (state.batchEnd || state.failure || carried + turns.length >= batchSize) {
+        throw new Error('Marina memory batch is still pending');
+      }
+      if (carried || turns.length) store.carry(source.id, nextId, source.seq, turns);
+    },
+    discardCarry(id) {
+      if (store.discardCarry(id).changes) detach(id);
     },
     shouldResume: id => store.enabled() && store.progress(id)?.retired === 0,
     startReviews: () => dream?.start(),
@@ -265,12 +290,13 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
       if (session === source) schedule();
     },
     retire(id) {
-      store.retire(id);
+      const removed = store.retire(id);
       revision += 1;
-      if (session?.id !== id) return;
-      session = undefined;
-      active?.controller.abort();
-      clearTimeout(timer);
+      detach(id);
+      if (removed.some(row => row.owner === session?.id)) {
+        active?.controller.abort();
+        schedule();
+      }
     },
     lookup,
     sourceFor,
@@ -338,9 +364,10 @@ export function createGlobalMemory(dataRoot, { tokenize, runner, diagnostics, lo
             return respond(input.enabled === undefined ? status() : updateEnabled(input.enabled, await checkpoint()));
           case 'original': {
             const entry = sourceFor(input.id);
-            if (!entry?.sources.some(source => source.seq === input.seq)) return respond({ original: null });
-            const event = await readEvent(entry.sessionId, input.seq, request.signal);
-            return respond({ original: sourceFor(input.id) && event ? globalMessage(event) ?? null : null });
+            const ref = entry?.sources.find(source => source.seq === input.seq);
+            if (!ref) return respond({ original: null });
+            const message = await readGlobalMessage(readEvent, entry.sessionId, ref, request.signal);
+            return respond({ original: sourceFor(input.id) && message ? message : null });
           }
           case 'delete':
             store.remove(input.id);

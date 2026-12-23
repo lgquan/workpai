@@ -69,7 +69,7 @@ async function fixture(t, { followed } = {}) {
   const tools = new Map();
   const create = id => listeners.get('agent/created')({ agent: { id, session: { id, seq: 8 }, ctx: {
     systemPrompt: { section() {}, getSectionOrder() {}, suppressRuntimeContext() {}, context() {}, getContextOrder() {} },
-    tools: { register: tool => tools.set(tool.name, tool), restrict() {}, setExecutor() {} },
+    tools: { register: tool => tools.set(tool.name, tool), restrict() {}, setRoot() {} },
   } } });
   create('a-chat');
   assert.equal(tools.has('read_project_progress'), false);

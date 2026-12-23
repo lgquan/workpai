@@ -4,8 +4,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { clockToolName } from './clock.mjs';
-import { readClaudeTranscript } from './transcript.mjs';
-import { Session } from '@deepseek-ai/dsh-session';
+import { readClaudeTranscript, recordedToolPreview } from './transcript.mjs';
+
+import { createTestSession } from '../test/session-fixture.mjs';
 import { createNativeWorkerHistory } from './native-history.mjs';
 
 const sessionId = 'c5694345-9749-48d3-9007-35425db6e185';
@@ -46,6 +47,24 @@ test('original reply reading keeps whitespace and omits private and unrelated bl
   const preview = (await read())[0].text;
   assert.ok(preview.length <= 30_000);
   assert.ok(preview.startsWith('title\n'));
+});
+
+test('controlled window history keeps tool outcomes without raw UIA state or SDK error text', async t => {
+  const { entry, read, write } = await fixture(t);
+  const name = 'mcp__workpai_playwright__operate_window';
+  const input = { title: 'Fixture', action: 'setValue', target: 'query', value: 'private input' };
+  const content = [{ type: 'text', text: JSON.stringify({ preview: 'spoofed preview', reason: 'unsafe error',
+    controls: [{ name: 'query', value: input.value }] }) }];
+  assert.equal(recordedToolPreview(name, content), undefined);
+  await write(
+    entry(0, 'assistant', [{ type: 'tool_use', id: 'toolu_set', name, input }]),
+    entry(1, 'user', [{ type: 'tool_result', tool_use_id: 'toolu_set', content }]),
+    entry(2, 'assistant', [{ type: 'tool_use', id: 'toolu_bad', name, input }]),
+    entry(3, 'user', [{ type: 'tool_result', tool_use_id: 'toolu_bad', content: 'unsafe error', is_error: true }]));
+  const rows = await read();
+  assert.deepEqual(rows.map(row => [row.tool, row.state]), [[name, 'completed'], [name, 'failed']]);
+  assert.doesNotMatch(JSON.stringify(rows), /private input|spoofed preview|unsafe error/u);
+  assert.ok(rows.every(row => !Object.hasOwn(row, 'text')));
 });
 
 test('reads chat and memory records across the former 32 MiB display limit', async t => {
@@ -289,7 +308,7 @@ test('replays a skill search with its arguments and text result in native trajec
   );
 
   const entries = (await read()).map(row => row.type === 'user' ? row : { ...row, id: `${row.id}:${sessionId}` });
-  const session = Session.create('project-worker-tool-replay');
+  const session = createTestSession('project-worker-tool-replay');
   createNativeWorkerHistory({ session }).sync({ entries, session: { status: 'completed' } });
   const events = session.snapshotEvents();
   const calls = events.filter(event => event.type === 'tool/call');

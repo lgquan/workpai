@@ -81,6 +81,30 @@ async function simulatedMonitor(t, deliver) {
   return { monitor, saved: table.get, runs, tick, change, restart, events, ctx, table };
 }
 
+test('pending work covers registration, reservation, user interaction and report retry until delivery', async t => {
+  let retry = true;
+  const state = await simulatedMonitor(t, (_row, run) => run.status === 'completed' && retry ? 'retry' : 'sent');
+  const pending = () => state.monitor.hasPending(origin => origin === item.origin);
+  const reservation = state.monitor.reserve(item);
+  assert.equal(pending(), true);
+  const release = await reservation;
+  await state.tick();
+  assert.equal(pending(), true);
+  release();
+  await state.change({ phase: 'question', questions: [{ id: 'q' }] });
+  assert.equal(pending(), true);
+  await state.change({ phase: 'approval', approvalIds: ['approval'] });
+  assert.equal(pending(), true);
+  await state.change({ status: 'completed' });
+  assert.equal(pending(), true);
+  retry = false;
+  state.monitor.refresh();
+  await state.tick();
+  assert.equal(pending(), false);
+  await assert.rejects(state.monitor.follow(item, () => { throw new Error('expired'); }), /expired/);
+  assert.equal(pending(), false);
+});
+
 test('once acknowledged, a failed cursor or removal write retries storage alone', async t => {
   const sent = [];
   const state = await simulatedMonitor(t, (_row, run) => { sent.push(run.phase); return 'sent'; });

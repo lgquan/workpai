@@ -39,7 +39,7 @@ Check the changed interaction in light and dark themes, at narrow widths, with k
 
 ## Run and verify
 
-Use PowerShell at the repository root on Windows x64 with Node.js 24.9.0 or later.
+Use PowerShell at the repository root on Windows x64 with Node.js `^24.22.3` or `>=26.13.1`.
 Run `npm ci` on a fresh checkout. For desktop checks, start a separate profile in a new shell.
 
 ```powershell

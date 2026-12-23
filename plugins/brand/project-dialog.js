@@ -1,6 +1,6 @@
 function NativeDirectoryFlow({ open, busy, pick, onPicked, onCancel, text }) {
   const { createElement: h, useId, useRef, useState } = react;
-  const { Button, IconFolderCloseRegular, IconPlusOutlineRegular, Modal } = require('@deepseek-ai/dsh-client-ui-primitives');
+  const { Button, IconFolderCloseRegular, IconPlusOutlineRegular, Modal } = require('@deepseek-ai/dsh-client-ui-primitives/client');
   const id = useId();
   const operation = useRef(false);
   const submit = useRef(null);

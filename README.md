@@ -4,7 +4,9 @@
 
 WorkPai is a local-first AI workspace for software projects on Windows. Write and review code with WorkPai Worker, find past decisions with the project assistant, or talk to Marina, your personal assistant, by voice or through WeChat.
 
-**Source v0.2.2** · [Download latest Windows release](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js 24.9.0 or later for source builds · Requires your own API key
+**Source v0.3.0** · [Download latest Windows release](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js `^24.22.3` or `>=26.13.1` for source builds · Requires your own API key
+
+The [source changes](CHANGELOG.md) may be ahead of the latest Windows release. To try v0.3.0 alongside an installed version, use a [separate data folder](CONTRIBUTING.md#隔离测试数据). Older versions may be unable to reopen conversations updated by the new runtime.
 
 ## Quick start
 
@@ -38,11 +40,19 @@ Create the provider and select the model in a project conversation. Your provide
 2. Review the plan in the side panel. Request changes (要求修改) or approve the plan (同意执行) to start work. Open the delivered files to check the result. To inspect tool calls, enable **Show trace** (显示轨迹) in Settings and open the **Trace** (轨迹) tab.
 3. Start another conversation in the same project. Open the **Project assistant** (项目助手) and ask, “What did we agree to check on the homepage? Quote the original conversation.”
 
+## See the results on screen
+
+**Compare screenshots.** Ask the Worker, “Check the homepage at desktop and mobile widths. Put both screenshots in one labeled image in your final reply.” The Worker can combine up to nine screenshots from the same turn. Open the capture steps to see the originals. A text-only model can attach screenshots for you to review. Visual analysis requires a model that accepts images.
+
+**Try Marina's desktop control (experimental).** Select a model that accepts images in Marina, open the floating window with **Ctrl+Alt+M**, then select **Control desktop**. Type “Open Calculator” and follow up with “Calculate 12 × 8.” Voice commands also require microphone access and Alibaba Cloud Model Studio Audio 3.1 transcription. Marina can operate the entire desktop and send screenshots to your model. Close sensitive windows first. Use the floating controls to pause, resume or stop.
+
+**Limit a project Worker to one window (experimental, off by default).** Exit WorkPai from the tray, set `$env:WORKPAI_WORKER_WINDOW_TASKS = '1'` in PowerShell, then run `npm run dev` in the same terminal. Give the Worker the exact title of a test window. Review the app and title before allowing it to read the controls. Each click, selection, text entry, scroll or screenshot needs separate approval. Available actions depend on Windows UI Automation support. To return to the default tools, exit WorkPai, run `Remove-Item Env:WORKPAI_WORKER_WINDOW_TASKS` and restart.
+
 ## Working with WorkPai
 
 | What you want to do | Where to start |
 | --- | --- |
-| Organize the sidebar | Right-click a project or chat to add it to **Favorites**. Pin items independently in **Favorites**, **Projects** and **Chats**. |
+| Organize the sidebar | Right-click a project folder to favorite the whole project. In **Chats**, you can favorite individual conversations. Pin items independently in **Favorites**, **Projects** and **Chats**. |
 | Manage archived chats | Search or filter **Archive** to read past conversations. Unarchive one to continue, or select multiple chats for permanent deletion. |
 | Check daily usage | Hover over a day on the home screen for tokens and model requests. You can hide the 53-week heatmap in General settings. |
 | Follow a running task | Open the conversation menu and select **Ask Marina to follow up**. Choose desktop or WeChat for this run. |

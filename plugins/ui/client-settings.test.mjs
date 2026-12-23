@@ -6,17 +6,17 @@ import { chromium } from 'playwright-core';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
-test('WorkPai client requests the DSH session model catalog namespace used by memory settings', async () => {
-  const client = await readFile(new URL('./client.js', import.meta.url), 'utf8');
+test('WorkPai requests the global model catalog namespace used by memory settings', async () => {
+  const client = (await readFile(new URL('./client.js', import.meta.url), 'utf8')).replaceAll('\r\n', '\n');
   const pluginStart = client.indexOf("return {\n      inject:");
   assert.notEqual(pluginStart, -1);
   const pluginInject = client.slice(pluginStart, client.indexOf('\n      async apply(ctx)', pluginStart));
-  assert.match(pluginInject, /'remote\.session'/);
+  assert.match(pluginInject, /'remote\.models'/);
 });
 
 test('memory settings keep rendering when the model catalog namespace is unavailable', async () => {
   const client = await readFile(new URL('./client.memory.js', import.meta.url), 'utf8');
-  assert.match(client, /Promise\.resolve\(\)\s*\.then\(\(\) => ctx\.remote\.session\.modelCatalog\(\)\)\s*\.catch\(\(\) => null\)/u);
+  assert.match(client, /Promise\.resolve\(\)\s*\.then\(\(\) => ctx\.remote\.models\.catalog\(\)\)\s*\.catch\(\(\) => null\)/u);
   assert.doesNotMatch(client, /Map\.groupBy/u);
 });
 

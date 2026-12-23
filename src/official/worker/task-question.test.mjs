@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { Session, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
+import { Session } from '@deepseek-ai/dsh-session-store';
+import { testDataService } from '../test/session-fixture.mjs';
 import { answerTaskQuestion } from './task-question.mjs';
 import { createNativeTaskQuestions } from './native-task-question.mjs';
 import { createWorkspaceProjects } from '../workspace-projects.mjs';
@@ -44,8 +45,9 @@ test('removing a workspace clears its assistant records, cancels requests and re
     },
     get: name => name === 'sessionProjectionCache' ? projectionCache : undefined,
     agentDefaultModel: { currentSelection: () => ({ provider: 'fixture', model: 'fixture' }) },
+    sessionData: testDataService,
     sessions: {
-      prepare: (id, { seed, meta }) => Session.create(id, seed, { version: SESSION_FORMAT_VERSION, id, isSeeded: false, ...meta }),
+      prepare: (data, options) => Session.fromData(data, options),
       enter() { return () => {}; },
       announce(session) { void projectionCache.write(session); },
     },

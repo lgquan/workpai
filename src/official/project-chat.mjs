@@ -1,4 +1,4 @@
-import { appendPluginRecord } from '@deepseek-ai/dsh-session';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 import { z } from 'zod';
 import { WorkerError } from './worker/errors.mjs';
 
@@ -68,7 +68,7 @@ export async function enableProjectChat(ctx, workers, sessionId, worktree) {
   if (isDirectProjectChat(session)) return true;
   if (isProjectChat(session) || eventsFrom(session).some(event => event.type === 'user/message')) return false;
   appendPluginRecord(session, projectChatEvent, { version: 2, ...(worktree && { worktree }) });
-  if (worktree) session.append('working-directory/change', { cwd: worktree });
+  if (worktree) session.append('workspace-root/change', { cwd: worktree });
   rememberProjectModel(resolved.agent);
   if (!await ctx.sessions.flush(session)) throw new WorkerError('项目会话的接话设置尚未保存。', 503);
   return true;

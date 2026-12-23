@@ -5,6 +5,8 @@ import { basename, join, relative } from 'node:path';
 import { promisify } from 'node:util';
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain';
 import { z } from 'zod';
+import { adaptClientModule, replaceClientAnchors } from './client-module.mjs';
+import { isDirectProjectChat } from './project-chat.mjs';
 import { WorkerError } from './worker/errors.mjs';
 
 const run = promisify(execFile);
@@ -44,17 +46,39 @@ export async function createProjectWorktrees(ctx, dataRoot) {
   const files = ctx.typert.lookups.get('workspaceFileScope');
   if (files) ctx.typert.lookups.configure('workspaceFileScope', async id => {
     const scope = await files.resolve(id);
-    if (!scope || !bindings.get(id)?.directory) return scope;
-    const workspaceRoot = await executionDirectory(id, scope.workspaceRoot).catch(() => undefined);
+    const binding = bindings.get(id);
+    if (!scope || !binding?.directory) return scope;
+    // A cold projection can still name the original project until its first resume.
+    if (relative(binding.workspace, scope.workspaceRoot) && relative(binding.directory, scope.workspaceRoot)) return;
+    const workspaceRoot = await executionDirectory(id, binding.workspace).catch(() => undefined);
     return workspaceRoot && { ...scope, workspaceRoot };
   });
-  ctx.on('working-directory/access', async ({ agent, path, signal }, next) => {
-    if (bindings.get(agent.id)?.directory) {
-      if (path !== null) throw new WorkerError('这个会话使用固定的 Git 工作树。', 409);
-      await executionDirectory(agent.id, agent.session.header.cwd);
-      signal.throwIfAborted();
+
+  // DSH 0.3 ignores legacy directory changes. Restore only WorkPai's verified binding.
+  async function ensureBoundDirectory(agent, signal) {
+    const cwd = await executionDirectory(agent.id, agent.session.header.cwd);
+    signal?.throwIfAborted();
+    if (ctx.get('workingDirectory').get(agent.session) !== cwd) {
+      agent.session.append('workspace-root/change', { cwd });
     }
-    return next();
+    return cwd;
+  }
+
+  ctx.on('agent/created', async ({ agent, signal }) => {
+    if (!bindings.get(agent.id)?.directory || !isDirectProjectChat(agent.session)) return;
+    try {
+      await ensureBoundDirectory(agent, signal);
+    } catch (error) {
+      // History remains readable if the worktree is gone. Directory access still fails below.
+      if (!(error instanceof WorkerError)) throw error;
+    }
+  });
+  ctx.on('working-directory/access', async ({ agent, path, signal }, next) => {
+    if (!bindings.get(agent.id)?.directory) return next();
+    if (path !== null) throw new WorkerError('这个会话使用固定的 Git 工作树。', 409);
+    const cwd = await ensureBoundDirectory(agent, signal);
+    if (await next() !== cwd) throw new WorkerError('此会话的 Git 工作树已移动或移除。请先恢复工作树。', 409);
+    return cwd;
   });
 
   const gitEnvironment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/iu.test(name)));
@@ -240,22 +264,12 @@ export async function createProjectWorktrees(ctx, dataRoot) {
 }
 
 export function worktreeFileSidebarAdapter(bundle) {
-  if (!bundle.includes('@deepseek-ai/dsh-client-ui-sidebar-files/client.js')) return;
-  return source => {
-    const cwd = 'const cwd=useSessions(sessions=>sessions.byId[sessionId]?.cwd);';
-    for (const signature of [
-      'function FileNavigator({useTabInfo,',
-      'function FilesBody(props){const{useTabInfo,',
-      'function NavigatorToggle({useTabInfo,',
-    ]) {
-      const start = source.indexOf(signature);
-      const directory = source.indexOf(cwd, start);
-      if (start === -1 || directory === -1 || directory - start > 2000) throw new Error('Could not locate the native file sidebar directory selector');
-      source = source.slice(0, start) + signature.replace('useTabInfo,', 'useProjection,useTabInfo,')
-        + source.slice(start + signature.length, directory)
-        + `const projectDirectory=useSessions(sessions=>sessions.byId[sessionId]?.cwd);const cwd=useProjection('workPaiWorktreeDirectory')??projectDirectory;`
-        + source.slice(directory + cwd.length);
-    }
-    return source;
-  };
+  const packageName = '@deepseek-ai/dsh-client-ui-sidebar-files';
+  if (!bundle.includes(`${packageName}/client.js`)) return;
+  // All three Files views share this selector. A worktree binding lives only
+  // on the retained session. Let DSH resolve ordinary and loading sessions.
+  const selector = 'function selectSessionDirectory(state,sessionId){return ';
+  return source => adaptClientModule(source, packageName, module => replaceClientAnchors(module, [
+    [selector, selector + "projectedString(state.projectionsBySession[sessionId]?.values,'workPaiWorktreeDirectory')??"],
+  ], 'DSH file sidebar directory selector changed'));
 }

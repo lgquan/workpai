@@ -109,6 +109,22 @@ window.__ModuleLoader__.load({
       }
       .dsc-call-transcript{flex:1;min-height:0;overflow-y:auto;padding:6px 3px;scrollbar-width:thin;display:flex;flex-direction:column;gap:7px}
       .dsc-call-empty{margin:auto 10px;text-align:center;color:#292d34;font-size:13px;line-height:1.55}.dsc-call-empty small{display:block;margin-top:3px;font-size:9.5px;color:#5b636e}
+      .dsc-controls .dsc-control-mouse[data-active=true] { color: #246548; background: #dcece3; }
+      .dsc-control:focus-visible { outline: 2px solid #347865; outline-offset: 1px; }
+      .dsc-interrupt:focus-visible {
+        outline: 2px solid #347865;
+        outline-offset: 1px;
+      }
+      .dsc-controls .dsc-interrupt-slot { gap: 8px; }
+      .dsc-controls .dsc-command-resume { background: #dcece3; color: #246548; }
+      .dsc-controls .dsc-command-stop { color: #ad352f; }
+      .dsc-call-notices { display: contents; }
+      .dsc-composer[data-desktop] .dsc-input {
+        max-height: 54px;
+        overflow-y: auto!important;
+      }
+      .dsc-composer[data-desktop]:focus-within { border-color: #86bda8; }
+      .dsc-composer[data-desktop] .dsc-send { background: #246548; }
       .dsc-message{display:flex;flex-direction:column;max-width:89%;color:#191b20;font-size:12.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word}.dsc-message-user{align-self:flex-end;align-items:flex-end}.dsc-message-assistant{align-self:stretch;align-items:stretch;max-width:100%;min-width:0}
       .dsc-bubble{padding:6px 8px;border-radius:12px}.dsc-message-user .dsc-bubble{background:rgba(229,233,239,.92);border:1px solid rgba(255,255,255,.78);border-bottom-right-radius:4px}.dsc-message-assistant .dsc-bubble{padding:6px 2px;background:transparent}.dsc-live{opacity:1}
       .dsc-caption-provisional{color:#515b68;text-decoration:underline dotted;text-underline-offset:2px}
@@ -122,6 +138,7 @@ window.__ModuleLoader__.load({
       .dsc-message .dsc-markdown pre{box-sizing:border-box;min-width:0;max-width:100%;padding:10px 12px;font:11px/1.6 Consolas,"Courier New",monospace;overflow-x:auto;white-space:pre;overflow-wrap:normal;word-break:normal;scrollbar-width:thin}.dsc-message .dsc-markdown pre code,.dsc-message .dsc-markdown pre .line{white-space:pre;overflow-wrap:normal;word-break:normal}
       .dsc-call-progress{display:flex;align-items:center;gap:6px;flex:none;min-height:18px;padding:1px 5px 4px;color:#2169bf;font:11.5px/18px "Segoe UI","Microsoft YaHei UI",sans-serif;white-space:nowrap}.dsc-call-progress-text{min-width:0;overflow:hidden;text-overflow:ellipsis;animation:dsc-progress-pulse 1.8s ease-in-out infinite}.dsc-call-progress-time{flex:none;font-variant-numeric:tabular-nums}@keyframes dsc-progress-pulse{50%{opacity:.56}}@media(prefers-reduced-motion:reduce){.dsc-call-progress-text{animation:none}}
       .dsc-call-error{margin:0 8px 8px;padding:8px 10px;border-radius:10px;background:#fff1f0;color:#a52a24;font-size:12px;text-align:center}.dsc-call-retry{margin-left:8px;padding:2px 7px;border:0;border-radius:6px;background:rgba(165,42,36,.1);color:inherit;cursor:pointer}
+      .dsc-call-empty .dsc-call-retry { display: block; margin: 8px auto 0; background: #dcece3; color: #246548; }
       .dsc-approval{margin:0 3px 7px;padding:7px 9px;border:1px solid rgba(177,122,18,.18);border-radius:10px;background:rgba(255,242,199,.72);color:#6d4b0c;box-shadow:0 4px 14px rgba(99,67,10,.05)}.dsc-approval-title{font-size:11.5px;font-weight:650;line-height:1.3}.dsc-approval-detail{margin-top:2px;font-size:10.5px;line-height:1.35;color:#8a651f}
       .dsc-composer{box-sizing:content-box;display:flex;align-items:flex-end;flex-shrink:0;gap:4px;min-height:36px;padding:4px 4px 4px 9px;border:1px solid rgba(255,255,255,.9);border-radius:13px;background:rgba(255,255,255,.72);box-shadow:0 5px 18px rgba(27,33,44,.07),inset 0 1px 0 rgba(255,255,255,.92);-webkit-backdrop-filter:blur(24px) saturate(1.12);backdrop-filter:blur(24px) saturate(1.12)}
       .dsc-input{box-sizing:border-box;flex:1;min-width:0;min-height:36px;max-height:92px;overflow-y:hidden;resize:none;border:0;outline:0;background:transparent;color:#191b20;font:12px/1.4 "Segoe UI","Microsoft YaHei UI",sans-serif;padding:9.6px 0}.dsc-input::placeholder{color:#5b636e;opacity:1}
@@ -170,6 +187,7 @@ window.__ModuleLoader__.load({
         ...paths.map((path, index) => React.createElement('path', { key: index, d: path })));
     }
     const icons = {
+      mouse: () => svg(['M5 9a7 7 0 0 1 14 0v6a7 7 0 0 1-14 0Z', 'M12 6v4']),
       screen: () => svg(['M5 5h14a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z', 'M9 21h6', 'M12 17.5V21'], 18),
       /*!
        * Lucide Phone (https://lucide.dev/icons/phone)
@@ -435,6 +453,8 @@ window.__ModuleLoader__.load({
       }
     }
 
+    type OperationAction = 'desktop' | 'stop' | 'pause' | 'resume' | 'exit';
+
     class CallController {
       declare snapshot: ClientSnapshot;
       declare listeners: Set<() => void>;
@@ -444,12 +464,18 @@ window.__ModuleLoader__.load({
       declare stream: MediaStream | null;
       declare inputContext: AudioContext | null;
       private player: PcmPlayer | null = null;
+      private microphoneOwner?: symbol;
       declare source: MediaStreamAudioSourceNode | null;
       declare processor: ScriptProcessorNode | null;
       declare silent: GainNode | null;
       speechSuppressed = false;
       pendingScreenSharingUpdates = 0;
+      private pendingSpeakerUpdates = 0;
+      private callAudio?: ClientReady['audio'];
       private recoverableError = false;
+      private pendingControl?: OperationAction;
+      private openingAudio?: { frames: ArrayBuffer[]; samples: number; started: number };
+      private desktopMessage = 0;
       constructor() {
         this.snapshot = { state: 'off', muted: false, speakerEnabled: true, screenSharing: false, manualSubmitEnabled: false, spokenPendingTaskIds: [], messages: [], activities: [], approvals: [], error: null };
         this.listeners = new Set();
@@ -626,12 +652,20 @@ window.__ModuleLoader__.load({
           const ready = await waitForReady(socket);
           if (!this.isOpenSocket(socket)) return;
           if (ready?.audio?.inputSampleRate !== 16000 || ready.audio.format !== 'pcm_s16le') throw new Error(uiText('语音服务返回了不支持的音频格式', 'Unsupported audio format from the voice service'));
+          this.callAudio = ready.audio;
           this.speechSuppressed = ready.speakerEnabled === false;
+          const allowScreenSharing = ready.worker || ready.allowOperations
+            ? ready.allowScreenSharing === true : ready.allowScreenSharing !== false;
           this.publish({
             worker: ready.worker === true,
+            allowOperations: Boolean(desktop && nativeMode && !projectCall && !ready.worker && ready.allowOperations),
+            allowDesktopControl: ready.allowDesktopControl === true,
+            desktopOnly: ready.desktopOnly === true,
+            desktopUnavailable: ready.desktopUnavailable,
+            callUnavailable: ready.desktopOnly ? ready.message : undefined,
             speakerEnabled: ready.speakerEnabled !== false,
-            allowScreenSharing: ready.worker ? ready.allowScreenSharing === true : ready.allowScreenSharing !== false,
-            screenSharing: ready.screenSharing === true,
+            allowScreenSharing,
+            screenSharing: allowScreenSharing && !ready.desktopOnly && ready.screenSharing === true,
             manualSubmitEnabled: ready.manualSubmitEnabled === true,
             spokenPendingTaskIds: ready.spokenPendingTaskIds ?? [],
           });
@@ -661,7 +695,7 @@ window.__ModuleLoader__.load({
           });
           await player.context.resume().catch(() => {});
           if (!this.isOpenSocket(socket)) return;
-          await this.openMicrophone(socket, ready.audio.inputSampleRate);
+          await this.syncMicrophone();
           if (this.isOpenSocket(socket)) this.publish({ state: 'listening', error: null });
         } catch (error) {
           if (openingSocket && this.socket !== openingSocket) return;
@@ -671,34 +705,152 @@ window.__ModuleLoader__.load({
         }
       }
       isOpenSocket(socket: ClientVoiceSocket) { return this.socket === socket && socket.readyState === WebSocket.OPEN; }
-      async openMicrophone(socket: ClientVoiceSocket, inputSampleRate: number) {
+      private releaseMicrophone() {
+        this.openingAudio = undefined;
+        this.microphoneOwner = undefined;
+        this.processor?.disconnect();
+        this.source?.disconnect();
+        this.silent?.disconnect();
+        for (const track of this.stream?.getTracks() ?? []) track.stop();
+        const input = this.inputContext;
+        this.stream = null;
+        this.inputContext = null;
+        this.source = null;
+        this.processor = null;
+        this.silent = null;
+        return input?.close().catch(() => {});
+      }
+      private async syncMicrophone() {
+        const socket = this.socket;
+        if (!socket || !this.isOpenSocket(socket) || !this.callAudio) return;
+        if (this.snapshot.desktopOnly && !this.openingAudio && (!this.snapshot.operation || this.snapshot.operation.desktop?.mode === 'disconnected')) {
+          return this.releaseMicrophone();
+        }
+        if (this.microphoneOwner || this.snapshot.microphoneUnavailable) return;
+        // A permission prompt can resolve after exit and even after the next desktop session starts.
+        const owner = this.microphoneOwner = Symbol();
+        try {
+          await this.openMicrophone(socket, this.callAudio.inputSampleRate, owner);
+        } catch (error) {
+          if (owner !== this.microphoneOwner) return;
+          if (!this.snapshot.allowOperations || !this.snapshot.allowDesktopControl) throw error;
+          this.publish({ muted: true, microphoneUnavailable: true });
+          await this.releaseMicrophone();
+        }
+      }
+      private async openMicrophone(socket: ClientVoiceSocket, inputSampleRate: number, owner: symbol) {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-        if (!this.isOpenSocket(socket)) {
+        if (owner !== this.microphoneOwner || !this.isOpenSocket(socket)) {
           for (const track of stream.getTracks()) track.stop();
           return;
         }
         this.stream = stream;
+        for (const track of stream.getTracks()) track.enabled = !this.snapshot.muted;
         const input = this.inputContext = new AudioContext();
         await input.resume().catch(() => {});
-        if (!this.isOpenSocket(socket)) return;
+        if (owner !== this.microphoneOwner || !this.isOpenSocket(socket)) return;
         this.source = input.createMediaStreamSource(stream);
         this.processor = input.createScriptProcessor(1024, 1, 1);
         this.silent = input.createGain();
         this.silent.gain.value = 0;
         this.processor.onaudioprocess = (event) => {
-          if (this.snapshot.muted || !this.isOpenSocket(socket)) return;
+          const { muted, operation, desktopOnly } = this.snapshot;
+          if (muted || owner !== this.microphoneOwner || !this.isOpenSocket(socket)) return;
+          const opening = this.openingAudio;
+          if (!opening) {
+            if (this.pendingControl || (!operation && desktopOnly)) return;
+            if (operation && (operation.stopped || (operation.mode !== 'continuous' && operation.desktop?.openingAudio === undefined)
+              || operation.desktop?.mode !== 'desktop' || operation.desktop.transcriptionUnavailable)) return;
+          }
           const samples = resample(event.inputBuffer.getChannelData(0), input.sampleRate, inputSampleRate);
           const pcm = new Int16Array(samples.length);
           for (let index = 0; index < samples.length; index += 1) pcm[index] = Math.round(Math.max(-1, Math.min(1, samples[index])) * 32767);
+          if (opening) {
+            opening.samples += pcm.length;
+            if (opening.samples <= 4 * inputSampleRate) opening.frames.push(pcm.buffer);
+            return;
+          }
           socket.send(pcm.buffer);
         };
         this.source.connect(this.processor); this.processor.connect(this.silent); this.silent.connect(input.destination);
+      }
+      private bufferOpeningAudio() {
+        if (this.openingAudio) return;
+        this.openingAudio = !this.snapshot.muted && !this.snapshot.microphoneUnavailable
+          ? { frames: [], samples: 0, started: Date.now() } : undefined;
+        if (this.snapshot.desktopOnly) void this.syncMicrophone();
+      }
+      private flushOpeningAudio(revision?: number) {
+        const opening = this.openingAudio;
+        this.openingAudio = undefined;
+        if (!this.socket || !this.isOpenSocket(this.socket)) return;
+        // An incomplete command could invert the user's intent. Discard it as a whole.
+        if (opening?.samples && (opening.samples > 4 * 16000 || Date.now() - opening.started > 4000)) {
+          this.operationControl('pause', true);
+          this.publish({ error: uiText('连接用时较长，已暂停。继续后请重新说一遍。', 'Connecting took too long. Resume and repeat your command.') }, true);
+          return;
+        }
+        // The ASR-only provider accepts the bounded pre-roll before fresh PCM.
+        // Pacing it behind live input would also delay a spoken correction.
+        if (opening) for (const frame of opening.frames) this.socket.send(frame);
+        if (revision !== undefined) this.socket.send(JSON.stringify({ type: 'audio.ready', revision }));
       }
       onMessage(message: MessageEvent): string | undefined {
         if (message.data instanceof ArrayBuffer) { this.queueAudio(message.data); return; }
         let event: ClientVoiceEvent;
         try { event = JSON.parse(String(message.data)); } catch { return; }
         if (event.type === 'closed') return event.reason?.trim() || undefined;
+        if (event.type === 'call.availability') {
+          if (event.desktopOnly) this.pendingScreenSharingUpdates = 0;
+          this.publish({
+            desktopOnly: event.desktopOnly, callUnavailable: event.desktopOnly ? event.message : undefined,
+            ...(event.desktopOnly && { screenSharing: false }),
+          });
+          void this.syncMicrophone();
+          return;
+        }
+        if (event.type === 'operation.state' && this.snapshot.allowOperations) {
+          const exiting = this.pendingControl === 'exit' || this.pendingControl === 'stop';
+          if (event.active && (exiting || (this.pendingControl === 'pause' && event.desktop?.mode === 'desktop'))) return;
+          // A fast send may already have started buffering for the typed
+          // correction while its preceding focus-based pause is in transit.
+          const sending = this.pendingControl === 'pause' && this.openingAudio;
+          this.pendingControl = undefined;
+          const switching = event.active !== Boolean(this.snapshot.operation);
+          if (switching) this.pendingScreenSharingUpdates = 0;
+          if (switching && this.callAudio) {
+            this.pendingSpeakerUpdates = 0;
+            this.stopPlayback();
+            this.speechSuppressed = true;
+            this.clearRecoverableError();
+          }
+          const paused = event.desktop?.mode === 'paused' || event.desktop?.mode === 'disconnected';
+          if (!event.active || event.stopped) this.openingAudio = undefined;
+          else if (event.desktop?.transcriptionUnavailable || (paused && !(sending && event.desktop?.mode === 'paused'))) {
+            if (this.openingAudio?.samples) {
+              this.publish({ error: uiText('开头的语音未送达，请重说或输入文字。', 'The opening audio was lost. Repeat or type your command.') }, true);
+            }
+            this.openingAudio = undefined;
+          }
+          if (paused) {
+            this.speechSuppressed = true;
+            this.stopPlayback();
+          }
+          window.screenVoiceNative?.setOperating?.(event.active, false, paused);
+          this.publish({
+            operation: event.active ? event : undefined,
+            ...(switching && { screenSharing: false }),
+            ...((switching || paused) && { state: 'listening' }),
+            ...(switching && event.active && { speakerEnabled: false }),
+          });
+          if (event.active && !event.stopped && event.desktop?.mode === 'desktop'
+            && (event.mode === 'continuous' || event.desktop.openingAudio !== undefined)) {
+            this.flushOpeningAudio(event.desktop.openingAudio);
+          }
+          if (this.snapshot.desktopOnly) void this.syncMicrophone();
+          if (!event.active && event.message) this.publish({ error: event.message }, true);
+          return;
+        }
         const id = String(('utteranceId' in event && event.utteranceId) || '');
         if (event.type === 'call.activity') { this.receiveActivity(event.activity); return; }
         if (event.type === 'audio.manual_submit') { this.publish({ manualSubmitEnabled: event.enabled === true }); return; }
@@ -710,13 +862,23 @@ window.__ModuleLoader__.load({
           this.receiveSpoken(event.taskId, event.text, event.type === 'task.spoken.updated');
           return;
         }
-        if (event.type === 'speaker.updated') { this.publish({ speakerEnabled: event.enabled }); return; }
+        if (event.type === 'speaker.updated') {
+          if (this.pendingSpeakerUpdates > 0) this.pendingSpeakerUpdates--;
+          if (!this.pendingSpeakerUpdates) this.publish({ speakerEnabled: event.enabled && !textOnlyControl(this.snapshot) });
+          return;
+        }
         if (event.type === 'screen-sharing.updated') {
+          if (!this.canToggleScreenSharing()) return;
           if (this.pendingScreenSharingUpdates > 0) this.pendingScreenSharingUpdates--;
           if (!this.pendingScreenSharingUpdates) this.publish({ screenSharing: event.enabled });
           return;
         }
-        if (event.type === 'speech.turn.started') { this.speechSuppressed = !event.enabled; return; }
+        if (event.type === 'speech.turn.started') {
+          const { operation, desktopOnly } = this.snapshot;
+          this.speechSuppressed = !event.enabled || this.pendingSpeakerUpdates > 0 || Boolean(this.pendingControl)
+            || Boolean(operation || desktopOnly);
+          return;
+        }
         if (event.type === 'transcription.started' || event.type === 'transcription.continued' || event.type === 'transcription.updated'
           || event.type === 'transcription.completed' || event.type === 'transcription.discarded' || event.type === 'transcription.failed') this.receiveTranscription(event);
         else if (event.type === 'output_text.started') this.upsertMessage(id, 'assistant', '', true);
@@ -754,26 +916,85 @@ window.__ModuleLoader__.load({
       stopPlayback() {
         this.player?.stop();
       }
+      operationControl(action: OperationAction, openingLost = false) {
+        const { operation, allowOperations } = this.snapshot;
+        if (!allowOperations || this.socket?.readyState !== WebSocket.OPEN) return;
+        if (action === 'desktop') {
+          if (operation || this.pendingControl || !this.snapshot.allowDesktopControl) return;
+        } else if (!operation && !(action === 'stop' && this.pendingControl === 'desktop')) return;
+        const mode = operation?.desktop?.mode;
+        if (action === 'pause' && mode !== 'desktop') return;
+        if (action === 'resume' && mode !== 'paused' && mode !== 'disconnected') return;
+        if (this.pendingControl === action) return;
+        this.pendingControl = action;
+        // Only a deliberate start/resume can collect the first words during handshake.
+        // Automatic reconnects must never replay audio from a previous connection.
+        const starting = action === 'desktop' || action === 'resume';
+        if (starting) this.bufferOpeningAudio();
+        else this.openingAudio = undefined;
+        this.stopPlayback();
+        this.speechSuppressed = true;
+        if (this.snapshot.state === 'speaking') this.publish({ state: 'listening' });
+        if (starting) window.screenVoiceNative?.setOperating?.(true, true);
+        const language = currentLanguage().startsWith('zh') ? 'zh' : 'en';
+        this.socket.send(JSON.stringify({
+          type: 'operation.control', action, language,
+          ...(openingLost && { openingLost: true }),
+          ...(action === 'resume' && this.openingAudio && { buffering: true }),
+          ...(action === 'desktop' && { id: 'desktop' }),
+        }));
+      }
       setMuted(muted: boolean) {
-        if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
+        if (!this.socket || this.socket.readyState !== WebSocket.OPEN || this.snapshot.microphoneUnavailable) return;
+        if (muted) this.openingAudio = undefined;
         for (const track of this.stream?.getTracks() || []) track.enabled = !muted;
-        if (muted) this.socket.send(JSON.stringify({ type: 'audio.commit' }));
+        const { operation, desktopOnly } = this.snapshot;
+        if (muted && !this.pendingControl && (operation ? operation.mode === 'continuous'
+          || operation.desktop?.openingAudio !== undefined : !desktopOnly)) {
+          this.socket.send(JSON.stringify({ type: 'audio.commit' }));
+        }
         this.publish({ muted, ...(muted && !projectCall ? { manualSubmitEnabled: false } : {}) });
       }
       finishAudio() {
-        if (!this.snapshot.manualSubmitEnabled || this.snapshot.muted || this.socket?.readyState !== WebSocket.OPEN) return;
+        if (!this.snapshot.manualSubmitEnabled || this.snapshot.muted || this.socket?.readyState !== WebSocket.OPEN
+          || this.pendingControl || this.snapshot.operation || this.snapshot.desktopOnly) return;
         this.publish({ manualSubmitEnabled: false });
         try { this.socket.send(JSON.stringify({ type: 'audio.finish' })); }
         catch { this.publish({ error: uiText('无法提交本轮语音，请重试。', 'Could not send this voice message. Try again.') }); }
       }
-      submitText(text: string) {
+      submitText(text: string, desktopCommand = false) {
         const value = String(text || '').trim();
         if (!value || this.socket?.readyState !== WebSocket.OPEN) return false;
+        const operation = this.snapshot.operation;
+        const target = operation?.desktop;
+        if (desktopCommand) {
+          // A fast paste may arrive before the pause triggered by focus is
+          // acknowledged. Both controls travel over the same ordered socket.
+          if (!target || operation?.stopped || (this.pendingControl && this.pendingControl !== 'pause') ||
+              (target.mode !== 'paused' && !(target.mode === 'desktop' && operation?.mode === 'continuous'))) return false;
+          if (value.length > 4000) {
+            this.publish({ error: uiText('请将桌面指令缩短到 4000 字以内', 'Limit desktop commands to 4,000 characters.') }, true);
+            return false;
+          }
+          if (target.mode === 'paused' || this.pendingControl === 'pause') this.bufferOpeningAudio();
+          window.screenVoiceNative?.setOperating?.(true, true);
+          this.socket.send(JSON.stringify({ type: 'operation.control', action: 'desktopText', text: value,
+            ...(this.openingAudio && { buffering: true }) }));
+          this.upsertMessage('desktop:' + ++this.desktopMessage, 'user', value, false);
+          this.clearRecoverableError();
+          return true;
+        }
+        // A render of the regular composer can outlive a switch to desktop control.
+        if (operation || this.pendingControl || this.snapshot.desktopOnly) return false;
         this.socket.send(JSON.stringify({ type: 'text.submit', text: value })); return true;
+      }
+      private canToggleScreenSharing() {
+        const { allowScreenSharing, operation, desktopOnly } = this.snapshot;
+        return allowScreenSharing && !operation && !desktopOnly && !this.pendingControl;
       }
       toggleScreenSharing() {
         const { socket, snapshot } = this;
-        if (!socket || socket.readyState !== WebSocket.OPEN || !snapshot.allowScreenSharing || !canShareScreen(snapshot.state)) return;
+        if (!socket || socket.readyState !== WebSocket.OPEN || !this.canToggleScreenSharing() || !canShareScreen(snapshot.state)) return;
         const enabled = !snapshot.screenSharing;
         try {
           socket.send(JSON.stringify({ type: 'screen-sharing.set', enabled }));
@@ -785,10 +1006,12 @@ window.__ModuleLoader__.load({
         this.publish({ screenSharing: enabled });
       }
       setSpeakerEnabled(enabled: boolean) {
-        if (this.socket?.readyState !== WebSocket.OPEN) return;
+        if (this.socket?.readyState !== WebSocket.OPEN || textOnlyControl(this.snapshot)) return;
+        if (this.pendingControl === 'desktop' || this.pendingControl === 'exit' || this.pendingControl === 'stop') return;
         // Re-enabling never resumes the response that was muted halfway through.
         this.speechSuppressed = true;
         this.stopPlayback();
+        this.pendingSpeakerUpdates++;
         this.publish({ speakerEnabled: enabled, state: 'listening' });
         this.socket.send(JSON.stringify({ type: 'speaker.set', enabled }));
       }
@@ -800,33 +1023,70 @@ window.__ModuleLoader__.load({
       }
       async stop(sendClose = true) {
         const socket = this.socket;
-        const input = this.inputContext;
+        const inputClosed = this.releaseMicrophone();
         const output = this.player?.context;
+        if (this.snapshot.allowOperations) {
+          window.screenVoiceNative?.setOperating?.(false);
+          if (sendClose && this.snapshot.operation) this.operationControl('exit');
+        }
         this.socket = null;
         this.pendingScreenSharingUpdates = 0;
-        this.publish({ screenSharing: false, manualSubmitEnabled: false, spokenPendingTaskIds: [] });
+        this.pendingSpeakerUpdates = 0;
+        this.callAudio = undefined;
+        this.pendingControl = undefined;
+        this.publish({
+          screenSharing: false, allowOperations: false, allowDesktopControl: false, desktopOnly: false,
+          desktopUnavailable: undefined, callUnavailable: undefined, operation: undefined,
+          manualSubmitEnabled: false, microphoneUnavailable: false, spokenPendingTaskIds: [],
+        });
         if (sendClose && socket?.readyState === WebSocket.OPEN) { try { socket.send(JSON.stringify({ type: 'session.close' })); } catch { /* closing */ } }
-        this.stopPlayback(); this.processor?.disconnect(); this.source?.disconnect(); this.silent?.disconnect();
-        for (const track of this.stream?.getTracks() || []) track.stop();
+        this.stopPlayback();
         socket?.close();
-        this.stream = null; this.inputContext = null; this.player = null; this.source = null; this.processor = null; this.silent = null;
+        this.player = null;
         if (sendClose) { this.endActivities(uiText('通话已结束', 'Call ended')); this.publish({ state: 'off', muted: false, approvals: [] }); }
-        await Promise.allSettled([input?.close(), output?.close()]);
+        await Promise.allSettled([inputClosed, output?.close()]);
       }
     }
 
     const controller = new CallController();
     const canShareScreen = (state: ClientSnapshot['state']) => state === 'listening' || state === 'speaking';
 
+    function resumeDesktop() {
+      controller.operationControl('resume');
+    }
+
+    function textOnlyControl(snapshot: ClientSnapshot) {
+      return Boolean(snapshot.operation);
+    }
+
     function CallWindow() {
       useUiLocale();
       const snapshot = React.useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
+      const operation = snapshot.operation;
+      const [compact, setCompact] = React.useState(false);
+      const [shortcuts, setShortcuts] = React.useState({ pause: true, stop: true });
+      const showControl = !compact && snapshot.allowOperations && canShareScreen(snapshot.state);
+      const showSharing = !operation && !snapshot.desktopOnly && (snapshot.allowScreenSharing ?? projectCall);
+      const sharingLabel = snapshot.screenSharing ? uiText('停止共享屏幕', 'Stop sharing') : uiText('共享屏幕', 'Share screen');
+      const canStart = snapshot.allowDesktopControl === true;
+      const mouseLabel = operation ? uiText('退出操作', 'Exit control') : uiText('控制桌面', 'Control desktop');
+      const toggleOperation = () => {
+        if (operation) controller.operationControl('exit');
+        else if (canStart) controller.operationControl('desktop');
+      };
+      const desktopState = operation?.desktop;
+      const paused = desktopState?.mode === 'paused';
+      const disconnected = desktopState?.mode === 'disconnected';
+      const canResume = paused || disconnected;
+      const resumeLabel = disconnected ? uiText('重试连接', 'Reconnect') : uiText('继续控制桌面', 'Resume desktop control');
+      const desktopCommand = Boolean(operation && !operation.stopped && (paused || desktopState?.mode === 'desktop'));
+      const showComposer = desktopCommand || (!operation && !snapshot.desktopOnly);
       const messages = snapshot.messages.map(message => {
         if (message.role !== 'assistant') return message;
         const text = presentedSpeechText(message.text, message.live);
         return text === message.text ? message : { ...message, text };
       });
-      const currentActivity = snapshot.activities.at(-1);
+      const currentActivity = operation ? undefined : snapshot.activities.at(-1);
       const processing = Boolean(currentActivity && activityBusy(currentActivity));
       const replies = messages.filter(message => message.role === 'assistant');
       const progressLabel = processing && currentActivity ? activityLabels[currentActivity.phase] : undefined;
@@ -841,9 +1101,14 @@ window.__ModuleLoader__.load({
       const copyableReply = (!latestSpokenPending || latestReply?.originalWhilePending) && latestReply?.text.trim() && (currentActivity
         ? currentActivity.phase === 'completed' && (!latestReply.activityId || latestReply.activityId === activityReplyId)
         : !latestReply.live) ? latestReply : undefined;
-      const error = snapshot.error || (snapshot.worker && currentActivity?.phase === 'failed' ? currentActivity.detail : undefined);
-      const [compact, setCompact] = React.useState(false);
-      const [draft, setDraft] = React.useState('');
+      const controlError = disconnected || desktopState?.needsCorrection ? operation?.message : undefined;
+      const error = controlError || snapshot.error || (snapshot.worker && currentActivity?.phase === 'failed' ? currentActivity.detail : undefined);
+      const chatDraft = React.useState('');
+      const commandDraft = React.useState('');
+      const [draft, setDraft] = desktopCommand ? commandDraft : chatDraft;
+      const draftVersion = React.useRef(0);
+      const version = draftVersion.current;
+      const enterPressed = React.useRef(false);
       const [contextMenu, setContextMenu] = React.useState<{ text: string; x: number; y: number } | null>(null);
       const [copyResult, setCopyResult] = React.useState<{ id: string; text: string; label: string } | null>(null);
       React.useEffect(() => {
@@ -853,6 +1118,12 @@ window.__ModuleLoader__.load({
       }, [copyResult]);
       const transcriptRef = React.useRef<HTMLDivElement>(null);
       const inputRef = React.useRef<HTMLTextAreaElement>(null);
+      React.useEffect(() => {
+        if (!desktopCommand || !paused) return;
+        const focusCommand = () => inputRef.current?.focus();
+        window.addEventListener('screen-voice-command', focusCommand);
+        return () => window.removeEventListener('screen-voice-command', focusCommand);
+      }, [desktopCommand, paused]);
       const resizeInput = () => {
         const input = inputRef.current;
         if (!input) return;
@@ -876,13 +1147,33 @@ window.__ModuleLoader__.load({
           window.removeEventListener('screen-voice-layout', syncLayout);
         };
       }, []);
-      React.useLayoutEffect(() => { resizeInput(); }, [draft, compact]);
+      React.useEffect(() => {
+        const stop = () => controller.operationControl('stop');
+        const onKey = (event: KeyboardEvent) => {
+          if (event.key === 'Escape' && !event.repeat && !event.isComposing) stop();
+        };
+        const onShortcuts = (event: Event) => {
+          const detail = (event as CustomEvent<{ stop: boolean; pause: boolean }>).detail;
+          if (typeof detail?.stop === 'boolean' && typeof detail.pause === 'boolean') setShortcuts(detail);
+        };
+        window.addEventListener('screen-voice-resume', resumeDesktop);
+        window.addEventListener('screen-voice-shortcuts', onShortcuts);
+        window.addEventListener('screen-voice-stop', stop);
+        window.addEventListener('keydown', onKey);
+        return () => {
+          window.removeEventListener('screen-voice-resume', resumeDesktop);
+          window.removeEventListener('screen-voice-shortcuts', onShortcuts);
+          window.removeEventListener('screen-voice-stop', stop);
+          window.removeEventListener('keydown', onKey);
+        };
+      }, []);
+      React.useLayoutEffect(() => { resizeInput(); }, [draft, compact, showComposer, desktopCommand]);
       React.useLayoutEffect(() => {
         // Progress can arrive after the user's message and reduce the viewport.
         // Reposition before paint; waiting for assistant text leaves that message clipped.
         const transcript = transcriptRef.current;
         if (transcript && !compact) transcript.scrollTop = transcript.scrollHeight;
-      }, [snapshot.messages, progressLabel !== undefined, compact, snapshot.approvals.length, error, copyableReply?.id]);
+      }, [snapshot.messages, progressLabel !== undefined, compact, snapshot.approvals.length, error, copyableReply?.id, snapshot.operation]);
       React.useEffect(() => {
         if (!contextMenu) return undefined;
         const close = () => setContextMenu(null);
@@ -920,7 +1211,16 @@ window.__ModuleLoader__.load({
         copyText(contextMenu.text);
         setContextMenu(null);
       };
-      const send = () => { if (controller.submitText(draft)) setDraft(''); };
+      const connecting = desktopCommand && !paused && operation?.mode !== 'continuous';
+      const sendDisabled = !draft.trim() || snapshot.state === 'off' || connecting;
+      const sendLabel = desktopCommand ? uiText('发送并继续控制', 'Send and resume control') : uiText('发送', 'Send');
+      const send = () => {
+        if (sendDisabled || version !== draftVersion.current || !controller.submitText(draft, desktopCommand)) return;
+        // Reject repeated clicks on this draft without blocking the next identical command.
+        draftVersion.current++;
+        if (desktopCommand) inputRef.current?.blur();
+        setDraft('');
+      };
       const hangup = () => {
         void controller.stop();
         if (desktop) window.screenVoiceNative?.close();
@@ -930,7 +1230,13 @@ window.__ModuleLoader__.load({
         setCompact(value);
         window.screenVoiceNative?.setCompact(value);
       };
-      const retry = () => { void controller.start(nativeSessionId).catch(() => {}); };
+      const retry = () => {
+        const current = controller.getSnapshot();
+        if (current.state === 'error' || (current.desktopOnly && !current.allowDesktopControl && canShareScreen(current.state))) {
+          void controller.start(nativeSessionId).catch(() => {});
+        }
+      };
+      const retryButton = React.createElement('button', { type: 'button', className: 'dsc-call-retry', onClick: retry }, uiText('重试', 'Retry'));
       const startedAt = currentActivity?.startedAt;
       const [now, setNow] = React.useState(Date.now());
       React.useEffect(() => {
@@ -957,11 +1263,23 @@ window.__ModuleLoader__.load({
             onClick: () => setCopyResult({ id: message.id, text: message.text, label: copyText(message.text) ? uiText('已复制', 'Copied') : uiText('复制失败', 'Copy failed') }),
           }, icons.copy(), React.createElement('span', { 'aria-live': 'polite' }, copyResult?.id === message.id && copyResult.text === message.text ? copyResult.label : uiText('复制', 'Copy'))));
       });
-      const canFinishSpeech = !compact && !snapshot.muted && snapshot.manualSubmitEnabled
+      const canFinishSpeech = !operation && !snapshot.desktopOnly && !compact && !snapshot.muted && snapshot.manualSubmitEnabled
         && (snapshot.state === 'listening' || snapshot.state === 'speaking');
       const logoUrl = window.screenVoiceNative?.logoUrl;
       const compactLogo = compact ? logoUrl : undefined;
       const headerLogo = compact ? undefined : logoUrl;
+      const textOnly = textOnlyControl(snapshot);
+      const speakerLabel = textOnly ? uiText('桌面控制仅提供文字回复', 'Desktop control uses text replies only')
+        : snapshot.speakerEnabled ? uiText('关闭扬声器', 'Turn off speaker') : uiText('打开扬声器', 'Turn on speaker');
+      const noMicrophone = snapshot.microphoneUnavailable || desktopState?.transcriptionUnavailable;
+      const micMuted = snapshot.muted || noMicrophone;
+      const microphone = React.createElement('button', {
+        type: 'button', className: 'dsc-control dsc-control-mic', 'data-active': !micMuted, 'data-muted': micMuted,
+        disabled: noMicrophone,
+        onClick: () => controller.setMuted(!snapshot.muted), 'aria-label': noMicrophone
+          ? uiText('麦克风不可用', 'Microphone unavailable')
+          : snapshot.muted ? uiText('打开麦克风', 'Unmute microphone') : uiText('静音', 'Mute'),
+      }, micMuted ? icons.muted() : icons.mic());
       return React.createElement('div', {
         className: 'dsc-call-shell', 'data-compact': compact, 'data-compact-logo': compactLogo ? '' : undefined,
         'data-screen-voice-call': '', onContextMenu: openContextMenu,
@@ -969,40 +1287,107 @@ window.__ModuleLoader__.load({
         compact && !compactLogo && React.createElement('div', { className: 'dsc-window-drag' }),
         React.createElement('div', { className: 'dsc-call-head', 'data-has-logo': headerLogo ? '' : undefined },
           headerLogo && React.createElement('img', { className: 'dsc-call-header-logo', src: headerLogo, alt: 'WorkPai', draggable: false }),
-          React.createElement('span', { className: 'dsc-call-title' }, snapshot.state === 'connecting' ? uiText('正在连接…', 'Connecting…') : snapshot.state === 'speaking' ? (snapshot.muted ? uiText('正在回复 · 麦克风已静音', 'Replying · Microphone muted') : uiText('正在回复 · 可以插话', 'Replying · Speak to interrupt')) : snapshot.muted ? uiText('麦克风已静音', 'Microphone muted') : snapshot.worker && !projectCall ? uiText('Worker 语音通话', 'Worker voice call') : snapshot.allowScreenSharing ? uiText('屏幕语音通话', 'Voice and screen call') : uiText('语音通话', 'Voice call')),
+          React.createElement('span', { className: 'dsc-call-title' },
+            snapshot.state === 'connecting' ? uiText('正在连接…', 'Connecting…')
+              : snapshot.state === 'speaking' ? (snapshot.muted ? uiText('正在回复 · 麦克风已静音', 'Replying · Microphone muted') : uiText('正在回复 · 可以插话', 'Replying · Speak to interrupt'))
+              : desktopState?.transcriptionUnavailable ? uiText('转写不可用，可输入文字', 'Transcription unavailable · Type instead')
+              : snapshot.microphoneUnavailable ? uiText('麦克风不可用，可输入文字', 'Microphone unavailable · Type instead')
+              : snapshot.muted ? uiText('麦克风已静音', 'Microphone muted')
+              : operation || snapshot.desktopOnly ? null
+              : snapshot.worker && !projectCall ? uiText('Worker 语音通话', 'Worker voice call')
+              : !snapshot.allowOperations && snapshot.allowScreenSharing ? uiText('屏幕语音通话', 'Voice and screen call') : uiText('语音通话', 'Voice call')),
           React.createElement('div', { className: 'dsc-window-actions' },
-            React.createElement('button', { type: 'button', className: 'dsc-window-action', onClick: () => setWindowCompact(true), 'aria-label': uiText('收起窗口', 'Collapse window') }, icons.minimize()),
+            !operation && React.createElement('button', { type: 'button', className: 'dsc-window-action', onClick: () => setWindowCompact(true), 'aria-label': uiText('收起窗口', 'Collapse window') }, icons.minimize()),
             React.createElement('button', { type: 'button', className: 'dsc-window-action dsc-window-close', onClick: hangup, 'aria-label': uiText('关闭通话', 'Close call') }, icons.close()))),
-        React.createElement('div', { className: 'dsc-call-transcript', ref: transcriptRef }, snapshot.messages.length === 0 && snapshot.activities.length === 0 && snapshot.spokenPendingTaskIds.length === 0
-          ? React.createElement('div', { className: 'dsc-call-empty' }, uiText('你好，有什么想聊的？', 'Hi, what’s on your mind?'), snapshot.allowScreenSharing && React.createElement('small', null, uiText('需要我看屏幕时，打开下方的共享按钮', 'Use the share button below to show me your screen.')))
-          : transcript),
-        snapshot.approvals.length > 0 && React.createElement('div', { className: 'dsc-approval', role: 'status', 'aria-live': 'polite' },
-          React.createElement('div', { className: 'dsc-approval-title' }, uiText('需要审批', 'Approval required')),
-          React.createElement('div', { className: 'dsc-approval-detail' }, uiText('需要确认：{0}。请在 DSH Web 中审批{1}', 'Please review {0} in WorkPai{1}', snapshot.approvals[0].action, snapshot.approvals.length > 1 ? uiText('（{0} 项）', ' ({0} items)', snapshot.approvals.length) : ''))),
-        error && React.createElement('div', { className: 'dsc-call-error' }, error, snapshot.state === 'error' && React.createElement('button', { type: 'button', className: 'dsc-call-retry', onClick: retry }, uiText('重试', 'Retry'))),
+        React.createElement('div', { className: 'dsc-call-transcript', ref: transcriptRef },
+          !operation && snapshot.desktopOnly && React.createElement('div', { className: 'dsc-call-empty' },
+            snapshot.callUnavailable || uiText('普通语音通话暂不可用', 'Voice calling is unavailable.'),
+            !snapshot.allowDesktopControl && snapshot.desktopUnavailable && React.createElement('small', null, snapshot.desktopUnavailable),
+            !snapshot.allowDesktopControl && showControl && retryButton),
+          !operation && !snapshot.desktopOnly && !snapshot.messages.length && !snapshot.activities.length
+            && !snapshot.spokenPendingTaskIds.length && React.createElement('div', { className: 'dsc-call-empty' },
+              uiText('你好，有什么想聊的？', 'Hi, what’s on your mind?'),
+              !snapshot.allowOperations && snapshot.allowScreenSharing && React.createElement('small', null, uiText('需要我看屏幕时，打开下方的共享按钮', 'Use the share button below to show me your screen.'))),
+          transcript),
+        (snapshot.approvals.length > 0 || error) && React.createElement('div', { className: 'dsc-call-notices' },
+          snapshot.approvals.length > 0 && React.createElement('div', { className: 'dsc-approval', role: 'status', 'aria-live': 'polite' },
+            React.createElement('div', { className: 'dsc-approval-title' }, uiText('需要审批', 'Approval required')),
+            React.createElement('div', { className: 'dsc-approval-detail' }, uiText('需要确认：{0}。请在 DSH Web 中审批{1}', 'Please review {0} in WorkPai{1}', snapshot.approvals[0].action, snapshot.approvals.length > 1 ? uiText('（{0} 项）', ' ({0} items)', snapshot.approvals.length) : ''))),
+          error && React.createElement('div', { className: 'dsc-call-error' }, error, snapshot.state === 'error' && retryButton)),
         progressLabel && React.createElement('div', { className: 'dsc-call-progress' },
           React.createElement('span', { className: 'dsc-call-progress-text', role: 'status', 'aria-live': 'polite' }, progressLabel),
           processing && elapsed && React.createElement('span', { className: 'dsc-call-progress-time', 'aria-hidden': true }, elapsed)),
         canFinishSpeech && React.createElement('button', {
           type: 'button', className: 'dsc-finish-speech', onClick: () => controller.finishAudio(), 'aria-label': uiText('点击以发送', 'Click to send'),
         }, uiText('点击以发送', 'Click to send')),
-        React.createElement('div', { className: 'dsc-composer' },
-          React.createElement('textarea', { className: 'dsc-input', ref: inputRef, rows: 1, value: draft, placeholder: uiText('发信息...', 'Message…'), onChange: (event) => setDraft(event.target.value), onKeyDown: (event: import('react').KeyboardEvent<HTMLTextAreaElement> & { isComposing?: boolean }) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); send(); } } }),
-          React.createElement('button', { type: 'button', className: 'dsc-send', disabled: !draft.trim() || snapshot.state === 'off', onClick: send, 'aria-label': uiText('发送', 'Send') }, icons.send())),
+        showComposer && React.createElement('div', { className: 'dsc-composer', 'data-desktop': desktopCommand ? '' : undefined },
+          React.createElement('textarea', {
+            key: desktopCommand ? 'command' : 'chat', className: 'dsc-input', ref: inputRef, rows: 1, value: draft, disabled: connecting,
+            placeholder: desktopCommand ? uiText('输入桌面指令…', 'Type a desktop command…') : uiText('发信息...', 'Message…'),
+            'aria-label': desktopCommand ? uiText('桌面指令', 'Desktop command') : undefined,
+            onFocus: () => {
+              if (desktopCommand && !paused) controller.operationControl('pause');
+            },
+            onBlur: () => { enterPressed.current = false; },
+            onChange: (event) => {
+              draftVersion.current++;
+              setDraft(event.target.value);
+            },
+            onKeyDown: (event: import('react').KeyboardEvent<HTMLTextAreaElement>) => {
+              if (event.key !== 'Enter' || event.repeat || event.shiftKey || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              // Transfer focus only once Enter is released. A late key-up
+              // would otherwise look like a takeover in the target app.
+              if (desktopCommand) enterPressed.current = true;
+              else send();
+            },
+            onKeyUp: (event: import('react').KeyboardEvent<HTMLTextAreaElement>) => {
+              if (event.key !== 'Enter' || !enterPressed.current) return;
+              enterPressed.current = false;
+              if (desktopCommand && !event.nativeEvent.isComposing) send();
+            },
+          }),
+          React.createElement('button', {
+            type: 'button', className: 'dsc-send', disabled: sendDisabled,
+            onClick: send, 'aria-label': sendLabel, title: desktopCommand ? sendLabel : undefined,
+          }, icons.send())),
         React.createElement('div', { className: 'dsc-controls' },
           React.createElement('div', { className: 'dsc-interrupt-slot' },
-            snapshot.state === 'speaking' && React.createElement('button', { type: 'button', className: 'dsc-interrupt', onClick: () => controller.interruptResponse(), 'aria-label': uiText('打断回复', 'Interrupt reply') }, icons.stop(), React.createElement('span', null, uiText('打断回复', 'Interrupt reply')))),
+            desktopState && React.createElement('button', {
+              type: 'button', className: canResume ? 'dsc-control dsc-command-resume' : 'dsc-control',
+              onClick: canResume ? resumeDesktop : () => controller.operationControl('pause'),
+              'aria-label': canResume ? resumeLabel : uiText('暂停', 'Pause'),
+              'aria-keyshortcuts': shortcuts.pause ? 'Control+Alt+Space' : undefined,
+            }, canResume ? svg(['M7 4v16l13-8Z'], 16) : svg(['M7 5v14', 'M17 5v14'], 16, 2.5)),
+            operation ? React.createElement('button', {
+              type: 'button', className: 'dsc-control dsc-command-stop', onClick: () => controller.operationControl('stop'),
+              'aria-label': uiText('停止', 'Stop'), 'aria-keyshortcuts': shortcuts.stop ? 'Escape' : undefined,
+            }, icons.stop())
+            : snapshot.state === 'speaking' && React.createElement('button', { type: 'button', className: 'dsc-interrupt', onClick: () => controller.interruptResponse(), 'aria-label': uiText('打断回复', 'Interrupt reply') }, icons.stop(), React.createElement('span', null, uiText('打断回复', 'Interrupt reply')))),
           React.createElement('div', { className: 'dsc-control-group' },
             compactLogo && React.createElement('div', { className: 'dsc-compact-logo' },
               React.createElement('img', { src: compactLogo, alt: 'WorkPai', draggable: false })),
-            (snapshot.allowScreenSharing ?? projectCall) && React.createElement('button', {
+            showControl && microphone,
+            showSharing && React.createElement('button', {
               type: 'button', className: 'dsc-control', 'data-active': snapshot.screenSharing,
               disabled: !snapshot.allowScreenSharing || !canShareScreen(snapshot.state),
               onClick: () => controller.toggleScreenSharing(),
-              'aria-label': snapshot.screenSharing ? uiText('停止共享屏幕', 'Stop sharing') : uiText('共享屏幕', 'Share screen'),
+              'aria-label': sharingLabel, 'aria-pressed': snapshot.screenSharing, title: sharingLabel,
             }, icons.screen()),
-            React.createElement('button', { type: 'button', className: 'dsc-control dsc-control-speaker', 'data-active': snapshot.speakerEnabled, 'aria-pressed': snapshot.speakerEnabled, onClick: () => controller.setSpeakerEnabled(!snapshot.speakerEnabled), 'aria-label': snapshot.speakerEnabled ? uiText('关闭扬声器', 'Turn off speaker') : uiText('打开扬声器', 'Turn on speaker') }, snapshot.speakerEnabled ? icons.speaker() : icons.speakerOff()),
-            React.createElement('button', { type: 'button', className: 'dsc-control dsc-control-mic', 'data-active': !snapshot.muted, 'data-muted': snapshot.muted, onClick: () => controller.setMuted(!snapshot.muted), 'aria-label': snapshot.muted ? uiText('打开麦克风', 'Unmute microphone') : uiText('静音', 'Mute') }, snapshot.muted ? icons.muted() : icons.mic()),
+            showControl && React.createElement('button', {
+              type: 'button', className: 'dsc-control dsc-control-mouse',
+              'data-active': Boolean(operation), 'aria-pressed': Boolean(operation), 'aria-label': mouseLabel,
+              title: !operation && !canStart ? snapshot.desktopUnavailable : mouseLabel,
+              disabled: !operation && !canStart,
+              onClick: toggleOperation,
+            }, icons.mouse()),
+            React.createElement('button', {
+              type: 'button', className: 'dsc-control dsc-control-speaker', disabled: textOnly,
+              'data-active': snapshot.speakerEnabled, 'aria-pressed': snapshot.speakerEnabled,
+              'aria-label': speakerLabel, title: textOnly ? speakerLabel : undefined,
+              onClick: () => controller.setSpeakerEnabled(!snapshot.speakerEnabled),
+            }, snapshot.speakerEnabled ? icons.speaker() : icons.speakerOff()),
+            !showControl && microphone,
             React.createElement('button', { type: 'button', className: 'dsc-control dsc-control-end', onClick: hangup, 'aria-label': uiText('挂断', 'Hang up') }, icons.phone()),
             compact && React.createElement('button', { type: 'button', className: 'dsc-control dsc-control-expand', onClick: () => setWindowCompact(false), 'aria-label': uiText('展开窗口', 'Expand window') }, icons.expand()))),
         contextMenu && React.createElement('div', { className: 'dsc-context-menu', style: { left: contextMenu.x, top: contextMenu.y }, role: 'menu', onPointerDown: (event) => event.stopPropagation() },
@@ -1466,33 +1851,32 @@ window.__ModuleLoader__.load({
         setFailed(false);
         try {
           const key = apiKey.trim();
-          if (readAloudChanged && !voiceChanged && !key) {
-            applySaved(await postJson<SettingsResponse>(settingsPath, { autoReadReplies: settings.autoReadReplies }));
-            setStatus(uiText('已保存自动朗读设置。', 'Automatic read-aloud settings saved.'));
-            return;
-          }
-          const rateMultiplier = Number(settings.rateMultiplier);
-          if (!Number.isFinite(rateMultiplier) || rateMultiplier < 0.5 || rateMultiplier > 2) {
-            throw new Error(uiText('语速倍率须在 0.5 到 2.0 之间', 'Choose a speed between 0.5 and 2.0'));
-          }
-          if (!settings.websocketUrl.trim()) {
-            throw new Error(uiText('请输入阿里云百炼业务空间的 WebSocket API 地址', 'Enter the WebSocket API URL for your Alibaba Cloud Model Studio workspace'));
-          }
-          if (key) {
-            const result = await ctx.remote.credentials.set(keyRef, key).catch(() => null);
-            if (!result?.ok) {
-              throw new Error(uiText('API Key 保存失败', 'Could not save API key'));
+          if (key || voiceChanged) {
+            const rateMultiplier = Number(settings.rateMultiplier);
+            if (!Number.isFinite(rateMultiplier) || rateMultiplier < 0.5 || rateMultiplier > 2) {
+              throw new Error(uiText('语速倍率须在 0.5 到 2.0 之间', 'Choose a speed between 0.5 and 2.0'));
             }
-            setApiKey('');
-            setKeyConfigured(true);
+            if (!settings.websocketUrl.trim()) {
+              throw new Error(uiText('请输入阿里云百炼业务空间的 WebSocket API 地址', 'Enter the WebSocket API URL for your Alibaba Cloud Model Studio workspace'));
+            }
+            if (key) {
+              const result = await ctx.remote.credentials.set(keyRef, key).catch(() => null);
+              if (!result?.ok) throw new Error(uiText('API Key 保存失败', 'Could not save API key'));
+              setApiKey('');
+              setKeyConfigured(true);
+            }
+            if (voiceChanged || readAloudChanged) {
+              const { autoReadReplies, ...voiceSettings } = settings;
+              const result = await postJson<SettingsResponse>(settingsPath, { ...voiceSettings, voice, ttsVoice, rateMultiplier,
+                ...(readAloudChanged && { autoReadReplies }) });
+              applySaved(result);
+            }
+          } else if (readAloudChanged) {
+            applySaved(await postJson<SettingsResponse>(settingsPath, { autoReadReplies: settings.autoReadReplies }));
           }
-          if (voiceChanged || readAloudChanged) {
-            const { autoReadReplies, ...voiceSettings } = settings;
-            const result = await postJson<SettingsResponse>(settingsPath, { ...voiceSettings, voice, ttsVoice, rateMultiplier,
-              ...(readAloudChanged && { autoReadReplies }) });
-            applySaved(result);
-          }
-          setStatus(uiText('已保存。朗读设置即时生效，其他设置在下次通话时生效。', 'Saved. Read-aloud settings apply immediately. Other changes apply on your next call.'));
+          setStatus(readAloudChanged && !voiceChanged && !key
+            ? uiText('已保存自动朗读设置。', 'Automatic read-aloud settings saved.')
+            : uiText('已保存。朗读设置即时生效，其他设置在下次通话时生效。', 'Saved. Read-aloud settings apply immediately. Other changes apply on your next call.'));
         } catch (error) {
           setFailed(true);
           setStatus(String((error as { message?: unknown })?.message || error));

@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { parsePatch } from '@deepseek-ai/dsh-fs-patch';
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope';
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native';
+import * as nativeRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import * as fileTools from '@deepseek-ai/dsh-tool-fs';
+import { prepareTransientSession } from './transient-session.mjs';
 import { workspacePath } from './workspace-path.mjs';
 
 export async function createWorkerWorkspaceTools(ctx) {
@@ -11,7 +12,7 @@ export async function createWorkerWorkspaceTools(ctx) {
   const scope = createScope(ctx, key);
   try {
     await scope.ctx.plugin(fileTools, { read: false, readImage: false, write: false, edit: false, applyPatch: true });
-    const executor = new NativeToolExecutor(ctx);
+    await scope.ctx.plugin(nativeRegistry, { allow: ['apply_patch'] });
 
     async function applyPatch({ workspace, input, signal, beforeMutation }) {
       if (!ctx.fs.sandboxMode || ctx.fs.sandboxMode === 'danger-full-access' || !ctx.sandboxPolicy) {
@@ -37,9 +38,8 @@ export async function createWorkerWorkspaceTools(ctx) {
       // DSH needs an entered Session for filesystem intent events. Keep it unannounced and detach after settlement.
       const id = `workpai-worker-tool-${randomUUID()}`;
       const time = Date.now();
-      const session = ctx.sessions.prepare(id, { meta: { cwd: workspace }, seed: [
-        { seq: 0, time, type: 'working-directory/change', data: { cwd: workspace } },
-        { seq: 1, time, type: 'sandbox/mode', data: { mode: 'workspace-write' } },
+      const session = prepareTransientSession(ctx, id, { meta: { cwd: workspace }, seed: [
+        { seq: 0, time, type: 'sandbox/mode', data: { mode: 'workspace-write' } },
       ] });
       const policy = ctx.sandboxPolicy.resolve({ session });
       if (policy.mode !== 'workspace-write' || policy.workspaceRoot !== workspace) throw new Error('DSH 工作区写入策略不可用。');
@@ -47,7 +47,7 @@ export async function createWorkerWorkspaceTools(ctx) {
       bindScopeParent(actor, key);
       const detach = ctx.sessions.enter(session);
       try {
-        const { results } = await executor.execute({ signal, agent: actor, calls: [
+        const { results } = await scope.ctx.get('tools').execute({ signal, agent: actor, calls: [
           { type: 'tool-call', id: randomUUID(), name: 'apply_patch', arguments: JSON.stringify({ input }) },
         ] });
         const result = results[0].result;

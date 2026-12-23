@@ -21,7 +21,8 @@ const sidebarChanges = [
   ['const toggle=(0,react_jsx_runtime.jsx)',
     'const globalLogoRail=window.workPaiGlobalRouterId&&!wide&&!windowsTitlebar&&document.documentElement.hasAttribute(`data-workpai-titlebar`);const toggle=(0,react_jsx_runtime.jsx)'],
   ['label:toggleLabel,shortcutKeys:shortcut?.keys,delayMs:500,side:captionTooltipSide,portal:drawer',
-    'label:globalLogoRail?window.workPaiGlobalRouterName:toggleLabel,shortcutKeys:globalLogoRail?undefined:shortcut?.keys,delayMs:500,side:captionTooltipSide,portal:drawer||!!globalLogoRail'],
+    'label:globalLogoRail?()=>window.workPaiGlobalRouterName+(document.documentElement.lang.startsWith(`zh`)?` · 个人助理`:` · Personal assistant`):toggleLabel,'
+    + 'shortcutKeys:globalLogoRail?undefined:shortcut?.keys,delayMs:500,side:captionTooltipSide,portal:drawer||!!globalLogoRail'],
   ['className:SidebarRoot_module_css_default.brandIdentity,"aria-hidden":`true`',
     'className:SidebarRoot_module_css_default.brandIdentity,"aria-hidden":window.workPaiGlobalRouterId?undefined:`true`'],
   ['className:SidebarRoot_module_css_default.brandMark,children:renderSlot(`sidebar.brand.mark`,{size:24}',
@@ -55,7 +56,11 @@ const historyChanges = [
   ['this.baseSeq=entries[0]===void 0?this.baseSeq:SessionLogOffset(entries[0].event.seq);',
     `if (entries.length) {
       const first = entries[0].event.seq;
-      this.baseSeq = first < 0 && window.isWorkPaiGlobalRouter?.(this.sessionId) ? first : SessionLogOffset(first);
+      if (first < 0 && window.isWorkPaiGlobalRouter?.(this.sessionId)) {
+        this.baseSeq = first;
+        this.marinaHistory = true;
+        this.blankBit = false;
+      } else this.baseSeq = SessionLogOffset(first);
     }`],
   ['this.eventSource.replace(visible,hasMore);',
     `this.eventSource.replace(visible,hasMore);
@@ -65,8 +70,6 @@ const historyChanges = [
       const current = () => this.events === stream && this.marinaWindow === revision;
       this.marinaPage(0).then(page => {
         if (!current() || !page.entries.length) return;
-        this.marinaHistory = true;
-        this.blankBit = false;
         this.prependWindow(page.entries, page.hasMore);
         this.notifier.markDirty();
       }).catch(() => {
@@ -79,6 +82,9 @@ const historyChanges = [
     }`],
   ['handleBlank(blank){blank=blank&&this.projections.values()',
     'handleBlank(blank){blank=blank&&!this.marinaHistory&&this.projections.values()'],
+  // Keep the native retry button visible on a fresh segment. If the retry
+  // comes back empty, the native blank state applies again automatically.
+  ['blank:this.blankBit,', 'blank:this.blankBit&&!(this.hasMore&&window.isWorkPaiGlobalRouter?.(this.sessionId)),'],
 ];
 
 export function globalRouterClientAdapter(bundle) {

@@ -40,10 +40,10 @@ test('only complete idle boundaries can carry context and model selection', () =
   }
 });
 
-test('backward pages cross segments once, never crossing a project permission reset', async () => {
-  const logs = new Map([['new', log(31)], ['old', log(43)]]);
+test('display pages cross natural and isolated segments once while keeping scope boundaries intact', async () => {
+  const logs = new Map([['new', log(31)], ['isolated', log(43)], ['old', log(14)]]);
   const history = [...logs].map(([sessionId, events]) => ({ sessionId, length: events.length }));
-  history.push({ sessionId: 'different-scope' });
+  delete history[1].length;
   const entries = [];
   for (;;) {
     const page = await historyPage(history, entries[0]?.event.seq ?? 0, row => logs.get(row.sessionId));
@@ -51,10 +51,70 @@ test('backward pages cross segments once, never crossing a project permission re
     if (!page.hasMore) break;
     assert.equal(page.entries[0].event.type, 'turn/start');
   }
-  assert.equal(entries.length, 74 * 4 + 2);
+  assert.equal(entries.length, 88 * 4 + 3);
   entries.forEach(({ event }, index) => assert.equal(event.seq, index - entries.length));
-  assert.equal(new Set(entries.filter(x => x.event.type === 'turn/start').map(x => x.event.data.turn)).size, 74);
+  assert.equal(new Set(entries.filter(x => x.event.type === 'turn/start').map(x => x.event.data.turn)).size, 88);
+  assert.equal(history[1].length, undefined);
   assert.equal(logs.get('new')[0].seq, 0);
+});
+
+test('legacy scope resets page from disk past empty or missing logs and reuse the display index', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'workpai-legacy-marina-'));
+  const old = log(175);
+  const history = [{ sessionId: 'empty' }, { sessionId: 'missing' }, { sessionId: 'old' }];
+  let reads = 0;
+  const persistence = {
+    async open(id) {
+      if (id === 'missing') throw Object.assign(new Error('missing'), { name: 'SessionPersistenceNotFoundError' });
+      if (id === 'old') reads++;
+      const events = id === 'old' ? old : [{ type: 'session/title', seq: 0, data: { title: 'Marina' } }];
+      return { read: async () => ({ events }), close() {} };
+    },
+  };
+  const create = () => historyIndex(directory, persistence, () => true);
+  let archive = create();
+  t.after(async () => {
+    archive.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  assert.deepEqual(await archive.page(history.slice(0, 2), 0), { entries: [], hasMore: false });
+  const first = await archive.page(history, 0);
+  assert.equal(first.entries.at(-2).event.data.message.content[0].text, 'answer 175');
+  assert.equal(first.entries.length, 100);
+  archive.close();
+  archive = create();
+  const entries = [...first.entries];
+  let more = first.hasMore;
+  while (more) {
+    const page = await archive.page(history, entries[0].event.seq);
+    entries.unshift(...page.entries);
+    more = page.hasMore;
+  }
+  assert.equal(reads, 1);
+  assert.equal(entries.length, old.length);
+  assert.deepEqual(entries.map(item => item.event.seq), old.map(event => event.seq - old.length));
+  assert.ok(history.every(row => row.length === undefined));
+});
+
+test('a late display read cannot rebuild a cleared Marina archive', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'workpai-clear-marina-'));
+  const pending = Promise.withResolvers();
+  let current = true;
+  const archive = historyIndex(directory, {
+    open: async () => ({ read: () => pending.promise, close() {} }),
+  }, () => current);
+  t.after(async () => {
+    archive.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const page = archive.page([{ sessionId: 'old' }], 0);
+  current = false;
+  archive.clear();
+  pending.resolve({ events: log(5) });
+  await assert.rejects(page, /archive changed/);
+  const db = new DatabaseSync(join(directory, 'history.sqlite'));
+  try { assert.equal(db.prepare('SELECT count(*) AS n FROM blocks').get().n, 0); }
+  finally { db.close(); }
 });
 
 test('restored follow-ups reach the active segment only across uninterrupted natural history', async t => {
@@ -99,13 +159,11 @@ test('restored follow-ups reach the active segment only across uninterrupted nat
   }
 });
 
-test('cold rotation never resolves the old agent, restores after restart and clears all segments', async t => {
+async function historyFixture(t, events, enableMemory = false) {
   const directory = await mkdtemp(join(tmpdir(), 'workpai-marina-history-'));
   const state = new Map();
   const agents = new Map();
   let archived;
-  const events = log(1000);
-  events.at(-2).data.message.id = 'last-reply';
   const removed = [];
   const ctx = {
     storageDomain: { open: async () => ({ table: () => ({ get: key => state.get(key), put: (key, value) => state.set(key, value) }) }) },
@@ -117,7 +175,7 @@ test('cold rotation never resolves the old agent, restores after restart and cle
     sessionController: {
       async create({ sessionId, cwd, agentPreset }) {
         let model;
-        agents.set(sessionId, { session: { id: sessionId, header: { cwd, agentPreset }, seq: 0 },
+        agents.set(sessionId, { session: { id: sessionId, header: { cwd, agentPreset }, seq: 0, snapshotEvents: () => [] },
           status: 'idle', inbox: { hasPending: false }, whenIdle: async () => {},
           model: { current: () => model, select(value) { model = value; } } });
         return { sessionId };
@@ -125,28 +183,47 @@ test('cold rotation never resolves the old agent, restores after restart and cle
       async resolveAgent(id) { return { agent: agents.get(id) }; },
     },
   };
-  const create = () => createGlobalRouter(ctx, directory, async id => removed.push(id));
+  const memory = enableMemory ? createGlobalMemory(directory, { tokenize: searchTokens, runner: {}, logger: console }) : undefined;
+  const create = () => createGlobalRouter(ctx, directory, async id => removed.push(id), memory);
   let router = await create();
   t.after(async () => {
     await router.close();
+    if (memory) await memory.close();
     await rm(directory, { recursive: true, force: true });
   });
-  async function request(action, body) {
+  async function request(action, body, headers) {
     const path = '/api/global-router/' + action;
     const response = await router.handle(new Request('http://localhost' + path, { method: 'POST',
-      headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }), path);
+      headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) }), path);
     assert.equal(response.status, 200);
     return response.json();
   }
   await request('open');
   archived = agents.get(globalRouterId).session;
+  archived.seq = events.length;
+  archived.snapshotEvents = (start, end) => events.slice(start, end);
+  return { agents, ctx, directory, removed, request, state,
+    get router() { return router; },
+    async restart() {
+      await router.close();
+      router = await create();
+      await router.recover();
+    },
+  };
+}
+
+test('cold rotation never resolves the old agent, restores after restart and clears all segments', async t => {
+  const events = log(1000);
+  events.at(-2).data.message.id = 'last-reply';
+  const fixture = await historyFixture(t, events);
+  const { agents, ctx, directory, removed, request, state } = fixture;
   agents.clear();
   const { sessionId } = await request('open');
   assert.notEqual(sessionId, globalRouterId);
   assert.equal(agents.get(sessionId).model.current().model, 'demo');
-  assert.equal(router.acceptsInput(globalRouterId), false);
-  await router.close();
-  router = await create();
+  assert.equal(fixture.router.acceptsInput(globalRouterId), false);
+  await fixture.restart();
+  const { router } = fixture;
   assert.equal((await request('open')).sessionId, sessionId);
   assert.equal(await router.previousReply(sessionId, 'last-reply', new AbortController().signal), 'answer 1000');
   assert.equal((await request('history', { sessionId, before: 0 })).entries.at(-1).event.data.turn, Number.MAX_SAFE_INTEGER - events.length + 1000);
@@ -167,33 +244,160 @@ test('cold rotation never resolves the old agent, restores after restart and cle
   assert.equal((await request('history', { ...fresh, before: 0 })).entries.length, 0);
 });
 
-test('the installed DSH controller accepts archived pages then continues receiving live messages', async () => {
+function idleLog() {
+  const events = log(1);
+  events.at(-1).time = Date.now() - 25 * 60 * 60 * 1000;
+  events.at(-2).data.turn = 1;
+  events.at(-2).data.usage = { inputTokens: 278, cacheReadTokens: 46080 };
+  return events;
+}
+
+test('startup and a fast logo click preserve a saved draft even at the log size limit', async t => {
+  const events = log(1000);
+  const setup = await historyFixture(t, events, true);
+  const store = openGlobalMemoryStore(setup.directory, searchTokens);
+  try { store.resetProgress(globalRouterId, events.length); } finally { store.close(); }
+  const recovered = Promise.withResolvers();
+  setup.ctx.sessions.flush = async () => {
+    recovered.resolve();
+    return true;
+  };
+  await setup.restart();
+  await recovered.promise;
+  const draft = { 'x-workpai-marina': globalRouterId, 'x-workpai-composer': 'busy' };
+  assert.equal((await setup.request('open', undefined, draft)).sessionId, globalRouterId);
+  assert.equal((await setup.request('open')).sessionId, globalRouterId);
+  await setup.request('status', undefined, { ...draft, 'x-workpai-composer': 'idle' });
+  assert.notEqual((await setup.request('open')).sessionId, globalRouterId);
+});
+
+test('the desktop keeps a draft, call or queued message in place, then rotates an idle open view once', async t => {
+  const { router, request, state, agents, directory } = await historyFixture(t, idleLog(), true);
+  const poll = composer => request('status', undefined, { 'x-workpai-marina': globalRouterId, 'x-workpai-composer': composer });
+  await poll('busy');
+  assert.equal((await request('open')).sessionId, globalRouterId);
+  const release = router.trackVoice(globalRouterId);
+  assert.equal((await poll('idle')).sessionId, globalRouterId);
+  release();
+  const old = agents.get(globalRouterId);
+  old.inbox.hasPending = true;
+  assert.equal((await request('open')).sessionId, globalRouterId);
+  old.inbox.hasPending = false;
+  await poll('busy');
+  const [{ sessionId }, reopened] = await Promise.all([poll('idle'), request('open')]);
+  assert.notEqual(sessionId, globalRouterId);
+  assert.equal(reopened.sessionId, sessionId);
+  assert.equal(state.get('current').history.length, 1);
+  assert.match(state.get('current').continuation, /question 1.*answer 1/);
+  const store = openGlobalMemoryStore(directory, searchTokens);
+  try { assert.equal(store.carried(sessionId).length, 1); } finally { store.close(); }
+});
+
+test('WeChat uploads and submits to the same fresh segment, even after a cold switch was interrupted', async t => {
+  const setup = await historyFixture(t, idleLog(), true);
+  const { ctx, state, agents, directory } = setup;
+  agents.clear();
+  const create = ctx.sessionController.create;
+  ctx.sessionController.create = async () => { throw new Error('interrupted creation'); };
+  const signal = new AbortController().signal;
+  await assert.rejects(setup.router.submitWechat('incoming', 'hi', signal), /interrupted creation/);
+  const { sessionId, retiringId } = state.get('current');
+  assert.equal(retiringId, globalRouterId);
+  assert.notEqual(sessionId, globalRouterId);
+  ctx.sessionController.create = create;
+  await setup.restart();
+  const store = openGlobalMemoryStore(directory, searchTokens);
+  try { assert.equal(store.carried(sessionId).length, 1); } finally { store.close(); }
+  const uploads = [];
+  const prompts = [];
+  ctx.fileUploads = { uploadStream: async upload => {
+    uploads.push(upload.sessionId);
+    return { receiptId: 'receipt' };
+  } };
+  ctx.sessionController.prompt = async request => { prompts.push(request); return { accepted: true }; };
+  const file = { type: 'file', name: 'test.txt', data: Buffer.from('test') };
+  await setup.router.submitWechat('incoming', 'hi', signal, [file]);
+  assert.deepEqual(uploads, [sessionId]);
+  assert.deepEqual(prompts, [{ sessionId, requestId: 'incoming', mode: 'queue',
+    content: [{ type: 'text', text: 'hi' }, { type: 'file', receiptId: 'receipt' }] }]);
+});
+
+test('a mounted view recovers an interrupted idle switch on its next poll', async t => {
+  const { ctx, router, request, state } = await historyFixture(t, idleLog());
+  const create = ctx.sessionController.create;
+  ctx.logger.warn = () => {};
+  ctx.sessionController.create = async () => { throw new Error('temporary error'); };
+  const path = '/api/global-router/status';
+  const headers = { 'x-workpai-marina': globalRouterId, 'x-workpai-composer': 'idle' };
+  const failed = await router.handle(new Request('http://localhost' + path, { method: 'POST', headers }), path);
+  assert.equal(failed.status, 500);
+  const { sessionId } = state.get('current');
+  ctx.sessionController.create = create;
+  const recovered = await request('status', undefined, headers);
+  assert.equal(recovered.pending, false);
+  assert.equal(recovered.sessionId, sessionId);
+  assert.equal(recovered.history.length, 1);
+});
+
+async function installMarinaHistory(fetch) {
   const bundle = '@deepseek-ai/dsh-api-session-controller/client.js';
   const source = await readFile(new URL(import.meta.resolve('@deepseek-ai/dsh-api-session-controller/client')), 'utf8');
   const patched = globalRouterClientAdapter(bundle)(workerComposerAdapter(bundle)(source));
   new Script(patched);
   const code = patched.slice(patched.indexOf('var Session=class'), patched.indexOf('function scheduleFrame('));
-  const events = log(51);
   const Session = runInNewContext(code + ';Session', { window: { isWorkPaiGlobalRouter: () => true },
-    fetch: async (_, request) => ({ ok: true, json: () => historyPage([{ length: events.length }],
-      JSON.parse(request.body).before, () => events) }), console, SessionLogOffset: value => value });
+    fetch, console, SessionLogOffset: value => value });
+  const initial = Array.from({ length: 6 }, (_, seq) => ({
+    type: 'event', event: { seq, type: 'session/title', data: { title: 'Marina' } },
+  }));
   const entries = [];
   const session = Object.assign(Object.create(Session.prototype), { sessionId: globalRouterId,
     events: {}, openState: 'open', openGeneration: 0, historyLoadStatus: 'idle', olderRequest: null,
-    pendingHistory: null, notifier: { markDirty() {} }, assistantStream: { replace: items => items },
-    eventSource: { replace() {}, prepend(items) { entries.unshift(...items); }, append(item) { entries.push(item); } },
+    pendingHistory: null, blankBit: true, projections: { values: () => ({}) },
+    notifier: { markDirty() {} }, assistantStream: { replace: items => items },
+    eventSource: { replace(items) { entries.splice(0, entries.length, ...items); },
+      prepend(items) { entries.unshift(...items); }, append(item) { entries.push(item); } },
     submissionSettlements: new Map() });
-  session.installWindow([], false);
+  session.installWindow(initial, false);
   await new Promise(resolve => setImmediate(resolve));
+  session.handleBlank(true);
+  return { session, entries, initial };
+}
+
+test('the installed DSH controller accepts archived pages then continues receiving live messages', async () => {
+  const events = log(51);
+  const { session, entries, initial } = await installMarinaHistory(async (_, request) => ({
+    ok: true, json: () => historyPage([{ sessionId: 'old' }], JSON.parse(request.body).before, () => events),
+  }));
   assert.equal(session.blankBit, false);
-  assert.equal(entries.length, 100);
+  assert.equal(entries.length, 100 + initial.length);
   await session.loadOlder({ deferConsumption: true });
   assert.equal(session.consumeOlder(), true);
   await session.loadOlder();
   assert.equal(session.hasMore, false);
-  assert.equal(entries.length, events.length);
-  session.appendLive({ type: 'event', event: { seq: 0, type: 'turn/start', data: { turn: 1 } } });
-  assert.equal(entries.at(-1).event.seq, 0);
+  assert.equal(entries.length, events.length + initial.length);
+  session.appendLive({ type: 'event', event: { seq: initial.length, type: 'turn/start', data: { turn: 1 } } });
+  entries.forEach(({ event }, index) => assert.equal(event.seq, index - events.length));
+});
+
+test('an empty live segment exposes native retry until the first archive page resolves', async () => {
+  for (const events of [log(3), []]) {
+    let attempts = 0;
+    const { session, entries, initial } = await installMarinaHistory(async () => ({
+      ok: ++attempts > 1, json: () => historyPage([{ sessionId: 'old' }], 0, () => events),
+    }));
+    const failed = session.buildSnapshot();
+    assert.equal(failed.historyLoadStatus, 'error');
+    assert.equal(failed.hasMore, true);
+    assert.equal(failed.blank, false);
+    await session.loadOlder();
+    session.handleBlank(true);
+    const restored = session.buildSnapshot();
+    assert.equal(restored.historyLoadStatus, 'idle');
+    assert.equal(restored.hasMore, false);
+    assert.equal(restored.blank, events.length === 0);
+    assert.equal(entries.length, events.length + initial.length);
+  }
 });
 
 async function recallFixture(t) {
@@ -232,7 +436,7 @@ async function recallFixture(t) {
     router = await createGlobalRouter(ctx, directory, undefined, memory);
     created({ agent: { id: session.id, session, ctx: {
       systemPrompt: { section() {}, getSectionOrder() {}, suppressRuntimeContext() {}, context() {}, getContextOrder() {} },
-      tools: { register: tool => tools.set(tool.name, tool), restrict() {}, setExecutor() {} },
+      tools: { register: tool => tools.set(tool.name, tool), restrict() {}, setRoot() {} },
     } } });
   }
   t.after(async () => {
@@ -243,6 +447,13 @@ async function recallFixture(t) {
   await restart();
   const run = (name, input, signal = new AbortController().signal) => tools.get(name).execute(input, { signal });
   return { logs, live, state, restart, memory, directory, run,
+    async page() {
+      const path = '/api/global-router/history';
+      const response = await router.handle(new Request('http://localhost' + path, { method: 'POST',
+        body: JSON.stringify({ sessionId: state.sessionId, before: 0 }) }), path);
+      assert.equal(response.status, 200);
+      return response.json();
+    },
     search: (input, signal) => run('search_global_chat', input, signal),
     read: input => run('read_global_memory_source', input) };
 }
@@ -267,6 +478,38 @@ test('Marina reads only cited originals, pages long text and checks deletion and
   assert.equal((await read({ id })).status, 'unavailable');
   assert.equal((await search({ query: '海獭' })).messages.length, 1);
   assert.equal(run('search_global_memory', { query: '海獭' }).summaries.length, 0);
+});
+
+test('a restored isolated segment is visible to the desktop but never expands model recall', async t => {
+  const { state, page, search, read, restart, run } = await recallFixture(t);
+  delete state.history[1].length;
+  const [{ id }] = run('search_global_memory', { query: '海獭' }).summaries;
+  await restart();
+  const { entries } = await page();
+  assert.ok(entries.some(({ event }) => event.type === 'assistant/message' && event.data.message.content[0].text === 'answer 1000'));
+  assert.equal(state.history[1].length, undefined);
+  assert.deepEqual((await search({ query: '海獭' })).messages, []);
+  assert.equal((await read({ id })).status, 'unavailable');
+});
+
+test('a mixed memory resolves each original event in its own segment and checks all sources before paging', async t => {
+  const { logs, live, state, read, directory, run } = await recallFixture(t);
+  logs.get('middle')[3].data.message.content[0].text = 'middle reply';
+  live[3].data.message.content[0].text = 'live reply';
+  const store = openGlobalMemoryStore(directory, searchTokens);
+  try {
+    store.initialize('middle', 0);
+    store.initialize(globalRouterId, 0);
+    store.save(globalRouterId, 4, { title: '跨段', summary: '跨段', tags: [], startedAt: 1, endedAt: 3,
+      organizedAt: 10, turnCount: 3, sources: ['old', 'middle', globalRouterId].map((sessionId, seq) =>
+        ({ sessionId, originalSeq: 3, seq, time: 3, role: 'assistant' })) });
+  } finally { store.close(); }
+  const [{ id }] = run('search_global_memory', { query: '跨段' }).summaries;
+  const page = await read({ id });
+  assert.deepEqual(page.messages.map(message => message.text), ['answer 1', 'middle reply', 'live reply']);
+  assert.deepEqual(page.messages.map(message => message.seq), [0, 1, 2]);
+  delete state.history[1].length;
+  assert.equal((await read({ id, cursor: { index: 2, offset: 0 } })).status, 'unavailable');
 });
 
 test('a memory in the live segment reads its exact message until the timeline is cleared', async t => {

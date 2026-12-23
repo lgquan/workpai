@@ -23,6 +23,8 @@
     npm run build
     node --test plugins/global-router/global-router.test.mjs "plugins/ui/*.test.mjs"
 
-涉及实时语音时可运行 npm run test:voice。Windows x64 本地试装入口为 `npm run package:win`。离线构建生成 EXE、应用更新包和本地构建记录。配置外部 Ed25519 公私钥路径 `WORKPAI_UPDATE_PUBLIC_KEY`、`WORKPAI_UPDATE_PRIVATE_KEY` 后，`npm run release:win` 在本地生成 `workpai-win-x64.json`。安装向导使用系统 .NET Framework 4.x 的 `csc.exe` 和 WPF，制作安装包前请阅读[第三方软件声明](THIRD_PARTY_NOTICES.md)。真实模型、麦克风和微信联调需要相应的服务或设备，请注明使用了哪些条件。
+涉及实时语音时可运行 `npm run test:voice`。在已解锁的独立 Windows x64 测试桌面上，完成构建后可运行 `node scripts/worker-window-desktop.mjs`。脚本启动隔离的应用和测试窗口，通过本机模拟模型验证审批、截图、重启和关闭试用开关后的回退。运行期间请避免操作其他窗口。
+
+Windows x64 本地试装入口为 `npm run package:win`。离线构建生成安装器、应用更新包、完整运行包和本地构建记录。要验证更新签名，打包前用 `WORKPAI_UPDATE_PUBLIC_KEY` 指定自己的测试公钥路径，再用 `WORKPAI_UPDATE_PRIVATE_KEY` 指定配对私钥路径，运行 `npm run release:win` 在本地生成 `workpai-win-x64.json`。私钥应保存在仓库以外。安装向导使用系统 .NET Framework 4.x 的 `csc.exe` 和 WPF，制作安装包前请阅读[第三方软件声明](THIRD_PARTY_NOTICES.md)。真实模型、麦克风和微信联调需要相应的服务或设备，请注明使用了哪些条件。
 
 公开报告请移除私人对话、项目目录、密钥和个人资料。涉及隐私的问题请参阅[私下反馈方式](SECURITY.md)。

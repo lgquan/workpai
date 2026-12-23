@@ -12,7 +12,7 @@ export const windowsDiagnosisSkill = 'diagnose-windows-sandbox-acl';
 export const officeFormatSkills = ['office-docx', 'office-pptx', 'office-xlsx'];
 export const windowsDiagnosisApproval = 'WindowsSandboxDiagnosis';
 export const aclRepairTimeoutMs = 120_000;
-export const isOfficeSkill = name => name === 'office' || officeFormatSkills.includes(name);
+export const isOfficeSkill = skill => skill.provider === 'dsh-office' && skill.name === 'office';
 const runFile = promisify(execFile);
 
 export function slashSkillNames(text) {
@@ -21,21 +21,30 @@ export function slashSkillNames(text) {
 
 export async function readNativeSkill(ctx, agent, cwd, name, signal, { model = false } = {}) {
   const registry = (agent && ctx.get('agentPresets')?.serviceFor(agent, 'skills')) ?? ctx.get('skills');
-  const skill = await registry?.get(name, { cwd, scope: agent, signal });
+  const options = { cwd, scope: agent, signal };
+  let skill = await registry?.get(name, options);
+  // DSH now ships one Office skill. An exact match from another provider still wins.
+  if (!skill && officeFormatSkills.includes(name)) {
+    skill = await registry?.get('office', options);
+    if (skill?.provider !== 'dsh-office') return undefined;
+  }
   if (!skill || (model ? !skill.invocation.modelInvocable : !isUserInvocable(skill))) return undefined;
   if (Buffer.byteLength(skill.content) > maxSkillBytes) throw new Error(`技能 ${name} 超过加载上限。`);
   return skill;
 }
 
 export function nativeSkillInstructions(skill, python) {
-  if (!isOfficeSkill(skill.name)) return renderSkillContent(skill);
+  if (!isOfficeSkill(skill)) return renderSkillContent(skill);
+  // The upstream preamble assumes DSH's tool activation and bundled Python.
+  const content = skill.content.split('\n## Python environment\n')[0]
+    .replace(/^`document_render`[^\n]*\n/mu, '')
+    .replace(/\bdocument_(render|convert|recalculate)\b/gu, 'office_$1');
   const guidance = [
-    'WorkPai 适配说明。Office 预览、转换、公式重算用当前工具列表中同名后缀的工具。它们按会话权限与模型能力提供。',
-    skill.name === 'office' && '按需用 load_office_skill 读取对应的 office-docx、office-pptx 或 office-xlsx。',
-    python && `应用配置的 Python 解释器为 ${JSON.stringify(python)}。除非用户或项目指定了其他环境，使用此解释器执行工作区里的 Office 脚本。`,
-    '使用工作区内的脚本和输出路径。若 Python 或所需库缺失，说明缺少的依赖。按当前权限执行，使用 present 交付已完成的文件。',
-  ].filter(Boolean).join('\n');
-  return renderSkillContent({ ...skill, content: `${skill.content}\n\n${guidance}` });
+    'Office 预览、转换和公式重算分别使用 office_render、office_convert 和 office_recalculate，以本轮实际提供的工具为准。',
+    python ? `除非用户或项目另有指定，使用应用配置的 Python 解释器 ${JSON.stringify(python)}。` : '使用项目或用户已有的 Python 环境。',
+    '执行前检查所需的 Python 库。缺少依赖时告知用户。使用工作区内的脚本和输出路径，按当前权限执行，使用 present 交付已完成的文件。',
+  ].join('\n');
+  return renderSkillContent({ ...skill, content: `${content.trim()}\n\n${guidance}` });
 }
 
 export function resolveOfficePython(source) {

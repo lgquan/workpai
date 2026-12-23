@@ -4,7 +4,7 @@ WorkPai 的自有代码使用 [MIT 许可证](./LICENSE)。以下组件按各自
 
 ## DeepSeek Harness
 
-WorkPai 使用 DeepSeek Harness `0.2.2-rc.5` 的 npm 发布包，包括运行时、SDK 与官方客户端。桌面端加载官方客户端的构建资源，并对部分模块进行适配。感谢 DeepSeek Harness 团队和开源社区。下方为已安装发布包随附的许可原文。 [上游仓库](https://github.com/deepseek-ai/deepseek-harness) · [上游第三方声明](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/THIRD_PARTY_NOTICES.md)
+WorkPai 使用 DeepSeek Harness `0.3.0-rc.4` 的 npm 发布包，包括运行时、SDK 与官方客户端。桌面端加载官方客户端的构建资源，并对部分模块进行适配。感谢 DeepSeek Harness 团队和开源社区。下方为已安装发布包随附的许可原文。 [上游仓库](https://github.com/deepseek-ai/deepseek-harness) · [上游第三方声明](https://github.com/deepseek-ai/deepseek-harness/blob/22a53e17f6b4c38096bfa655da76c46f2f9887b3/THIRD_PARTY_NOTICES.md)
 
 WorkPai 的右侧栏浏览器复用官方客户端，桌面网页隔离及页面挂载参考上游 MIT 实现。 [上游桌面浏览器宿主](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/apps/desktop/src/browser-guests.ts)
 

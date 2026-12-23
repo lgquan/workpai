@@ -8,9 +8,41 @@ import { globalMessage } from '../memory/global/sources.mjs';
 const turnLimit = 1000;
 const eventLimit = 12000;
 const byteLimit = 32 * 1024 * 1024;
+const day = 24 * 60 * 60 * 1000;
+
+function requestInput(data) {
+  const usage = data.usage ?? data.stream?.findLast(item => item.chunk?.type === 'usage')?.chunk.usage;
+  if (!usage) return 0;
+  // DSH reports three disjoint input counters. totalTokens also includes output.
+  const counts = [usage.inputTokens, usage.cacheReadTokens ?? 0, usage.cacheWriteTokens ?? 0];
+  if (!counts.every(value => Number.isSafeInteger(value) && value >= 0)) return 0;
+  const input = counts.reduce((sum, value) => sum + value, 0);
+  return Number.isSafeInteger(input) ? input : 0;
+}
+
+// Read only as far back as the last settled step. A compaction or a
+// newer step without usage invalidates the previous request's context size.
+export function idleBoundaryEligible(events, now) {
+  if (!Number.isSafeInteger(now)) return false;
+  let end;
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    const { type, data, time } = event;
+    if (type === 'turn/end') {
+      if (end || data.reason.kind !== 'completed' || !Number.isSafeInteger(time) || time <= 0 || now - time < day) return false;
+      end = event;
+    }
+    if (type === 'turn/start' || type === 'step/start' || type === 'assistant/attempt' || type.startsWith('compaction/')) return false;
+    if (type !== 'assistant/message') continue;
+    if (!end || data.interrupted || data.turn !== end.data.turn) return false;
+    const threshold = now - end.time >= 3 * day ? 16_000 : 32_000;
+    return requestInput(data) > threshold;
+  }
+  return false;
+}
 
 // Use a completed turn as the only legal cut. A queued prompt can outlive turn/end.
-export function segmentBoundary(events) {
+export function segmentBoundary(events, now) {
   let turns = 0;
   let pending = 0;
   let completed = false;
@@ -36,7 +68,8 @@ export function segmentBoundary(events) {
     }
   }
   if (!completed || pending || compacting) return;
-  if (turns < turnLimit && events.length < eventLimit) {
+  const idle = idleBoundaryEligible(events, now);
+  if (!idle && turns < turnLimit && events.length < eventLimit) {
     let bytes = 0;
     for (const event of events) {
       bytes += Buffer.byteLength(JSON.stringify(event));
@@ -44,24 +77,44 @@ export function segmentBoundary(events) {
     }
     if (bytes < byteLimit) return;
   }
-  return { model: selected ?? lastUsed, context: recentContext(events) };
+  return { model: selected ?? lastUsed, context: recentContext(events, idle), idle };
 }
 
-function recentContext(events) {
+// Bound the serialized excerpt without splitting Unicode characters. A byte
+// budget keeps both CJK prose and escape-heavy code small across tokenizers.
+function excerpt(text, bytes) {
+  const chars = Array.from(text.slice(-bytes - 1));
+  let start = chars.length;
+  while (start > 0) {
+    bytes -= Buffer.byteLength(JSON.stringify(chars[start - 1])) - 2;
+    if (bytes < 0) break;
+    start--;
+  }
+  return chars.slice(start).join('');
+}
+
+function recentContext(events, idle) {
   const summary = events.findLast(event => event.type === 'compaction/summary');
+  const summaryText = messageText(summary?.data.summary);
   const messages = [];
-  let remaining = 12000;
+  let remaining = idle ? 8192 : 12000;
   let turns = 0;
   for (let index = events.length - 1; index >= 0 && turns < 8 && remaining > 0; index--) {
     const event = events[index];
     if (event.type === 'turn/start') turns++;
     const message = globalMessage(event);
     if (!message) continue;
-    const text = message.text.slice(-Math.min(remaining, 4000));
-    messages.unshift({ role: message.role, text });
-    remaining -= text.length;
+    const { role } = message;
+    if (idle) {
+      remaining -= Buffer.byteLength(JSON.stringify({ role, text: '' })) + 1;
+      if (remaining <= 0) break;
+    }
+    const text = idle ? excerpt(message.text, Math.min(remaining, 3072)) : message.text.slice(-Math.min(remaining, 4000));
+    if (!text) break;
+    remaining -= idle ? Buffer.byteLength(JSON.stringify(text)) - 2 : text.length;
+    messages.unshift({ role, text });
   }
-  return JSON.stringify({ summary: messageText(summary?.data.summary).slice(-4000), messages });
+  return JSON.stringify({ summary: idle ? excerpt(summaryText, 2048) : summaryText.slice(-4000), messages });
 }
 
 export async function readLog(persistence, id, signal) {
@@ -120,18 +173,37 @@ export function historyIndex(directory, persistence, current) {
 
   async function block(row, end, signal) {
     signal?.throwIfAborted();
-    const start = Math.floor((end - 1) / 256) * 256;
-    const stored = database().prepare('SELECT data FROM blocks WHERE session = ? AND start = ?').get(row.sessionId, start);
+    // A legacy segment has no known length. Its final block gives us the
+    // presentation offset without reopening the original log on each page.
+    const start = end === undefined ? undefined : Math.floor((end - 1) / 256) * 256;
+    const stored = start === undefined
+      ? database().prepare('SELECT start, data FROM blocks WHERE session = ? ORDER BY start DESC LIMIT 1').get(row.sessionId)
+      : database().prepare('SELECT start, data FROM blocks WHERE session = ? AND start = ?').get(row.sessionId, start);
     if (stored) {
       try {
         const events = JSON.parse(zstdDecompressSync(stored.data));
-        if (events[0].seq === start && events.at(-1).seq === Math.min(start + 256, row.length) - 1) return events;
+        if (events[0].seq === stored.start && events.at(-1).seq === stored.start + events.length - 1
+            && (start === undefined || events.at(-1).seq === Math.min(start + 256, row.length) - 1)) return events;
       } catch { /* Regenerate an unreadable block from the native log. */ }
     }
     const events = await readLog(persistence, row.sessionId, signal);
-    if (events.length !== row.length || !current(row.sessionId)) throw new Error('Marina archive changed');
+    signal?.throwIfAborted();
+    if (!current(row.sessionId) || (start !== undefined && events.length !== row.length)) throw new Error('Marina archive changed');
+    if (start === undefined && !events.some(isMessage)) return [];
     save(row.sessionId, events);
-    return events.slice(start, start + 256);
+    const first = start ?? Math.floor((events.length - 1) / 256) * 256;
+    return events.slice(first, first + 256);
+  }
+
+  function page(history, before, signal) {
+    return historyPage(history, before, async (row, end) => {
+      try {
+        return await block(row, end, signal);
+      } catch (error) {
+        if (error.name === 'SessionPersistenceNotFoundError' || error.code === 'ENOENT') return [];
+        throw error;
+      }
+    });
   }
 
   // Build on first search, including segments written before chat search existed.
@@ -186,7 +258,7 @@ export function historyIndex(directory, persistence, current) {
   }
 
   return {
-    block, save, search,
+    block, save, search, page,
     clear() {
       transaction(connection => connection.exec(`
         DELETE FROM blocks;
@@ -198,6 +270,10 @@ export function historyIndex(directory, persistence, current) {
   };
 }
 
+function isMessage(event) {
+  return event.type === 'user/message' || event.type === 'assistant/message';
+}
+
 // Each segment retains its native event numbers on disk. Only the presentation
 // copy uses negative positions, leaving the live stream and memory citations intact.
 // DSH requires nonnegative turn identities and sorts turns by their first event.
@@ -205,20 +281,28 @@ export async function historyPage(history, before, load) {
   let offset = 0;
   const entries = [];
   let messages = 0;
-  for (const [segment, row] of history.entries()) {
-    if (!row.length) break; // Older access scopes are isolated from this chat.
+  for (const [segment, source] of history.entries()) {
+    // A missing length is a model access boundary. Recover the display offset
+    // lazily from the retired log's tail without changing that boundary.
+    let block;
+    let row = source;
+    if (!source.length) {
+      block = await load(source);
+      if (!block.length) continue;
+      row = { ...source, length: block.at(-1).seq + 1 };
+    }
     offset += row.length;
     const end = Math.min(row.length, before + offset);
     if (end <= 0) continue;
-    let block;
     for (let index = end - 1; index >= 0; index--) {
       if (!block || index < block[0].seq) block = await load(row, index + 1);
+      if (!block.length) break;
       const event = block[index - block[0].seq];
       if (event.type === 'turn/start' && messages >= 50 && entries.length) {
         entries.push(displayEntry(event, offset));
-        return { entries: entries.reverse(), hasMore: index > 0 || history[segment + 1]?.length > 0 };
+        return { entries: entries.reverse(), hasMore: index > 0 || segment + 1 < history.length };
       }
-      if (event.type === 'user/message' || event.type === 'assistant/message') messages++;
+      if (isMessage(event)) messages++;
       entries.push(displayEntry(event, offset));
     }
   }

@@ -5,7 +5,9 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { Script, runInNewContext } from 'node:vm';
-import { Session, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
+import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
+import { Session } from '@deepseek-ai/dsh-session-store';
+import { createTestSession, testDataService } from '../test/session-fixture.mjs';
 import { SESSION_LOG_FILENAME } from '@deepseek-ai/dsh-session-log-export';
 import { strFromU8, unzipSync } from 'fflate';
 import { workerContextEvent, workerContextProjection } from './context-usage.mjs';
@@ -24,17 +26,27 @@ test('worker composer adapts both modules in the pinned DSH combined bundle', as
   const modules = ['@deepseek-ai/dsh-client-ui-conversation', '@deepseek-ai/dsh-api-session-controller'];
   const source = (await Promise.all(modules.map(name => readFile(require.resolve(`${name}/client`), 'utf8')))).join('\n');
   const adapt = workerComposerAdapter(`/plugins/??${modules.map(name => `${name}/client.js`).join(',')}`);
-  const patched = adapt(source);
-  assert.equal((patched.match(/startsWith\("workpai-worker-"\)/gu) ?? []).length, 6);
+  const adjacent = 'window.__ModuleLoader__.load({id:`unrelated`,factory(){const composerSeat=1;return module.exports}})';
+  const patched = adapt(source + adjacent);
+  assert.ok(patched.endsWith(source.slice(source.lastIndexOf('return module.exports}')) + adjacent));
+  assert.ok(patched.includes('const workerComposer = typeof sessionId===`string`&&(sessionId.startsWith("workpai-worker-")||sessionId.startsWith("workpai-claude-"))'));
+  assert.ok(patched.includes('const imagesOnly = continuable && !workerComposer;'));
+  assert.ok(patched.includes('accept:imagesOnly?IMAGE_MEDIA_TYPES.join'));
+  assert.ok(patched.includes('inert:archivedChat,"aria-disabled":archivedChat||undefined'));
+  assert.ok(patched.includes("resumeFrom: this.projections.faceOf('workPaiProjectResume').getSnapshot()"));
   assert.ok(patched.includes('const steeringAvailable=subagent===null||subagent.address.mode===`continuable`;'));
   assert.ok(!patched.includes('disableSteer'));
   assert.match(patched, /onWorkspaceKeyDown,hint,showPlaceholder:!workerComposer/u);
   assert.match(patched, /"data-composer-empty":empty&&!claimActive/u);
   assert.match(patched, /worker \? 'workPaiWorkerContext' : 'contextPressure'/u);
-  assert.match(patched, /sessionId!==void 0&&!\(typeof sessionId===`string`&&sessionId\.startsWith\("session-workpai-global-router"\)\)\?renderSlot/u);
-  assert.match(patched, /activity\|\|\(typeof sessionId===`string`&&sessionId\.startsWith\("session-workpai-global-router"\)\)\?null:\(0,react_jsx_runtime\.jsx\)\(ContextMeter/u);
+  assert.ok(patched.includes('const marinaComposer = typeof sessionId===`string`&&sessionId.startsWith("session-workpai-global-router")'));
+  assert.ok(patched.includes('sessionId!==void 0&&!marinaComposer?renderSlot'));
+  assert.ok(patched.includes('activity||marinaComposer?null:(0,react_jsx_runtime.jsx)(ContextMeter,{useProjection,t,Portal,worker:workerComposer})'));
   assert.doesNotThrow(() => new Script(patched));
-  assert.throws(() => adapt('unrecognized DSH bundle'), /did not match/u);
+  assert.throws(() => adapt('unrecognized DSH bundle'), /Expected one DSH client module/u);
+  assert.throws(() => adapt(source + source), /Expected one DSH client module/u);
+  assert.throws(() => adapt(source.replace('const composerSeat=', 'const moved=') + adjacent), /matched 0/u);
+  assert.throws(() => adapt(source.replace('const composerSeat=', 'const composerSeat=1;const composerSeat=')), /matched 2/u);
 });
 
 test('the project add menu reuses native sources and hides add-only resources from slash search', async () => {
@@ -64,6 +76,53 @@ test('the project add menu reuses native sources and hides add-only resources fr
   controller.toggleSource('command', hit, ['skill', 'workpai-connector', 'workpai-knowledge']);
   assert.deepEqual(opened, sources.slice(0, 4));
   assert.deepEqual(controller.typed(hit), [sources[0], sources[1], sources[4]]);
+  const first = patched.match(/function firstHighlight\(groups\).*?(?=function validHighlight)/u)?.[0];
+  assert.ok(first);
+  const firstHighlight = runInNewContext(`(${first})`);
+  const skill = { source: 'skill', status: 'ready', items: [{ disabled: true }, { name: 'active' }] };
+  assert.equal(firstHighlight([{ source: 'command', status: 'pending', items: [] }, skill]), null);
+  assert.equal(firstHighlight([skill]).index, 1);
+});
+
+test('project skills keep native commands and add searchable installed skills and supported Office formats', async () => {
+  const require = createRequire(import.meta.url);
+  const bundle = '@deepseek-ai/dsh-client-ui-skill/client';
+  const patched = workerComposerAdapter(`${bundle}.js`)(await readFile(require.resolve(bundle), 'utf8'));
+  let plugin;
+  const loader = { load({ factory }) { plugin = factory(name => name.startsWith('react') ? require(name) : {}); } };
+  const market = [
+    { installed: true, enabled: true, id: 'my-skill', name: '翻译助手' },
+    { installed: true, enabled: false, id: 'disabled', name: '禁用技能' },
+    { installed: false, id: 'available', name: '未安装' },
+  ];
+  runInNewContext(patched, {
+    window: { __ModuleLoader__: loader }, document: { documentElement: { lang: 'zh' } }, AbortController,
+    fetch: async () => Response.json({ skills: market }),
+  });
+  let source;
+  const office = [{ name: 'office', modelInvocable: true }, { name: 'office-pptx', description: 'Custom', modelInvocable: true }];
+  const binding = { session: { getSnapshot: () => ({ openState: 'open' }) } };
+  plugin.apply({
+    locale: { register() {}, bind: () => key => key },
+    on() {}, effect: callback => callback(), uiConversation: { userText: { register() {} } }, slots: { inject() {} },
+    sessions: { subagentAddress() {}, binding: () => binding, using: (_id, _opts, call) => call({ binding }) },
+    remote: {
+      $on() {},
+      skills: { list: async ({ sessionId }) => ({ ok: true, value: { skills: sessionId.endsWith('-empty') ? [] : office } }) },
+    },
+    get: () => ({ registerSource(entry) { source = entry; return () => {}; } }),
+  });
+  const candidates = (sessionId, query = '') => source.candidates({ sessionId }, { query, signal: new AbortController().signal });
+  const rows = await candidates('workpai-claude-test');
+  assert.deepEqual(Array.from(rows, row => row.name).sort(),
+    ['disabled', 'my-skill', 'office', 'office-docx', 'office-pptx', 'office-xlsx']);
+  assert.equal(rows.find(row => row.name === 'office-pptx').description, 'Custom');
+  assert.equal(source.onPick({ candidate: rows.find(row => row.name === 'office-docx') }).text, '/office-docx ');
+  assert.equal(rows.find(row => row.name === 'disabled').disabled, true);
+  const [candidate] = await candidates('workpai-claude-test', '翻译');
+  assert.equal(source.onPick({ candidate }).insert.ref, 'my-skill');
+  assert.deepEqual(Array.from(await candidates('workpai-claude-empty'), row => row.name).sort(), ['disabled', 'my-skill']);
+  assert.deepEqual(Array.from(await candidates('session-other'), row => row.name).sort(), ['office', 'office-pptx']);
 });
 
 test('DSH keeps Worker clarification results in the process without suppressing native answer bubbles', async () => {
@@ -142,7 +201,7 @@ test('project chat opening failures use session wording and preserve specific er
 });
 
 function sidebarFixture(organizerModel) {
-  const parent = Session.create(scope.conversationId, [], {
+  const parent = createTestSession(scope.conversationId, [], {
     version: SESSION_FORMAT_VERSION, id: scope.conversationId, createdAt: 0, isSeeded: false, cwd: scope.cwd,
   });
   const entries = [];
@@ -165,9 +224,10 @@ function sidebarFixture(organizerModel) {
         };
       },
     },
+    sessionData: testDataService,
     sessions: {
       get: id => id === parent.id ? parent : undefined,
-      prepare: (id, { meta }) => Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false, ...meta }),
+      prepare: (data, options) => Session.fromData(data, options),
       enter: () => () => {}, announce() {}, flush: async () => true,
     },
     workspaceRegistry: { archivedSessionIds: [] },
@@ -315,7 +375,7 @@ test('a delayed title respects manual renames, archive, and cancellation', async
 });
 
 test('restored project task cards include the sequence of their original turn end', async () => {
-  const parent = Session.create(scope.conversationId, [], {
+  const parent = createTestSession(scope.conversationId, [], {
     version: SESSION_FORMAT_VERSION, id: scope.conversationId, createdAt: 0, isSeeded: false, cwd: scope.cwd,
   });
   const entries = [
@@ -324,10 +384,11 @@ test('restored project task cards include the sequence of their original turn en
   ];
   const sessions = new Map();
   const ctx = {
+    sessionData: testDataService,
     sessions: {
-      prepare(id, { meta }) {
-        const session = Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false, ...meta });
-        sessions.set(id, session);
+      prepare(data, options) {
+        const session = Session.fromData(data, options);
+        sessions.set(data.header.id, session);
         return session;
       },
       enter: () => () => {}, announce() {}, flush: async () => true,
@@ -370,8 +431,9 @@ test('restored project task cards include the sequence of their original turn en
 
 test('project log download exports only the requested Claude conversation projection', async () => {
   const ctx = {
+    sessionData: testDataService,
     sessions: {
-      prepare: (id, { meta }) => Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false, ...meta }),
+      prepare: (data, options) => Session.fromData(data, options),
       enter: () => () => {}, announce() {},
     },
     sessionController: { resolveAgent: async () => ({}) },
@@ -435,8 +497,9 @@ test('project composer admits session-scoped image receipts and keeps them avail
   const ctx = {
     workspaceRegistry: { archivedSessionIds },
     commands: { list: () => [{ name: 'compact', description: 'Compact conversation history' }] },
+    sessionData: testDataService,
     sessions: {
-      prepare: (id, { meta }) => Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false, ...meta }),
+      prepare: (data, options) => Session.fromData(data, options),
       enter: () => () => {}, announce() {},
     },
     agents: { enter(agent) { agents.set(agent.id, agent); return () => agents.delete(agent.id); } },
@@ -547,9 +610,10 @@ test('the project composer projects an interrupted task and routes only identifi
   let resumeTaskId = taskId;
   const submitted = [];
   const workers = createNativeWorkerConversations({
+    sessionData: testDataService,
     sessions: {
-      prepare(id, { meta }) {
-        session = Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false, ...meta });
+      prepare(data, options) {
+        session = Session.fromData(data, options);
         return session;
       },
       enter: () => () => {}, announce() {},
@@ -590,8 +654,9 @@ test('the native worker shell routes only its own child IDs to Claude and valida
   const file = { attachmentId: 'b'.repeat(64), name: 'notes.txt', bytes: 7 };
   let contextUsage = contextSample;
   const ctx = {
+    sessionData: testDataService,
     sessions: {
-      prepare: (id, { meta }) => Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false, ...meta }),
+      prepare: (data, options) => Session.fromData(data, options),
       enter(session) { native.set(session.id, session); return () => native.delete(session.id); },
       announce() {},
     },

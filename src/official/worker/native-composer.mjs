@@ -1,3 +1,5 @@
+import { adaptClientModule, replaceClientAnchors } from '../client-module.mjs';
+
 export const workerSessionPrefix = 'workpai-worker-';
 export const projectClaudeSessionPrefix = 'workpai-claude-';
 
@@ -15,9 +17,9 @@ const adaptations = {
     // The projected Claude conversation and its registered sidebar owner have different IDs.
     ['const composerSeat=',
       'const archivedChat=workspaces.archivedSessionIds.includes(props.projectSessionId??sessionId);const composerSeat='],
-    ['"data-composer-seat":``,', '"data-composer-seat":``,inert:archivedChat?``:undefined,"aria-disabled":archivedChat||undefined,'],
-    ['variant===`composer`&&input!==void 0&&sessionId!==void 0?renderSlot(`conversation.composer.dock`,{}):null,activity?null:(0,react_jsx_runtime.jsx)(ContextMeter,{useProjection,t})',
-      `variant===\`composer\`&&input!==void 0&&sessionId!==void 0&&!(${isMarina('sessionId')})?renderSlot(\`conversation.composer.dock\`,{}):null,activity||(${isMarina('sessionId')})?null:(0,react_jsx_runtime.jsx)(ContextMeter,{useProjection,t})`],
+    ['"data-composer-seat":``,', '"data-composer-seat":``,inert:archivedChat,"aria-disabled":archivedChat||undefined,'],
+    ['variant===`composer`&&input!==void 0&&sessionId!==void 0?renderSlot(`conversation.composer.dock`,{}):null,activity?null:(0,react_jsx_runtime.jsx)(ContextMeter,{useProjection,t,Portal})',
+      'variant===`composer`&&input!==void 0&&sessionId!==void 0&&!marinaComposer?renderSlot(`conversation.composer.dock`,{}):null,activity||marinaComposer?null:(0,react_jsx_runtime.jsx)(ContextMeter,{useProjection,t,Portal,worker:workerComposer})'],
     ['const onToggleCommandMenu=()=>{', 'const onToggleCommandMenu=event=>{'],
     ['toggleCommandMenu?.(keyboard.caretSpan())', 'toggleCommandMenu?.(keyboard.caretSpan(),event.currentTarget)'],
     ['void 0:selection=>{shell.dismissPopup();const snapshot=shell.snapshot;',
@@ -51,23 +53,29 @@ const adaptations = {
       `const retryableFailure=useProjection(sessionId?.startsWith(${JSON.stringify(projectClaudeSessionPrefix)}) ? 'workPaiProjectResume' : 'conversationContinuation')`],
     ['binding.session.projections.faceOf(`conversationContinuation`).getSnapshot()!==failureSeq',
       `binding.session.projections.faceOf(id.startsWith(${JSON.stringify(projectClaudeSessionPrefix)}) ? 'workPaiProjectResume' : 'conversationContinuation').getSnapshot()!==failureSeq`],
-    ['const primaryStops=running&&subagent===null&&!sending&&(empty||blocked!==void 0);',
-      'const primaryStops=running&&(singleSubmitAction||subagent===null&&!sending&&(empty||blocked!==void 0));'],
-    ['const interruptible=running&&(continuable||sending&&subagent===null);',
-      'const interruptible=running&&!singleSubmitAction&&(continuable||sending&&subagent===null);'],
-    ['if(continuable&&files.some', `if(continuable&&!(${isWorker('sessionId')})&&files.some`],
-    ['disabled:!canAcceptDrop||subagent!==null,hidden:true,onChange:onPickFiles',
-      `disabled:!canAcceptDrop||subagent!==null&&!(${isWorker('sessionId')}),hidden:true,onChange:onPickFiles`],
+    ['const primaryStops=running&&steeringAvailable&&!sending&&(empty||blocked!==void 0);',
+      'const primaryStops=running&&(singleSubmitAction||steeringAvailable&&!sending&&(empty||blocked!==void 0));'],
+    ['const interruptible=running&&steeringAvailable&&sending;',
+      'const interruptible=running&&!singleSubmitAction&&steeringAvailable&&sending;'],
+    // The WorkPai file channel accepts non-image files on continuable Worker views too.
+    ['const continuable=subagent?.address.mode===`continuable`;',
+      `const continuable=subagent?.address.mode===\`continuable\`;
+       const workerComposer = ${isWorker('sessionId')};
+       const marinaComposer = ${isMarina('sessionId')};
+       const imagesOnly = continuable && !workerComposer;`],
+    ['if(continuable&&files.some', 'if(imagesOnly&&files.some'],
+    ['[uploadDenied,locked,machineBusy,subagent,continuable,addFiles,',
+      '[uploadDenied,locked,machineBusy,subagent,continuable,imagesOnly,addFiles,'],
+    ['accept:continuable?IMAGE_MEDIA_TYPES.join', 'accept:imagesOnly?IMAGE_MEDIA_TYPES.join'],
     ['if(path===``||!directory&&isImageMediaType(file.type)){uploads.push(file);',
       `if(path===\`\`||!directory&&(isImageMediaType(file.type)||(${isWorker('sessionId')}))){uploads.push(file);`],
     ['"data-composer-card":true,onClick:workspaceTrigger',
       '"data-composer-card":true,"data-composer-empty":empty&&!claimActive,onClick:workspaceTrigger'],
-    ['const placeholderText=placeholder??',
-      `const workerComposer = ${isWorker('sessionId')}; const placeholderText=placeholder??`],
-    ['placeholderText,ariaLabel:workspaceTrigger?t(`hero.chooseWorkspace`):placeholderText,workspaceTrigger,workspacePickerOpen,onWorkspaceKeyDown,hint,showPlaceholder:draft===``&&attachments.length===0&&!claimActive',
-      'placeholderText:workerComposer?``:placeholderText,ariaLabel:workspaceTrigger?t(`hero.chooseWorkspace`):placeholderText,workspaceTrigger,workspacePickerOpen,onWorkspaceKeyDown,hint,showPlaceholder:!workerComposer&&draft===``&&attachments.length===0&&!claimActive'],
-    ['function ContextMeter({useProjection,t}){const pressure=useProjection(`contextPressure`);const breakdown=useProjection(`contextBreakdown`);',
-      `function ContextMeter({useProjection,t,worker}){
+    ['placeholderText,placeholderSessionId:editable', 'placeholderText:workerComposer?``:placeholderText,placeholderSessionId:editable'],
+    ['onWorkspaceKeyDown,hint,showPlaceholder:draft===``',
+      'onWorkspaceKeyDown,hint,showPlaceholder:!workerComposer&&draft===``'],
+    ['function ContextMeter({useProjection,t,Portal}){const pressure=useProjection(`contextPressure`);const breakdown=useProjection(`contextBreakdown`);',
+      `function ContextMeter({useProjection,t,Portal,worker}){
         const sample = useProjection(worker ? 'workPaiWorkerContext' : 'contextPressure');
         const nativeBreakdown = useProjection('contextBreakdown');
         const pressure = worker && sample ? { pressureTokens: sample.usedTokens, contextWindow: sample.contextWindow } : sample;
@@ -75,21 +83,7 @@ const adaptations = {
     ['const percent=context.percent;const reading=`${percent}%`;',
       `const percent = worker ? Math.min(100, context.usedTokens / context.contextWindow * 100) : context.percent;
        const reading = worker && percent > 0 && percent < 0.01 ? '<0.01%' : Number(percent.toFixed(2)) + '%';`],
-    ['(ContextMeter,{useProjection,t})', `(ContextMeter,{useProjection,t,worker:${isWorker('sessionId')}})`],
     ['className:ContextMeter_module_css_default.trigger,', 'className:ContextMeter_module_css_default.trigger,"data-worker-context-meter":worker ? "" : undefined,'],
-    ['function QueueDock({useSession,useProjection,updateQueue,notify,loadImage,renderFactorySlot,t})',
-      'function QueueDock({useSession,useProjection,updateQueue,notify,loadImage,renderFactorySlot,t,queuedTasks})'],
-    ['},[inbox,pendingSubmissions]);const pendingQueue=',
-      `},[inbox,pendingSubmissions]);
-       const workerRows = (0,react.useMemo)(() => queuedTasks?.map(({id, title}) => ({
-         id, readOnly: true, content: [{ type: 'text', text: title }],
-       })) ?? EMPTY_QUEUE, [queuedTasks]);
-       const pendingQueue=`],
-    ['const rowCount=queue.length+pendingQueue.length;', 'const rowCount=queue.length+pendingQueue.length+workerRows.length;'],
-    ['listVisible&&queue.map(row=>{const attachments=queueAttachments(row.content);',
-      'listVisible&&[...queue,...workerRows].map(row=>{const attachments=queueAttachments(row.content);'],
-    ['queueMutable&&(0,react_jsx_runtime.jsx)(`div`,{className:QueueDock_module_css_default.actions,',
-      'queueMutable&&!row.readOnly&&(0,react_jsx_runtime.jsx)(`div`,{className:QueueDock_module_css_default.actions,'],
   ],
   '@deepseek-ai/dsh-client-ui-input-trigger/client.js': [
     // The project popover owns focus while searching. Preserve the original
@@ -122,8 +116,9 @@ const adaptations = {
       if (!sources.some(item => item.name === source)) { this.dismiss(); return; }`],
     ['seedGroups(this.menu.getSnapshot(),[match])', 'seedGroups(this.menu.getSnapshot(),sources)'],
     ['this.refreshHeaders(hit,[match]);this.fetchCandidates(hit,[match])', 'this.refreshHeaders(hit,sources);this.fetchCandidates(hit,sources)'],
-    ['function firstHighlight(groups){for(const g of groups)if(g.status===`ready`&&g.items.length>0)return{source:g.source,index:0};return null}',
-      'function firstHighlight(groups){return positions(groups)[0]??null}'],
+    // Preserve DSH's group priority while the earlier sources are still loading.
+    ['if(g.items.length>0)return{source:g.source,index:0}',
+      'const index=g.items.findIndex(item=>!item.disabled);if(index!==-1)return{source:g.source,index}'],
     ['highlight.index<g.items.length?highlight:null', 'highlight.index<g.items.length&&!g.items[highlight.index].disabled?highlight:null'],
     ['for(let i=0;i<g.items.length;i++)out.push({source:g.source,index:i})',
       'for(let i=0;i<g.items.length;i++)if(!g.items[i].disabled)out.push({source:g.source,index:i})'],
@@ -137,7 +132,7 @@ const adaptations = {
   ],
   '@deepseek-ai/dsh-client-ui-skill/client.js': [
     // The installed Worker catalog shares the native skill section and search.
-    ['return(0,_deepseek_ai_dsh_client_ui_primitives.rankByName)(skills,query).map(skill=>({name:skill.name,description:skill.modelInvocable?skill.description:`${t(`menu.userOnly`)} · ${skill.description}`}))',
+    ['return new TextSearchIndex(skills,skill=>({fuzzy:[skill.name]})).search(query).map(skill=>({name:skill.name,description:skill.modelInvocable?skill.description:`${t(`menu.userOnly`)} · ${skill.description}`}))',
       `const rows = skills.map(skill => ({ name: skill.name, description: skill.modelInvocable ? skill.description : t('menu.userOnly') + ' · ' + skill.description }));
       if (session.sessionId.startsWith(${JSON.stringify(projectClaudeSessionPrefix)})) {
         try {
@@ -151,8 +146,13 @@ const adaptations = {
         } catch (error) {
           if (!signal.aborted) console.warn('[WorkPai] Could not load installed skills:', error);
         }
+        if (skills.some(skill => skill.name === 'office')) {
+          for (const [name, description] of [['office-docx', 'Word'], ['office-pptx', 'PowerPoint'], ['office-xlsx', 'Excel']]) {
+            if (!rows.some(skill => skill.name === name)) rows.push({ name, description });
+          }
+        }
       }
-      return signal.aborted ? [] : (0,_deepseek_ai_dsh_client_ui_primitives.rankByName)(rows, query);`],
+      return signal.aborted ? [] : new TextSearchIndex(rows, skill => ({ fuzzy: [skill.name, skill.label] })).search(query);`],
     ['onPick({candidate}){return{text:`/${candidate.name} `}}',
       `onPick({candidate}){
         if (candidate.value === undefined) return {text: '/' + candidate.name + ' '};
@@ -189,13 +189,9 @@ export function workerComposerAdapter(url) {
   if (!entries.length) return undefined;
   return source => {
     for (const [entry, replacements] of entries) {
-      for (const [needle, replacement] of replacements) {
-        const position = source.indexOf(needle);
-        if (position === -1 || source.indexOf(needle, position + needle.length) !== -1) {
-          throw new Error(`Worker composer adaptation did not match ${entry}: ${needle}`);
-        }
-        source = source.replace(needle, replacement);
-      }
+      const packageName = entry.slice(0, -'/client.js'.length);
+      source = adaptClientModule(source, packageName, module =>
+        replaceClientAnchors(module, replacements, `Worker composer adaptation did not match ${entry}`));
     }
     return source;
   };

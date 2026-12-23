@@ -27,6 +27,7 @@ export function apply(ctx, { dataRoot, tokenize, isProjectSession, readHistory, 
   const global = globalRunner && createGlobalMemory(dataRoot, {
     tokenize, runner: globalRunner, logger, diagnostics, flush: session => ctx.sessions.flush(session),
     readEvent: async (sessionId, seq, signal) => (await sessionQuery.readEvent({ sessionId, seq }, signal)).target,
+    observeSession: (id, signal) => sessionQuery.observeSession(id, { projectionMode: 'none', signal }),
     reviews: reviewModelSession && { projects: memory, modelSession: reviewModelSession, canRun: isIdle },
   });
   if (global) {

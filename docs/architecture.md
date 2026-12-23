@@ -23,6 +23,14 @@
 
 [语音插件](../plugins/voice/)负责实时通话。微信消息经[桌面微信适配](../src/official/wechat.mjs)进入 Marina。桌面数据目录由[数据目录模块](../src/official/data-directory.mjs)确定。
 
+## Windows 窗口与验收
+
+**Marina 通话与桌面控制**　普通通话开启共享后，按提问附上桌面截图。用户切换到「控制桌面」时，通话共享停止。[语音宿主](../src/official/voice-host.mjs)在启动和重连时核对 Marina 会话及当前模型的图片输入能力。[控制器](../src/official/marina-control.mjs)根据文字指令或增量转写管理[任务队列](../src/official/marina-queue.mjs)，结合前台控件和按需采集的画面选择下一步。[桌面执行器](../src/official/marina-desktop.mjs)复核现场，优先使用可用的 Windows UI Automation 控件，也可执行键鼠输入。用户可暂停、改口或停止。
+
+**Worker 单窗口操作**　[Worker 服务](../src/official/worker/service.mjs)默认在完全访问的执行轮提供 `check_test_window`。打开[指定窗口试用开关](guide.md#指定窗口操作试用)后，常规项目执行轮改用 `operate_window`。三个权限档位均需确认目标和每次操作。[会话管理](../src/official/worker/window-check.mjs)绑定本轮目标、授权和截图资格。[窗口执行器](../src/official/window-session.mjs)启动隔离的 DSH `cua-mcp` 进程，通过 UI Automation 读取控件、触发、选择、填写和滚动。派发前核对身份和控件状态，用户接管或撤销授权后断开连接。
+
+**回复配图**　[截图选择器](../plugins/playwright-check/screenshots.mjs)只接受本轮工具返回的截图编号，按所选顺序引用原图或生成拼图。撤销窗口授权会移除待交付的窗口截图和包含它们的拼图。[历史投影](../src/official/worker/native-history.mjs)把成功交付的图片作为原生附件呈现在回复中。
+
 ## 界面约定
 
 工作区使用纯色，菜单和弹窗采用轻量毛玻璃。常驻控件悬停时保持位置稳定。改动时复用[共享样式](../plugins/ui/surfaces.css)，同时检查浅色、深色、窄窗口、键盘焦点和减少动态效果。

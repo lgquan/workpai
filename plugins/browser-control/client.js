@@ -69,8 +69,12 @@ window.__ModuleLoader__.load({
             return;
           }
           const viewport = `[data-sidebar-right-tab="${CSS.escape(tab.id)}"] webview[data-sidebar-browser-frame=webview]`;
-          if (kind === 'capture') {
+          if (kind === 'capture' || kind === 'voice') {
             const webview = document.querySelector(viewport);
+            if (kind === 'voice' && (!sidebar.isExpanded() || !webview?.checkVisibility({ checkVisibilityCSS: true }))) {
+              bridge.browserControlResult(id, {});
+              return;
+            }
             bridge.browserControlResult(id, { lease: webview?.getAttribute('name') });
             return;
           }

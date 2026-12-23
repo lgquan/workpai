@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createManagement } from './management.mjs';
 
 const target = { workspaceId: 'project', conversationId: 'chat', runId: 'turn' };
-async function fixture(t, overrides = {}, workspace = { path: '/project', title: '官网', sessionIds: ['chat'] }, table) {
+async function fixture(t, overrides = {}, workspace = { path: '/project', title: '官网', sessionIds: ['chat'] }, table, reportSession = id => id) {
   const events = new EventEmitter();
   const tools = new Map();
   const agent = { id: 'marina', session: {}, ctx: { tools: { register: tool => tools.set(tool.name, tool) } } };
@@ -23,7 +23,7 @@ async function fixture(t, overrides = {}, workspace = { path: '/project', title:
   const management = await createManagement(ctx, {
     projectRun: (_path, _conversation, id) => id === run.runId ? run : undefined,
     followups: { destination: () => 'mobile', send: (...args) => { delivered.push(args); return 'sent'; } }, ...overrides,
-  }, { accessibleConversationIds: () => workspace.sessionIds }, { current: () => true, reportSession: id => id,
+  }, { accessibleConversationIds: () => workspace.sessionIds }, { current: () => true, reportSession,
     locate: async () => ({ directory: workspace.path, temporary: workspace.temporary, title: workspace.title }) });
   t.after(() => management.close());
   management.register(agent, () => {});
@@ -169,13 +169,26 @@ test('Marina cannot send a file without an explicit user request or from outside
   assert.equal(sends, 0);
 });
 
+test('restored watches protect only the Marina segment that can still receive the report', async t => {
+  const watch = { ...target, origin: 'earlier', destination: 'desktop', directory: '/project' };
+  const table = { get: () => [watch], async put() {} };
+  const destinations = new Map([['earlier', 'marina']]);
+  const { management } = await fixture(t, {}, undefined, table, origin => destinations.get(origin));
+  assert.equal(management.hasPending(undefined, 'marina'), true);
+  assert.equal(management.hasPending({ id: 'marina' }), true);
+  assert.equal(management.hasPending(undefined, 'earlier'), false);
+  destinations.clear();
+  assert.equal(management.hasPending(undefined, 'marina'), false);
+});
+
 test('only a claimed Marina request can subscribe, then the original channel receives the actual result', async t => {
-  const { claim, execute, run, delivered, events, agent, archived } = await fixture(t, { delegation: {} });
+  const { claim, execute, run, delivered, events, agent, archived, management } = await fixture(t, { delegation: {} });
   const follow = () => execute('follow_project_run', { ...target, action: 'follow' });
   await assert.rejects(follow, /本次项目指令/u);
   claim('帮我跟进这个任务');
   assert.equal((await follow()).following, true);
   events.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 1 } });
+  assert.equal(management.hasPending(agent.session, agent.id), true);
   await assert.rejects(follow, /本次项目指令/u);
   archived.push(target.conversationId);
   claim('继续执行', 2);
@@ -187,6 +200,7 @@ test('only a claimed Marina request can subscribe, then the original channel rec
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0][0], 'mobile');
   assert.match(delivered[0][1], /已写入首页，待验收/u);
+  assert.equal(management.hasPending(agent.session, agent.id), false);
 });
 
 function desktopBridge() {
@@ -234,7 +248,7 @@ test('desktop users can switch or cancel the current reminder without stopping t
   const { followups } = desktopBridge();
   const choices = [];
   followups.onChoice = runId => choices.push(runId);
-  const { claim, execute, run } = await fixture(t, { followups });
+  const { claim, execute, run, management, agent } = await fixture(t, { followups });
   const update = (action, channel) => execute('follow_project_run', { ...target, action, channel });
   claim('完成后发微信', 1, 'desktop-1');
   await update('follow', 'wechat');
@@ -242,10 +256,12 @@ test('desktop users can switch or cancel the current reminder without stopping t
   assert.equal((await update('follow', 'desktop')).channel, 'desktop');
   claim('取消微信提醒', 3, 'desktop-3');
   assert.equal((await update('cancel')).channel, 'desktop');
+  assert.equal(management.hasPending(agent.session, agent.id), true);
   claim('完成后微信通知我', 4, 'desktop-4');
   await update('follow', 'wechat');
   claim('不要再提醒了', 5, 'desktop-5');
   assert.equal((await update('cancel')).following, false);
+  assert.equal(management.hasPending(agent.session, agent.id), false);
   assert.deepEqual(choices, Array(5).fill(target.runId));
   assert.equal(run.status, 'running');
 });

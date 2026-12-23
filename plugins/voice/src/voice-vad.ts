@@ -32,7 +32,7 @@ export class AdaptiveVoiceVad {
   private elapsedSamples = 0;
   private lastVoicedSamples = 0;
 
-  constructor({ sampleRate = 16_000, rmsThreshold = 0.015 } = {}) {
+  constructor({ sampleRate = 16_000, rmsThreshold = 0.015 } = {}, private readonly silenceLimit = silenceLimitMs) {
     if (!Number.isSafeInteger(sampleRate) || sampleRate < 100) throw new RangeError('Invalid PCM sample rate');
     if (!Number.isFinite(rmsThreshold) || rmsThreshold <= 0 || rmsThreshold > 1) throw new RangeError('Invalid PCM RMS threshold');
     this.sampleRate = sampleRate;
@@ -92,7 +92,7 @@ export class AdaptiveVoiceVad {
       // Measure the utterance through the last voiced frame. Trailing silence
       // must never move an utterance into a longer timeout bucket.
       const silenceMs = (this.elapsedSamples - this.lastVoicedSamples) * 1_000 / this.sampleRate;
-      if (silenceMs >= silenceLimitMs(voicedSpanMs)) {
+      if (silenceMs >= this.silenceLimit(voicedSpanMs)) {
         this.emitAudio(events, pendingAudio);
         this.resetUtterance();
         events.push({ type: 'ended', reason: 'silence', sample: this.streamSamples });

@@ -1,4 +1,4 @@
-import { appendPluginRecord } from '@deepseek-ai/dsh-session';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 import { healthEvent } from './worker/native-conversation.mjs';
 import { createRunHealth, reviewInterval } from './worker/run-health.mjs';
 

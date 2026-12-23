@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { browserPage } from './page.mjs';
+import { voicePage } from './voice-page.mjs';
 
 const isolatedWorld = 671;
 
@@ -88,7 +89,8 @@ export function createBrowserControl(owner, resolveGuest) {
   async function evaluate(guest, origin, command, input, signal) {
     signal.throwIfAborted();
     if (address(guest.getURL())?.origin !== origin) throw new Error('标签已跳转到其他站点，请先查看新页面。');
-    const code = `(${browserPage.toString()})(${JSON.stringify(command)},${JSON.stringify(input)},${JSON.stringify(origin)})`;
+    const handler = command === 'voice' ? `,${voicePage.toString()}` : '';
+    const code = `(${browserPage.toString()})(${JSON.stringify(command)},${JSON.stringify(input)},${JSON.stringify(origin)}${handler})`;
     const result = await guest.executeJavaScriptInIsolatedWorld(isolatedWorld, [{ code }]);
     signal.throwIfAborted();
     if (result?.error) throw new Error(result.error);
@@ -103,9 +105,10 @@ export function createBrowserControl(owner, resolveGuest) {
     return { ...await evaluate(guest, url.origin, 'inspect', {}, signal), origin: url.origin };
   }
 
-  async function screenshot(guest, origin, signal) {
+  async function screenshot(guest, origin, signal, target) {
     const before = await evaluate(guest, origin, 'inspect', {}, signal);
     if (before.status === 'needs_user') return before;
+    if (target && (target.documentId !== before.documentId || target.url !== before.url)) return { status: 'stale' };
     let image = await guest.capturePage(undefined, { stayHidden: true });
     const after = await evaluate(guest, origin, 'inspect', {}, signal);
     if (after.status === 'needs_user') return after;
@@ -158,7 +161,41 @@ export function createBrowserControl(owner, resolveGuest) {
     return { status: 'completed', completed };
   }
 
+  // Voice actions never reveal an old tab. The selected, visible guest must still match the initial binding.
+  async function voice(sessionId, runId, target, input, access, signal) {
+    const clear = input.kind === 'clear' || input.kind === 'clearPreview';
+    if (!clear && !['read-only', 'workspace-write', 'full-access'].includes(access)) return { status: 'needs_user' };
+    const selected = () => renderer('voice', sessionId, {}, signal);
+    const { lease } = (clear ? target : await selected()) ?? {};
+    if (!lease || (target && lease !== target.lease)) return { status: target ? 'stale' : 'unavailable' };
+    if (!clear && (busy.has(lease) || closing.has(sessionId))) return { status: 'busy' };
+    if (!clear && handoffs.has(lease)) return { status: 'needs_user' };
+    const guest = getGuest(lease);
+    const url = address(guest.getURL());
+    if (!url || guest.isLoadingMainFrame() || (target && target.origin !== url.origin)) return { status: 'stale' };
+    // A canceled preview can still be finishing in Chromium after the host has discarded its reply.
+    // It only paints an overlay. Let the final command follow it immediately in the same isolated world.
+    const lock = !clear && !input.preview;
+    if (lock) busy.add(lease);
+    try {
+      if (input.kind === 'screenshot') {
+        if (!target) return { status: 'unavailable' };
+        const result = await screenshot(guest, url.origin, signal, target);
+        if ((await selected())?.lease !== lease) return { status: 'stale' };
+        return result;
+      }
+      const result = await evaluate(guest, url.origin, 'voice', {
+        ...input, runId, target, allowClick: access === 'full-access',
+      }, signal);
+      if (result.status === 'ready') result.binding.lease = lease;
+      return result;
+    } finally {
+      if (lock) busy.delete(lease);
+    }
+  }
+
   async function handle({ operation, sessionId, runId, target, input, access }, signal, confirmAction) {
+    if (operation === 'voice') return voice(sessionId, runId, target, input, access, signal);
     if (operation === 'capture') {
       const { lease } = await renderer('capture', sessionId, {}, signal) ?? {};
       const url = lease && address(getGuest(lease).getURL());
