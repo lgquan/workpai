@@ -23,7 +23,9 @@ npm run test:list
 npm test
 ```
 
-`npm run typecheck` checks the eight strict TypeScript projects and their `test/types/` contracts. `npm run build` compiles `typed/` sources into ignored `generated/` directories and builds the classic renderer and plugins. `npm run test:list` prints the discovered runtime files, static type cases, and the `typed/**/*.ts -> generated/**/*.js` mapping. `npm test` verifies the generated modules, then runs each `.test.mjs` and `.test.js` file once. It does not pass static type cases to Node's runtime test runner.
+`npm run test:list` prints the eight strict TypeScript `typed/**/*.ts -> generated/**/*.js` mappings. `npm run typecheck` also checks the official UI, classic desktop entry, voice workspace, and static type contracts. `npm run build` compiles maintained sources into ignored `generated/` directories and builds the classic renderer and plugins. `npm test` verifies the generated modules, then runs each `.test.mjs` and `.test.js` file once. It does not pass static type cases to Node's runtime test runner.
+
+New features and product modules should use strict TypeScript by default. Put maintained source under the matching project source directory. Host code and most plugins use `typed/`, while the voice plugin keeps its maintained source under `plugins/voice/src/`. Let the build produce runtime JavaScript. Runtime tests may remain `.mjs` or `.js` when they exercise a JavaScript boundary, while type contracts belong under `test/types/`. Add JavaScript only for bootstraps, build and release scripts, stable compatibility adapters, dynamic external boundaries, or a documented fallback. Explain the reason in the review or architecture notes, and never edit or commit `generated/` output.
 
 For a focused change, run the nearest files directly after the build.
 

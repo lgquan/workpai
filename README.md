@@ -19,6 +19,8 @@ npm run dev
 
 The development command compiles the host and plugins before launching Electron. Use `npm run typecheck` for static checks, `npm run build` to create runtime JavaScript, and `npm test` for the runtime regression suite. See the [English contribution guide](CONTRIBUTING_en-US.md) for the full workflow.
 
+New features and product modules use strict TypeScript by default, with runtime JavaScript produced by the build. Bootstraps, build scripts, compatibility adapters, and dynamic boundaries are documented exceptions. See the [development and contribution guide](CONTRIBUTING_en-US.md) for the source layout and review expectations.
+
 Open **Settings → About** to see the WorkPai version and check for releases. When both platforms have the same version, WorkPai prefers GitCode for Simplified Chinese in Windows and GitHub for other system languages. In **General**, choose whether closing the window keeps WorkPai running in the system tray. Windows installer builds also support starting at login.
 
 ### Connect a model

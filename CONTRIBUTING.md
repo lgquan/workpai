@@ -18,7 +18,7 @@
 
 ## 构建和测试
 
-安装依赖后执行以下命令。类型检查覆盖八个严格 TypeScript 工程、静态反例和语音工作区。构建会编译宿主和插件，并生成备用界面。主桌面窗口通过 `npm run dev` 单独验证。
+安装依赖后执行以下命令。`npm run test:list` 展示八个严格 TypeScript 工程的 `typed -> generated` 映射。`npm run typecheck` 还检查官方 UI、备用桌面入口、语音工作区和静态类型反例。构建会编译宿主和插件，并生成备用界面。主桌面窗口通过 `npm run dev` 单独验证。
 
     npm run typecheck
     npm run build
@@ -26,6 +26,8 @@
     npm test
 
 `npm run test:list` 会列出当前发现的运行时测试、静态类型用例和 `typed/**/*.ts -> generated/**/*.js` 映射。`npm test` 先核对生成物，再只运行 `.test.mjs` 和 `.test.js`，不会把 [test/types](src/official/test/types/) 传给 Node 测试运行器，也不会重复统计语音测试。宿主 TS 实现在 [typed](src/official/typed/) 下。首次构建后，仅修改这里的实现可用 `npm run build:host` 重建。不提交生成的 JS。类型用例直接引用源码，由 `npm run typecheck` 执行。
+
+后续新增功能和业务模块默认使用严格 TypeScript，源码放在对应工程的维护源码目录。宿主和多数插件使用 `typed/`，语音插件沿用 `plugins/voice/src/`，再由构建生成运行时 JavaScript。新的运行时测试可以继续使用 `.mjs` 或 `.js`，类型契约放在 `test/types/`。只有启动器、构建与发布脚本、稳定兼容入口、外部动态适配器和明确登记的回退实现适合新增 JavaScript。新增 JS 需要在代码评审或架构说明中写明保留原因，不要编辑或提交 `generated/`。
 
 归档插件的[日志验证](plugins/session-archive/typed/verified-log.ts)独立构建，单独修改时用 `npm run build:archive`。涉及实时语音时可运行 `npm run test:voice`。在已解锁的独立 Windows x64 测试桌面上，完成构建后可运行 `node scripts/worker-window-desktop.mjs`。脚本启动隔离的应用和测试窗口，通过本机模拟模型验证审批、截图、重启和关闭试用开关后的回退。运行期间请避免操作其他窗口。
 

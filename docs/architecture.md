@@ -2,9 +2,11 @@
 
 ## 宿主构建
 
-宿主逐步迁入 [TypeScript 源码目录](../src/official/typed/)。稳定的 `.mjs` 和 `.cjs` 入口继续保留，实际实现只在严格 TypeScript 中维护。例如 [Worker 用量](../src/official/worker/usage.mjs)是 [usage.ts](../src/official/typed/worker/usage.ts) 的兼容导出。构建先在临时目录编译，成功后整体替换 `generated/`。开发与 Windows 打包使用同一份可执行 JS。语音插件继续独立编译。
+宿主逐步迁入 [TypeScript 源码目录](../src/official/typed/)。已迁移模块的业务实现维护在严格 TypeScript 中，稳定的 `.mjs` 和 `.cjs` 入口继续保留。例如 [Worker 用量](../src/official/worker/usage.mjs)是 [usage.ts](../src/official/typed/worker/usage.ts) 的兼容导出。仍在迁移边界上的旧实现由对应适配器加载，完成调用方迁移和回归后再移除。构建先在临时目录编译，成功后整体替换 `generated/`。开发与 Windows 打包使用同一份可执行 JS。语音插件继续独立编译。
 
-仓库包含八个严格 TypeScript 工程。`npm run typecheck` 检查这些工程及 `test/types/` 类型契约，`npm run build` 生成运行时模块，`npm run test:list` 输出运行时测试清单和 `typed/**/*.ts -> generated/**/*.js` 映射。`npm test` 会先核对生成物，再只把 `.test.mjs` 和 `.test.js` 传给 Node 测试运行器，静态类型用例不会重复统计。
+仓库包含八个严格 TypeScript 的 `typed -> generated` 工程映射。`npm run test:list` 输出这些映射，`npm run typecheck` 还检查官方 UI、备用桌面入口、语音工作区和 `test/types/` 类型契约，`npm run build` 生成运行时模块。`npm test` 会先核对生成物，再只把 `.test.mjs` 和 `.test.js` 传给 Node 测试运行器，静态类型用例不会重复统计。
+
+后续新增功能和业务模块默认使用严格 TypeScript，并维护在对应工程的源码目录。宿主和多数插件使用 `typed/`，语音插件沿用 `plugins/voice/src/`。运行时 JavaScript 由构建生成。启动器、构建与发布脚本、稳定兼容入口、外部动态适配器和明确登记的回退实现可以继续使用 JavaScript，新增这类文件时应在代码评审或架构说明中记录原因。测试可以按运行边界使用 `.mjs` 或 `.js`，类型契约放在 `test/types/`。`generated/` 只保存构建输出，不作为源码编辑。
 
 ## 一次项目请求
 
