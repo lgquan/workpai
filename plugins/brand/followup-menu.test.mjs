@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store';
 
-const client = readFileSync(new URL('./client.js', import.meta.url), 'utf8');
+const client = readFileSync(new URL('./generated/client.js', import.meta.url), 'utf8');
 
 function mount(t, state, draft) {
   const menus = new Map();

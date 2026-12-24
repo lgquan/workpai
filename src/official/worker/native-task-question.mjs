@@ -298,7 +298,11 @@ export function createNativeTaskQuestions(ctx, workers, resolveModel, generate, 
       const result = workspaceId !== undefined
         ? { answer: await projectRouter.answer({ workspaceId, cwd, question: turn.question, signal,
           history,
-          onUsage: usage => { turn.usage = mergeWorkerUsage(turn.usage, { ...usage, requests: 1, complete: true }); },
+          onUsage: usage => {
+            // The DSH router reports uncached input. Worker history stores input including both cache counters.
+            const inputTokens = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+            turn.usage = mergeWorkerUsage(turn.usage, { ...usage, inputTokens, requests: 1, complete: true });
+          },
           onActivity: event => { if (!view.disposed) recordActivity(view, turn, event); },
         }) }
         : await answerTaskQuestion({ question: turn.question, tasks: workers.listTasks(conversationId, cwd),

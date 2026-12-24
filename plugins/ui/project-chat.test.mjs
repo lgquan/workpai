@@ -8,35 +8,28 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { chromium } from 'playwright-core';
 import { historyPage } from '../global-router/history.mjs';
 
+import { createRuntime } from './generated/runtime.js';
+import { createViews } from './generated/views.js';
+
 function projectChatViews(workPaiUnattendedEnabled) {
-  const client = readFileSync(new URL('./client.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
-  const registration = "    return {\n      inject: ['slots', 'uiConversation'";
-  assert.ok(client.includes(registration));
-  const window = {
-    workPaiUnattendedEnabled,
-    isWorkPaiGlobalRouter: id => id === 'marina',
-    __ModuleLoader__: {
-      load({ factory }) {
-        factory(name => name === 'react' ? { ...React,
-          useSyncExternalStore: (subscribe, read) => React.useSyncExternalStore(subscribe, read, read),
-        } : new Proxy({}, {
-          get: (_target, key) => {
-            if (key === 'createSnapshotStore') return createSnapshotStore;
-            return key === 'MarkdownText' ? ({ text }) => text : () => null;
-          },
-        }));
-      },
+  const window = { workPaiUnattendedEnabled, isWorkPaiGlobalRouter: id => id === 'marina' };
+  const require = name => name === 'react' ? { ...React,
+    useSyncExternalStore: (subscribe, read) => React.useSyncExternalStore(subscribe, read, read),
+  } : new Proxy({}, {
+    get: (_target, key) => {
+      if (key === 'createSnapshotStore') return createSnapshotStore;
+      return key === 'MarkdownText' ? ({ text }) => text : () => null;
+    },
+  });
+  const runtime = createRuntime(require, window);
+  const views = createViews(require, window, runtime);
+  return {
+    ...runtime, ...views,
+    approvalCard(approval, locale, renderFactorySlot) {
+      runtime.setLocale({ getSnapshot: () => ({ active: locale }), resolveText: text => text[locale] });
+      return React.createElement(views.WorkerApprovalCard, { sessionId: 'fixture', approval, renderFactorySlot });
     },
   };
-  runInNewContext(client.replace(registration,
-    `    window.views = { workerTaskDefinition, groupRouterTurnRows, hasCurrentTurn, retainRegisteredSession,
-      approvalCard(approval, locale, renderFactorySlot) {
-        uiLocale = { getSnapshot: () => ({ active: locale }), resolveText: text => text[locale] };
-        return h(WorkerApprovalCard, { sessionId: 'fixture', approval, renderFactorySlot });
-      },
-      completedProjectReply, observeProjectReply, unattendedReminders, withWorkerMessageTime, installAssistantInspection };\n${registration}`),
-  { window, setTimeout, clearTimeout });
-  return window.views;
 }
 
 test('Worker approval cards mount the native slot for window actions, handoff and file writes', () => {
@@ -244,19 +237,19 @@ test('Worker read tracking follows startup, settings and bot availability withou
   const window = { __ModuleLoader__: { load({ factory }) {
     ({ request } = factory(() => ({}))({ unattendedReminders }));
   } } };
-  const client = readFileSync(new URL('./client.wechat.js', import.meta.url), 'utf8');
-  runInNewContext(client.replace('return { WechatSettings };', 'return { request };'), {
+  const client = readFileSync(new URL('./generated/client.wechat.js', import.meta.url), 'utf8');
+  runInNewContext(client, {
     window, fetch: async () => Response.json(status),
   });
-  status = { enabled: true, unattended: false };
+  status = { state: 'connected', enabled: true, unattended: false };
   await request('unattended');
   assert.equal(unattendedReminders.getSnapshot(), false);
-  status = { enabled: true, unattended: true };
+  status = { state: 'connected', enabled: true, unattended: true };
   await request('status', undefined, AbortSignal.abort());
   assert.equal(unattendedReminders.getSnapshot(), false);
   await request('unattended');
   assert.equal(unattendedReminders.getSnapshot(), true);
-  status = { enabled: false, unattended: true };
+  status = { state: 'connected', enabled: false, unattended: true };
   await request('status');
   assert.equal(unattendedReminders.getSnapshot(), false);
 });

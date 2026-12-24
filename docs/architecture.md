@@ -1,10 +1,16 @@
 # WorkPai 桌面架构
 
+## 宿主构建
+
+宿主逐步迁入 [TypeScript 源码目录](../src/official/typed/)。稳定的 `.mjs` 和 `.cjs` 入口继续保留，实际实现只在严格 TypeScript 中维护。例如 [Worker 用量](../src/official/worker/usage.mjs)是 [usage.ts](../src/official/typed/worker/usage.ts) 的兼容导出。构建先在临时目录编译，成功后整体替换 `generated/`。开发与 Windows 打包使用同一份可执行 JS。语音插件继续独立编译。
+
+仓库包含八个严格 TypeScript 工程。`npm run typecheck` 检查这些工程及 `test/types/` 类型契约，`npm run build` 生成运行时模块，`npm run test:list` 输出运行时测试清单和 `typed/**/*.ts -> generated/**/*.js` 映射。`npm test` 会先核对生成物，再只把 `.test.mjs` 和 `.test.js` 传给 Node 测试运行器，静态类型用例不会重复统计。
+
 ## 一次项目请求
 
 1. Electron 提供窗口与本地静态资源。独立 Node.js 进程运行 Harness 工作区和设置服务。桌面入口见 [main.mjs](../src/main.mjs)。
-2. 项目会话的用户输入进入 Worker 队列。Claude Agent SDK 管理项目对话正文、上下文续接和工具执行。模型协议适配及工具注册见 [Claude 执行入口](../src/official/worker/claude.mjs)。
-3. 宿主根据项目权限和本轮执行上限接入文件补丁和受限终端。对应工具在 [DSH 工作区工具](../src/official/worker/dsh-workspace-tools.mjs) 中实现。运行状态、轨迹、审批和交付结果通过[桌面 UI 插件](../plugins/ui/)展示。
+2. 项目会话的用户输入进入 Worker 队列。Claude Agent SDK 管理项目对话正文、上下文续接和工具执行。稳定的 [Claude 执行入口](../src/official/worker/claude.mjs)负责装配严格 TypeScript 实现和仍需保留的运行时适配器。
+3. 宿主根据项目权限和本轮执行上限接入文件补丁和受限终端。稳定的 JS 适配器调用严格类型化的 Worker 模块和 [DSH 工作区工具](../src/official/worker/dsh-workspace-tools.mjs)。运行状态、轨迹、审批和交付结果通过[桌面 UI 插件](../plugins/ui/)展示。
 4. 开启项目记录时，Worker 可将进度、方案和证据写入[项目任务表](../plugins/project-tasks/)。同一工作区的会话共用任务表，项目助手在本工作区内查阅原文和任务。
 
 ## 任务跟进与恢复

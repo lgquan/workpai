@@ -23,6 +23,8 @@ npm ci
 npm run dev
 ```
 
+启动命令会先编译宿主和插件。静态检查使用 `npm run typecheck`，首次运行[测试](CONTRIBUTING.md#构建和测试)前先执行 `npm run build`。`npm run test:list` 可以查看运行时测试、静态类型用例和 TS 生成物映射，`npm test` 会先核对生成物，再只运行 `.test.mjs` 和 `.test.js`。
+
 在「设置 → 关于」查看 WorkPai 版本和检查更新。两站版本相同时，Windows 首选语言为简体中文时优先使用 GitCode，其他语言优先使用 GitHub。在「通用设置」选择关闭窗口后是否继续在托盘运行。Windows 安装版还支持登录时自动启动。
 
 ### 连接模型

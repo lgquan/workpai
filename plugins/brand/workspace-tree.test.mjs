@@ -6,7 +6,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store';
 import { withPinnedWorkspaceTree, withProjectDialog } from './workspace-tree.mjs';
 
 test('favorites keep project sessions together and allow standalone chats to be saved separately', async t => {
-  const client = await readFile(new URL('./client.js', import.meta.url), 'utf8');
+  const client = await readFile(new URL('./generated/client.js', import.meta.url), 'utf8');
   const menus = new Map();
   const key = 'workpai.workspace-pins';
   const storage = new Map([[key, JSON.stringify({

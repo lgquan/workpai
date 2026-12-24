@@ -26,7 +26,7 @@ test('closing browser tabs uses the native session inventory and leaves active o
     isLoadingMainFrame: () => false,
     executeJavaScriptInIsolatedWorld: async () => ({ status: 'needs_user', url: first.url }),
   }));
-  const client = await readFile(new URL('./client.js', import.meta.url), 'utf8');
+  const client = await readFile(new URL(import.meta.resolve('browser-control/client')), 'utf8');
   runInNewContext(client, {
     CSS: { escape: value => value },
     document: {

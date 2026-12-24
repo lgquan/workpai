@@ -18,12 +18,16 @@
 
 ## 构建和测试
 
-安装依赖后执行以下命令。build 编译语音和知识库组件，并构建备用界面。主桌面窗口通过 npm run dev 单独验证。
+安装依赖后执行以下命令。类型检查覆盖八个严格 TypeScript 工程、静态反例和语音工作区。构建会编译宿主和插件，并生成备用界面。主桌面窗口通过 `npm run dev` 单独验证。
 
+    npm run typecheck
     npm run build
-    node --test plugins/global-router/global-router.test.mjs "plugins/ui/*.test.mjs"
+    npm run test:list
+    npm test
 
-涉及实时语音时可运行 `npm run test:voice`。在已解锁的独立 Windows x64 测试桌面上，完成构建后可运行 `node scripts/worker-window-desktop.mjs`。脚本启动隔离的应用和测试窗口，通过本机模拟模型验证审批、截图、重启和关闭试用开关后的回退。运行期间请避免操作其他窗口。
+`npm run test:list` 会列出当前发现的运行时测试、静态类型用例和 `typed/**/*.ts -> generated/**/*.js` 映射。`npm test` 先核对生成物，再只运行 `.test.mjs` 和 `.test.js`，不会把 [test/types](src/official/test/types/) 传给 Node 测试运行器，也不会重复统计语音测试。宿主 TS 实现在 [typed](src/official/typed/) 下。首次构建后，仅修改这里的实现可用 `npm run build:host` 重建。不提交生成的 JS。类型用例直接引用源码，由 `npm run typecheck` 执行。
+
+归档插件的[日志验证](plugins/session-archive/typed/verified-log.ts)独立构建，单独修改时用 `npm run build:archive`。涉及实时语音时可运行 `npm run test:voice`。在已解锁的独立 Windows x64 测试桌面上，完成构建后可运行 `node scripts/worker-window-desktop.mjs`。脚本启动隔离的应用和测试窗口，通过本机模拟模型验证审批、截图、重启和关闭试用开关后的回退。运行期间请避免操作其他窗口。
 
 Windows x64 本地试装入口为 `npm run package:win`。离线构建生成安装器、应用更新包、完整运行包和本地构建记录。要验证更新签名，打包前用 `WORKPAI_UPDATE_PUBLIC_KEY` 指定自己的测试公钥路径，再用 `WORKPAI_UPDATE_PRIVATE_KEY` 指定配对私钥路径，运行 `npm run release:win` 在本地生成 `workpai-win-x64.json`。私钥应保存在仓库以外。安装向导使用系统 .NET Framework 4.x 的 `csc.exe` 和 WPF，制作安装包前请阅读[第三方软件声明](THIRD_PARTY_NOTICES.md)。真实模型、麦克风和微信联调需要相应的服务或设备，请注明使用了哪些条件。
 

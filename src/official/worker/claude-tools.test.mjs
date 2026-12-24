@@ -15,7 +15,8 @@ import sharp from 'sharp';
 import { isSensitiveWindowTarget, operateWindowInput, operateWindowTool, windowCheckInput, windowCheckTool,
   windowScreenshotTool, presentScreenshotsTool } from '../../../plugins/playwright-check/tools.mjs';
 import { prepareWorkerDataDirectory } from '../data-directory.mjs';
-import { loadOfficeSkillTool, readSkillResourceTool, runClaudeWorker } from './claude.mjs';
+import { listenFetchCompatiblePort } from '../fetch-port.mjs';
+import { loadOfficeSkillTool, readSkillResourceTool, runClaudeMemoryAgent, runClaudeWorker } from './claude.mjs';
 import { officeFormatSkills, readNativeSkill } from './native-skills.mjs';
 import { startWorkerGateway } from './gateway.mjs';
 import { applyPatchTool, workspaceCommandTool } from './workspace-mcp.mjs';
@@ -53,6 +54,48 @@ function toolUse(id, name, input) {
 function toolResults(messages) {
   return (messages ?? []).flatMap(message => message.content).filter(block => block?.type === 'tool_result');
 }
+
+test('memory usage is counted once for a multi-block SDK response with or without the gateway', { timeout: 25_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-memory-usage-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const cwd = join(root, 'work');
+  await mkdir(cwd);
+  let requests = 0;
+  const model = createServer(async (request, response) => {
+    if (!request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+    reply(response, body, `msg_usage_${++requests}`, [{ type: 'text', text: 'First.' }, { type: 'text', text: 'Second.' }]);
+  });
+  await listenFetchCompatiblePort(model, '127.0.0.1');
+  t.after(() => {
+    model.closeAllConnections();
+    return new Promise(resolve => model.close(resolve));
+  });
+  const route = { baseUrl: `http://127.0.0.1:${model.address().port}`, apiKey: 'fixture-key', model: 'claude-sonnet-4-6', signal: t.signal };
+  for (const gatewayMode of [true, false]) {
+    const samples = [];
+    const onUsage = sample => samples.push(sample);
+    const gateway = gatewayMode && await startWorkerGateway({
+      ...route, protocol: 'anthropic-messages', captureNativeUsage: true, onUsage,
+    });
+    const configDir = join(root, gatewayMode ? 'gateway' : 'native');
+    await mkdir(configDir);
+    try {
+      await runClaudeMemoryAgent({ ...route, baseUrl: gateway?.baseUrl ?? route.baseUrl, apiKey: gateway?.apiKey ?? route.apiKey,
+        gatewayMode, cwd, configDir, persist: false, systemPrompt: 'Local test.', prompt: 'Summarize.', onUsage });
+    } finally { if (gateway) await gateway.close(); }
+    assert.equal(samples.length, 1);
+    assert.equal(samples[0].inputTokens, 20, JSON.stringify(samples));
+    assert.equal(samples[0].outputTokens, 8);
+    assert.equal(samples[0].complete, true);
+    if (gatewayMode) assert.equal(samples[0].reportedPrice, undefined);
+    else {
+      assert.equal(samples[0].reportedPrice.currency, 'USD');
+      assert.ok(samples[0].reportedPrice.amount > 0);
+    }
+  }
+  assert.equal(requests, 2);
+});
 
 test('Windows attaches the SDK job before a foreground shell can spawn a background child',
   { timeout: 30_000, skip: process.platform !== 'win32' || process.arch !== 'x64' }, async t => {

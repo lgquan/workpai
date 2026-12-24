@@ -5,7 +5,42 @@ import test from 'node:test';
 import { reasoningRejectionMessage, startWorkerGateway } from './gateway.mjs';
 import { measureRequestContext } from './context-usage.mjs';
 import { listenFetchCompatiblePort } from '../fetch-port.mjs';
-import { chatUsage, providerReportedPrice, streamChatResponse, toChatRequest } from './gateway-chat.mjs';
+import { chatUsage, fromChatResponse, providerReportedPrice, streamChatResponse, toChatRequest } from './gateway-chat.mjs';
+
+test('Chat response conversion narrows unknown replies and preserves message, tool, stop and usage behavior', () => {
+  const answer = fromChatResponse({
+    choices: [{ message: { content: 'Checking files.' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 12, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 3, cache_write_tokens: 2 } },
+  }, 'fixed-model');
+  assert.match(answer.id, /^msg_[a-f0-9]{32}$/u);
+  assert.equal(answer.model, 'fixed-model');
+  assert.deepEqual(answer.content, [{ type: 'text', text: 'Checking files.' }]);
+  assert.equal(answer.stop_reason, 'end_turn');
+  assert.deepEqual(answer.usage, {
+    input_tokens: 7, output_tokens: 5, cache_read_input_tokens: 3, cache_creation_input_tokens: 2,
+  });
+
+  const toolAnswer = fromChatResponse({ choices: [{ finish_reason: 'tool_calls', message: {
+    content: null,
+    tool_calls: [{ id: 'call_read', function: { name: 'Read', arguments: '{"file_path":"README.md"}' } }],
+  } }] }, 'fixed-model');
+  assert.equal(toolAnswer.stop_reason, 'tool_use');
+  assert.deepEqual(toolAnswer.content, [{ type: 'tool_use', id: 'call_read', name: 'Read', input: { file_path: 'README.md' } }]);
+
+  const refused = fromChatResponse({ choices: [{ finish_reason: 'stop', message: { refusal: 'Cannot help.' } }] }, 'fixed-model');
+  assert.equal(refused.stop_reason, 'refusal');
+  assert.deepEqual(refused.content, [{ type: 'text', text: 'Cannot help.' }]);
+  const limited = fromChatResponse({ choices: [{ finish_reason: 'length', message: { content: 'Partial' } }] }, 'fixed-model');
+  assert.equal(limited.stop_reason, 'max_tokens');
+
+  for (const invalid of [null, {}, { choices: 'invalid' }, { choices: [{ message: null }] }]) {
+    assert.throws(() => fromChatResponse(invalid, 'fixed-model'), /Invalid model response\./u);
+  }
+  assert.throws(() => fromChatResponse({ choices: [{ message: { content: 4 } }] }, 'fixed-model'), /Invalid model response text\./u);
+  assert.throws(() => fromChatResponse({ choices: [{ finish_reason: 'tool_calls', message: {} }] }, 'fixed-model'), /did not include its tool call/u);
+  assert.throws(() => fromChatResponse({ choices: [{ message: { tool_calls: [{ id: 'call' }] } }] }, 'fixed-model'), /Invalid tool call\./u);
+  assert.throws(() => fromChatResponse({ choices: [{ message: { tool_calls: [{ id: 'call', function: { name: 'Read', arguments: '[]' } }] } }] }, 'fixed-model'), /Invalid tool arguments\./u);
+});
 
 async function fixture(t, reply, options = {}) {
   const requests = [];
@@ -150,6 +185,21 @@ function send(gateway, { body, token = gateway.apiKey, path = '/v1/messages?beta
     signal,
   });
 }
+
+test('both protocols reject malformed JSON and non-object requests before starting model activity', async t => {
+  for (const protocol of ['openai-completions', 'anthropic-messages']) {
+    const activity = [];
+    const { gateway, requests, usages, telemetry, receipts } = await fixture(t, response => response.end(), {
+      protocol, captureNativeUsage: true, onModelActivity: event => activity.push(event),
+    });
+    for (const body of ['{"messages":', '[]']) {
+      const response = await send(gateway, { body });
+      assert.equal(response.status, 400);
+      assert.equal((await response.json()).error.type, 'invalid_request_error');
+    }
+    for (const records of [requests, activity, usages, telemetry, receipts]) assert.deepEqual(records, []);
+  }
+});
 
 test('omits stale Office tool definitions in both protocols while preserving tool history', async t => {
   const excluded = 'mcp__workpai_workspace__office_convert';
@@ -904,6 +954,32 @@ test('Chat pings the SDK only for ongoing buffered output and emits each tool on
   assert.equal(events.at(-1).type, 'message_stop');
 });
 
+test('native Messages observes JSON through 64 KiB inclusive and relays every byte above the limit', async t => {
+  const message = Buffer.from(JSON.stringify({
+    type: 'message', id: 'msg_native', role: 'assistant', stop_reason: 'tool_use',
+    content: [{ type: 'tool_use', id: 'call_read', name: 'Read', input: { file_path: '文档.md' } }],
+    usage: { input_tokens: 9, output_tokens: 4 },
+  }));
+  for (const extra of [0, 1]) {
+    // Trailing spaces keep both payloads valid JSON and shorter than 64 KiB when measured in characters.
+    const upstream = Buffer.concat([message, Buffer.alloc(64 * 1024 + extra - message.length, 0x20)]);
+    const activity = [];
+    const { gateway, usages, telemetry, receipts } = await fixture(t, response => {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(upstream);
+    }, { protocol: 'anthropic-messages', captureNativeUsage: true, onModelActivity: event => activity.push(event) });
+    const response = await send(gateway, { body: JSON.stringify({ stream: false, messages: [{ role: 'user', content: 'read' }] }) });
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), upstream);
+    assert.deepEqual(activity.map(event => event.type), extra ? ['start', 'end'] : ['start', 'tool-call', 'end']);
+    assert.equal(activity[1].toolUseId, extra ? undefined : 'call_read');
+    assert.equal(telemetry[0].assistantId, extra ? undefined : 'msg_native');
+    assert.equal(receipts[0].success, extra === 0);
+    assert.deepEqual(usages, [telemetry[0].usage]);
+    assert.equal(usages[0].complete, extra === 0);
+    assert.equal(usages[0].inputTokens, extra ? undefined : 9);
+    assert.equal(usages[0].outputTokens, extra ? undefined : 4);
+  }
+});
+
 test('native Messages observes streamed tool arguments while relaying bytes unchanged and ignoring token counts', { timeout: 5000 }, async t => {
   const { promise: firstArguments, resolve: releaseArguments } = Promise.withResolvers();
   const { promise: lastEvent, resolve: releaseLastEvent } = Promise.withResolvers();
@@ -952,6 +1028,26 @@ test('native Messages observes streamed tool arguments while relaying bytes unch
   assert.equal(raw, header + input + end);
   assert.deepEqual(activity.map(event => event.type), ['start', 'tool-call', 'output', 'end']);
   assert.equal(new Set(activity.map(event => event.requestId)).size, 1);
+});
+
+test('native Messages relays malformed and oversized observation events and resumes observing the stream', async t => {
+  const activity = [];
+  const malformed = 'event: message_start\r\ndata: {invalid-json}\r\n\r\n';
+  const oversized = `event: content_block_delta\r\ndata: ${JSON.stringify({
+    type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: 'x'.repeat(70 * 1024) },
+  })}\r\n\r\n`;
+  const visible = frame({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'visible' } });
+  const terminal = frame({ type: 'message_stop' });
+  const upstream = malformed + oversized + visible + terminal;
+  const { gateway } = await fixture(t, response => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' }).end(upstream);
+  }, { protocol: 'anthropic-messages', onModelActivity: event => activity.push(event) });
+
+  const response = await send(gateway);
+  assert.equal(await response.text(), upstream);
+  assert.deepEqual(activity.map(event => event.type), ['start', 'output', 'end']);
+  assert.equal(activity[1].outputKind, 'text');
+  assert.equal(activity.some(event => event.assistantId || event.toolUseId), false);
 });
 
 test('native Messages reports safe usage and speed before relaying the terminal event', { timeout: 5000 }, async t => {
@@ -1189,6 +1285,32 @@ test('closing a task cancels the upstream stream and keeps reported partial usag
   assert.deepEqual(activity.map(event => event.type), ['start', 'output', 'end']);
   assert.equal(activity[0].requestId, activity[2].requestId);
   await assert.rejects(() => send(gateway));
+});
+
+test('closing a native stream twice waits for a single incomplete usage receipt', { timeout: 5000 }, async t => {
+  const { promise: upstreamClosed, resolve: closed } = Promise.withResolvers();
+  const activity = [];
+  const { gateway, usages, telemetry, receipts } = await fixture(t, response => {
+    response.once('close', closed);
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.write(frame({ type: 'message_start', message: { id: 'msg_partial', usage: { input_tokens: 9 } } }));
+  }, { protocol: 'anthropic-messages', captureNativeUsage: true, onModelActivity: event => activity.push(event) });
+  const response = await send(gateway);
+  const reader = response.body.getReader();
+  assert.equal((await reader.read()).done, false);
+  const closing = gateway.close();
+  assert.equal(gateway.close(), closing);
+  await closing;
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].success, false);
+  assert.equal(telemetry.length, 1);
+  assert.equal(telemetry[0].assistantId, 'msg_partial');
+  assert.deepEqual(usages, [telemetry[0].usage]);
+  assert.equal(usages[0].inputTokens, 9);
+  assert.equal(usages[0].complete, false);
+  assert.deepEqual(activity.map(event => event.type), ['start', 'end']);
+  assert.equal(activity.at(-1).diagnostic, undefined);
+  await upstreamClosed;
 });
 
 test('classifies transport failures without exposing provider data', async t => {

@@ -16,6 +16,7 @@ import { installerName } from '../src/official/updates.mjs';
 import { publicKeyPem } from './release-windows.mjs';
 import { stageApplicationUpdate, publishBuildFiles } from './installer/application-update.mjs';
 import { withInstallerProgress } from './windows-installer-progress.mjs';
+import { verifyStagedModules } from './build-typescript.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const { productName, version } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
@@ -74,7 +75,8 @@ async function stageNode(directory, temporary) {
 }
 
 function copyRuntimeItem(source) {
-  return !/(?:^|[\\/])(?:node_modules|test|lib-test)(?:[\\/]|$)/.test(source.slice(root.length))
+  return !/(?:^|[\\/])(?:node_modules|test|lib-test|typed|\.build-[^\\/]+)(?:[\\/]|$)/.test(source.slice(root.length))
+    && !/^tsconfig(?:\..+)?\.json$/.test(basename(source))
     && !/\.test\.[cm]?js$/.test(source) && !source.endsWith('.map');
 }
 
@@ -102,6 +104,7 @@ async function stageApp(directory) {
     await mkdir(dirname(target), { recursive: true });
     await cp(join(root, item), target, { recursive: true, filter: copyRuntimeItem });
   }
+  await verifyStagedModules(root, directory);
   console.log('Installing the locked production dependency tree in the staging directory.');
   // npm 11 serializes the parent allow-scripts option even though npm ci rejects it locally.
   const npmEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'npm_config_allow_scripts'));

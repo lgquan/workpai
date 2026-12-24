@@ -117,3 +117,24 @@ test('confirmed compaction uses a live sample or the boundary count and a known 
   assert.equal(await sampleCompactedContext(unavailable, 1_048_576, signal, { pre_tokens: 4_515 }), null);
   assert.equal(await sampleCompactedContext(unavailable, undefined, signal, metadata), null);
 });
+
+test('request estimates tolerate unknown provider fields and retain the total on unreadable input', () => {
+  const data = { tools: [{ type: 'function', function: { name: 'read' } }], messages: [
+    { role: 'developer', content: 'Instructions' },
+    { role: 'assistant', content: null, reasoning_content: 'Reason', tool_calls: [{ id: 'tool' }] },
+    { role: 'tool', tool_call_id: 'tool', content: [{ type: 'extension', value: 123 }] },
+  ] };
+  const { breakdown } = measureRequestContext(data, 10_000);
+  assert.ok(breakdown.systemTokens > 0 && breakdown.toolsTokens > 0 && breakdown.messageTokens > 0);
+  assert.equal(breakdown.systemTokens + breakdown.toolsTokens + breakdown.messageTokens, 10_000);
+  for (const invalid of [undefined, null, {}, { messages: [null] }, { messages: [{ content: [1n] }] }]) {
+    assert.deepEqual(measureRequestContext(invalid, 123), { usedTokens: 123 });
+  }
+});
+
+test('cancelled compaction never recovers a stale context sample from metadata', async () => {
+  const signal = AbortSignal.abort();
+  const query = { getContextUsage: assert.fail };
+  assert.equal(await sampleClaudeContext(query, 200_000, signal, { usedTokens: 500 }), undefined);
+  assert.equal(await sampleCompactedContext(query, 200_000, signal, { post_tokens: 123 }), null);
+});

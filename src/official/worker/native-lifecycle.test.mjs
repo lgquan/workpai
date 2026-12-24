@@ -1,0 +1,172 @@
+import assert from 'node:assert/strict';
+import { resolve } from 'node:path';
+import { test } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { Session } from '@deepseek-ai/dsh-session-store';
+import { testDataService } from '../test/session-fixture.mjs';
+import { createNativeWorkerConversations } from './native-conversation.mjs';
+
+const scope = { conversationId: 'session-lifecycle', workerId: 'worker-test', cwd: resolve('test-workspace') };
+const model = { provider: 'fixture', model: 'worker-test' };
+const metadata = { model, workerName: '专家' };
+const idle = { entries: [], session: null };
+
+function fixture(t, read, readMetadata = () => metadata) {
+  const mounts = [];
+  const agents = [];
+  const warnings = [];
+  const reads = [];
+  let changed;
+  const ctx = {
+    sessionData: testDataService,
+    workspaceRegistry: { archivedSessionIds: [] },
+    sessions: {
+      prepare: (data, options) => Session.fromData(data, options),
+      enter() {
+        mounts.push('enter session');
+        return () => mounts.push('detach session');
+      },
+      announce() { mounts.push('announce'); },
+    },
+    agents: {
+      enter(agent) {
+        agents.push(agent);
+        mounts.push('enter agent');
+        return () => mounts.push('detach agent');
+      },
+    },
+    emit(event) { if (event === 'agent/disposed') mounts.push(event); },
+    logger: { warn(...args) { warnings.push(args); } },
+  };
+  const workers = {
+    onWorkerChanged(callback) {
+      changed = callback;
+      return () => { changed = undefined; };
+    },
+    async readWorkerSession(input) {
+      if (input.metadataOnly) return readMetadata(input);
+      reads.push(input);
+      return read?.(input) ?? idle;
+    },
+    listTasks: () => [],
+  };
+  const worker = createNativeWorkerConversations(ctx, workers, async () => model);
+  t.after(async () => {
+    if (changed) await worker.close();
+    assert.deepEqual(warnings, []);
+  });
+  return { worker, ctx, workers, mounts, agents, reads, notify: (...args) => changed(...args) };
+}
+
+test('opening a native view rechecks archive state and cancellation after reading metadata', async t => {
+  const gate = Promise.withResolvers();
+  const { worker, ctx, mounts, reads } = fixture(t, undefined, () => gate.promise);
+  const controller = new AbortController();
+  const direct = { ...scope, direct: true };
+  const cancelled = worker.prepare({ ...scope, signal: controller.signal });
+  const archived = worker.prepare(direct);
+  controller.abort();
+  ctx.workspaceRegistry.archivedSessionIds.push(scope.conversationId);
+  gate.resolve(metadata);
+  await Promise.all([
+    assert.rejects(cancelled, { name: 'AbortError' }),
+    assert.rejects(archived, { status: 409 }),
+    assert.rejects(worker.prepare({ ...scope, preview: true }), { status: 409 }),
+    assert.rejects(worker.prepare({ ...direct, preview: true, taskId: 'task' }), { status: 409 }),
+  ]);
+  assert.deepEqual(mounts, []);
+  assert.equal(reads.length, 0);
+  await worker.prepare({ ...direct, preview: true });
+  assert.equal(reads.length, 1);
+});
+
+test('a failed announcement detaches both registrations and allows a clean retry', async t => {
+  const { worker, ctx, mounts, agents } = fixture(t);
+  const failure = new Error('announcement failed');
+  t.mock.method(ctx.sessions, 'announce', () => { throw failure; }, { times: 1 });
+  await assert.rejects(worker.prepare(scope), failure);
+  assert.deepEqual(mounts, ['enter session', 'enter agent', 'detach agent', 'detach session']);
+  const { sessionId } = await worker.prepare(scope);
+  assert.equal(agents.length, 2);
+  assert.equal(agents[1].id, sessionId);
+  assert.notEqual(agents[0].session, agents[1].session);
+});
+
+test('concurrent opens serialize reads, recover after failure and only reuse cache until disposal', async t => {
+  const gate = Promise.withResolvers();
+  const { worker, reads, agents } = fixture(t, ({ id }) => id === 'first' ? gate.promise : idle);
+  const failure = new Error('read failed');
+  const failed = assert.rejects(worker.prepare({ ...scope, taskId: 'first' }), failure);
+  const retry = worker.prepare({ ...scope, taskId: 'second' });
+  await setImmediate();
+  const pending = reads.map(read => read.id);
+  gate.reject(failure);
+  const [, { sessionId }] = await Promise.all([failed, retry]);
+  assert.deepEqual(pending, ['first']);
+  assert.deepEqual(reads.map(read => read.id), ['first', 'second']);
+  assert.equal(agents.length, 1);
+  const cache = reads[0].transcriptCache;
+  assert.equal(reads[1].transcriptCache, cache);
+  cache.set('transcript', {});
+  await worker.disposeConversation(scope.conversationId);
+  assert.equal(cache.size, 0);
+  assert.equal((await worker.prepare(scope)).sessionId, sessionId);
+  assert.notEqual(reads[2].transcriptCache, cache);
+});
+
+for (const action of ['disposeConversation', 'close']) {
+  test(`${action} aborts in-flight reads, waits for them and releases idle waiters`, async t => {
+    const gate = Promise.withResolvers();
+    const { worker, reads, agents, mounts } = fixture(t, ({ id }) =>
+      id === 'pending' ? gate.promise : { entries: [], session: { status: 'running' } });
+    const { sessionId } = await worker.prepare(scope);
+    const [agent] = agents;
+    const before = agent.session.snapshotEvents();
+    let released = false;
+    const waiting = agent.whenIdle().then(() => { released = true; });
+    const pending = assert.rejects(worker.prepare({ ...scope, taskId: 'pending' }), { name: 'AbortError' });
+    await setImmediate();
+    const closing = action === 'close' ? worker.close() : worker.disposeConversation(scope.conversationId);
+    await setImmediate();
+    const beforeReply = { aborted: reads[1]?.signal.aborted, released, mounts: [...mounts] };
+    gate.resolve({ ...idle, model: { ...model, model: 'late' } });
+    await Promise.all([pending, closing, waiting]);
+    assert.deepEqual(beforeReply, { aborted: true, released: false, mounts: ['enter session', 'enter agent', 'announce'] });
+    assert.deepEqual(mounts.slice(3), ['detach agent', 'agent/disposed', 'detach session']);
+    assert.deepEqual(agent.session.snapshotEvents(), before);
+    assert.throws(() => worker.verifyVoice(sessionId), { status: 404 });
+  });
+}
+
+test('worker changes refresh only the matching view and coalesce notifications during a read', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const gate = Promise.withResolvers();
+  const { worker, notify, reads } = fixture(t, () => reads.length === 2 ? gate.promise : idle);
+  const tick = async () => {
+    t.mock.timers.tick(100);
+    await setImmediate();
+  };
+  await worker.prepare(scope);
+  notify('other', scope.workerId);
+  notify(scope.conversationId, 'other');
+  await tick();
+  assert.equal(reads.length, 1);
+  const change = () => notify(scope.conversationId, scope.workerId);
+  change();
+  change();
+  await tick();
+  change();
+  change();
+  await tick();
+  const during = reads.length;
+  gate.resolve(idle);
+  await setImmediate();
+  await tick();
+  await tick();
+  assert.equal(during, 2);
+  assert.equal(reads.length, 3);
+  change();
+  await worker.disposeConversation(scope.conversationId);
+  await tick();
+  assert.equal(reads.length, 3);
+});

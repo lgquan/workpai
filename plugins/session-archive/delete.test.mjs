@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { access, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { zstdCompressSync } from 'node:zlib';
+import { Context } from '@deepseek-ai/cordis';
+import { buildSessionHeader } from '@deepseek-ai/dsh-session';
 import { createArchiveDeletion } from './delete.mjs';
 import { executorSessionId, standardExecutorSessionId } from '../../src/official/executor-identity.mjs';
 
@@ -11,9 +15,13 @@ const sessionId = 'archive-test-session';
 const executorId = executorSessionId(sessionId);
 const standardId = standardExecutorSessionId(sessionId);
 
-async function setup(t, { releaseIdleAgent } = {}) {
+async function setup(t, { releaseIdleAgent, useJsonl = false } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'workpai-archive-test-'));
-  t.after(() => rm(home, { recursive: true, force: true }));
+  const runtime = useJsonl ? new Context() : undefined;
+  t.after(async () => {
+    await runtime?.fiber.dispose();
+    await rm(home, { recursive: true, force: true });
+  });
   const sessionDir = join(home, 'sessions', 'project', sessionId);
   const log = join(sessionDir, 'session.v4.jsonl.zstd');
   const oldLog = join(sessionDir, 'session.v3.jsonl.zstd');
@@ -21,9 +29,17 @@ async function setup(t, { releaseIdleAgent } = {}) {
   const stagedDir = join(staged, createHash('sha256').update(sessionId, 'utf16le').digest('hex'));
   const stagedChild = stagedDir + '-executor';
   const stagedStandard = stagedDir + '-standard-executor';
-  await mkdir(sessionDir, { recursive: true });
-  await writeFile(log, 'latest');
-  await writeFile(oldLog, 'older');
+  if (runtime) {
+    // Load the same JSONL plugin as the installed DSH base profile.
+    const fromDsh = createRequire(import.meta.resolve('@deepseek-ai/dsh/package.json'));
+    const fromBase = createRequire(fromDsh.resolve('@deepseek-ai/dsh-base/package.json'));
+    const jsonl = fromBase('@deepseek-ai/dsh-session-persistence-jsonl');
+    await runtime.plugin(jsonl, { root: join(home, 'sessions') }).await();
+  } else {
+    await mkdir(sessionDir, { recursive: true });
+    await writeFile(log, 'latest');
+    await writeFile(oldLog, 'older');
+  }
 
   const archive = new Set([sessionId]);
   const cache = new Set([sessionId]);
@@ -70,8 +86,8 @@ async function setup(t, { releaseIdleAgent } = {}) {
   }
   const ctx = {
     workspaceRegistry: registry,
-    sessionPersistence: {
-      name: 'session-persistence-jsonl', findLog,
+    sessionPersistence: runtime?.sessionPersistence ?? {
+      async hasStoredJsonl(id) { return Boolean(await findLog(id)); },
       async stat(id) {
         if ((conditions.corrupt && id === sessionId) || (child.orphan && id === executorId)) return;
         const path = await findLog(id);
@@ -134,6 +150,7 @@ async function setup(t, { releaseIdleAgent } = {}) {
     return deletion.handle(new Request(url, { method }), url.pathname);
   }
   return { archive, cache, membership, removed, conditions, registry, call, deletion, sessionDir, oldLog, log, staged, stagedDir, workerDeletes,
+    persistence: ctx.sessionPersistence,
     child, childDir, childLog, childOldLog, stagedChild, standard, standardDir, standardLog, stagedStandard,
     async addExecutor() {
       await mkdir(childDir, { recursive: true });
@@ -168,6 +185,53 @@ async function setup(t, { releaseIdleAgent } = {}) {
     },
     failNextArchiveWrite() { failArchiveWrite = true; } };
 }
+
+async function storeLog(persistence, id, meta) {
+  const writer = await persistence.create(buildSessionHeader(id, meta));
+  try {
+    await writer.flush();
+  } finally {
+    await writer.close();
+  }
+  return (await persistence.stat(id)).location.path;
+}
+
+test('deletes an archived DSH JSONL session without optional executor logs', async t => {
+  const { persistence, call, archive } = await setup(t, { useJsonl: true });
+  const path = await storeLog(persistence, sessionId);
+  const response = await call();
+  assert.equal(response.status, 204, await response.text());
+  assert.equal(archive.size, 0);
+  await assert.rejects(access(path), { code: 'ENOENT' });
+});
+
+test('preserves both DSH JSONL files when the executor header is unreadable', async t => {
+  const { persistence, call, archive, workerDeletes } = await setup(t, { useJsonl: true });
+  const parent = await storeLog(persistence, sessionId);
+  const child = await storeLog(persistence, executorId, { parentSession: sessionId, origin: 'subagent' });
+  await writeFile(child, zstdCompressSync(Buffer.from('invalid header\n')));
+  assert.equal(await persistence.stat(executorId), undefined);
+  const response = await call();
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /无法验证此会话的日志/u);
+  assert(archive.has(sessionId));
+  assert.deepEqual(workerDeletes, []);
+  await access(parent);
+  await access(child);
+});
+
+test('keeps the archive and main log when a missing executor log cannot be confirmed', async t => {
+  const { persistence, call, archive, log, workerDeletes } = await setup(t);
+  for (const probe of [undefined, async () => undefined]) {
+    persistence.hasStoredJsonl = probe;
+    const response = await call();
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error, /无法验证此会话的日志/u);
+    assert(archive.has(sessionId));
+    await access(log);
+    assert.deepEqual(workerDeletes, []);
+  }
+});
 
 test('deletes all log generations and associated indexes only after confirming archived state', async t => {
   const fixture = await setup(t);

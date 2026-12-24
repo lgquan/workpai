@@ -7,7 +7,7 @@ import { deriveTurnTokenUsage } from '@deepseek-ai/dsh-token-meter/client';
 import { createNativeWorkerHistory, omitPresentedFileChanges } from './native-history.mjs';
 import { readWorkerEntries } from './worker-history.mjs';
 import { workerSubagentEvent, workerSubagentProjection, workerTodoProjection } from './native-progress.mjs';
-import { workerTrajectoryTimingProjection } from './native-trajectory.mjs';
+import { recordTrajectoryTiming, workerTrajectoryTimingProjection } from './native-trajectory.mjs';
 
 const sourceId = 'b334a0ec-e545-4a24-9cb0-5e829d17ac20';
 const user = { id: `user:${sourceId}`, type: 'user', text: 'Read the project.', taskId: 'task-a', at: '2026-12-01T10:00:00.000Z' };
@@ -563,6 +563,31 @@ test('projects one DSH process row per Claude agent and settles the original row
   assert.equal(results[0].data.meta.summary, updated.summary);
   assert.equal(results[0].data.meta.durationMs, 1500);
   assert.deepEqual(state(), {});
+});
+
+test('trajectory replay preserves partial clock samples and rejects malformed stored timings', () => {
+  const session = createTestSession('native-clock');
+  recordTrajectoryTiming(session, { seq: 0 }, 'missing start', tool.at);
+  recordTrajectoryTiming(session, { seq: 1 }, user.at);
+  recordTrajectoryTiming(session, { seq: 2 }, tool.at, user.at, tool.at);
+  recordTrajectoryTiming(session, { seq: 3 }, user.at, tool.at, assistant.at);
+  recordTrajectoryTiming(session, { seq: 4 }, user.at, tool.at, user.at);
+  const events = JSON.parse(JSON.stringify(entriesFor(session)));
+  assert.equal(events.length, 4);
+  assert.ok(events.every(event => event.type === 'plugin:workpai-worker/trajectory-timing' && event.ignorable));
+  const projection = workerTrajectoryTimingProjection;
+  const state = events.reduce(projection.apply, projection.init());
+  const startedAt = Date.parse(user.at);
+  const finishedAt = Date.parse(tool.at);
+  assert.deepEqual(state, {
+    1: { startedAt }, 2: { startedAt: finishedAt }, 3: { startedAt, finishedAt },
+    4: { startedAt, finishedAt, firstOutputAt: startedAt },
+  });
+  assert.equal(projection.apply(state, { type: 'plugin:other/ignored' }), state);
+  assert.deepEqual(projection.stateSchema.parse(state), state);
+  for (const data of [{ seq: -1, sample: { startedAt } }, { seq: 5, sample: { startedAt: user.at } }]) {
+    assert.throws(() => projection.apply(state, { ...events[0], data }), { name: 'ZodError' });
+  }
 });
 
 test('projects tool-only model replies and preserves independently running agents’ nested calls', () => {

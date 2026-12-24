@@ -6,25 +6,94 @@ import { chromium } from 'playwright-core';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
-test('WorkPai requests the global model catalog namespace used by memory settings', async () => {
-  const client = (await readFile(new URL('./client.js', import.meta.url), 'utf8')).replaceAll('\r\n', '\n');
-  const pluginStart = client.indexOf("return {\n      inject:");
-  assert.notEqual(pluginStart, -1);
-  const pluginInject = client.slice(pluginStart, client.indexOf('\n      async apply(ctx)', pluginStart));
-  assert.match(pluginInject, /'remote\.models'/);
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store';
+
+async function clientFixture() {
+  const chunks = [];
+  const registrations = new Set();
+  function register(entry) {
+    const record = { entry };
+    registrations.add(record);
+    return () => assert.equal(registrations.delete(record), true);
+  }
+  let onRestart;
+  let reconnections = 0;
+  const window = {
+    officialDesktop: { onHostRestarted(listener) { onRestart = listener; return () => { onRestart = undefined; }; } },
+  };
+  const require = name => {
+    if (name === 'react') return React;
+    if (name === '@deepseek-ai/dsh-client-store') return { createSnapshotStore };
+    if (name === 'react-dom') return { createPortal: () => null };
+    assert.equal(name, '@deepseek-ai/dsh-client-ui-primitives');
+    return new Proxy({}, { get: () => () => null });
+  };
+  async function load(file) {
+    const source = await readFile(new URL('./generated/' + file, import.meta.url), 'utf8');
+    let result;
+    window.__ModuleLoader__ = { load({ id, chunk, factory }) {
+      assert.equal(id, 'ui');
+      assert.equal(chunk, file === 'client.js' ? undefined : file);
+      result = factory(require);
+    } };
+    runInNewContext(source, { window, URLSearchParams, location: { hash: '' } });
+    return result;
+  }
+  require.async = async path => {
+    assert.ok(path.startsWith('./client.'));
+    chunks.push(path.slice(2));
+    return load(path.slice(2));
+  };
+  const plugin = await load('client.js');
+  const context = {
+    slots: { inject: (_name, fn) => fn(), register: (meta, component) => register({ meta, component }),
+      entriesOfSlot: () => [], subscribe: register },
+    locale: { resolveText: text => text.zh, bind: () => () => '' },
+    inputTriggers: { registerSource: register }, commandUi: { register, decorate: register },
+    workspaces: { list: createSnapshotStore([]) },
+    sidebarRight: { mounted: createSnapshotStore('fixture'), openTabs: createSnapshotStore([]) },
+    uiConversation: { events: { register } },
+    connection: { generation: createSnapshotStore(0), reconnect() { reconnections++; } },
+  };
+  return { plugin, context, chunks, registrations, restart() { onRestart?.(); }, count: () => reconnections };
+}
+
+test('built UI requests the model catalog, loads the registered chunks in order and detaches all slots', async () => {
+  const fixture = await clientFixture();
+  const { plugin, context, chunks, registrations } = fixture;
+  assert.ok(plugin.inject.includes('remote.models'));
+  const dispose = await plugin.apply(context);
+  assert.deepEqual(chunks, ['session-controls', 'catalog', 'composer-menu', 'connectors', 'memory', 'project-tasks',
+    'wechat', 'about', 'diagnostics'].map(name => 'client.' + name + '.js'));
+  assert.ok([...registrations].some(({ entry }) => entry.meta?.id === 'workpai-robots'));
+  fixture.restart();
+  assert.equal(fixture.count(), 1);
+  context.connection.generation.set(1);
+  fixture.restart();
+  assert.equal(fixture.count(), 1);
+  dispose();
+  context.connection.generation.set(0);
+  fixture.restart();
+  assert.equal(fixture.count(), 1);
+  assert.equal(registrations.size, 0);
 });
 
 test('memory settings keep rendering when the model catalog namespace is unavailable', async () => {
-  const client = await readFile(new URL('./client.memory.js', import.meta.url), 'utf8');
+  const client = await readFile(new URL('./generated/client.memory.js', import.meta.url), 'utf8');
   assert.match(client, /Promise\.resolve\(\)\s*\.then\(\(\) => ctx\.remote\.models\.catalog\(\)\)\s*\.catch\(\(\) => null\)/u);
   assert.doesNotMatch(client, /Map\.groupBy/u);
 });
 
 test('the memory settings slot catches a component render error and presents it in the page', async () => {
-  const client = await readFile(new URL('./client.js', import.meta.url), 'utf8');
-  const memory = await readFile(new URL('./client.memory.js', import.meta.url), 'utf8');
-  assert.match(client, /MemorySettingsBoundary, null, h\(MemorySettings, \{ ctx \}\)/u);
-  assert.match(memory, /记忆设置暂时无法显示/u);
+  const { plugin, context, registrations } = await clientFixture();
+  const dispose = await plugin.apply(context);
+  const slot = [...registrations].find(({ entry }) => entry.meta?.name === 'settings.section' && entry.meta.id === 'workpai-memory-settings').entry;
+  const element = slot.component();
+  assert.equal(element.props.children.props.ctx, context);
+  const boundary = new element.type(element.props);
+  boundary.state = element.type.getDerivedStateFromError(new Error('fixture'));
+  assert.match(renderToStaticMarkup(boundary.render()), /记忆设置暂时无法显示.*fixture/u);
+  dispose();
 });
 
 test('project controls and views follow language changes in the same session', async () => {
@@ -47,7 +116,7 @@ test('project controls and views follow language changes in the same session', a
       },
     },
   };
-  for (const file of ['./client.memory.js', './client.project-tasks.js']) {
+  for (const file of ['./generated/client.memory.js', './generated/client.project-tasks.js']) {
     runInNewContext(await readFile(new URL(file, import.meta.url), 'utf8'), { window });
   }
   const props = { sessionId: 'session-1', workspaceId: 'workspace-1' };
@@ -71,7 +140,7 @@ test('a ready update prompts once per window and leaves the entire Settings butt
     const browser = await chromium.launch({ channel: 'msedge' });
     t.after(() => browser.close());
     const context = await browser.newContext();
-    const script = await readFile(new URL('./client.about.js', import.meta.url), 'utf8');
+    const script = await readFile(new URL('./generated/client.about.js', import.meta.url), 'utf8');
     const css = await readFile(new URL('./settings.css', import.meta.url), 'utf8');
     await context.route('https://workpai.test/', route => route.fulfill({
       contentType: 'text/html',

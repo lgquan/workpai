@@ -6,7 +6,7 @@ WorkPai is a local-first AI workspace for software projects on Windows. Write an
 
 **Source v0.3.0** · [Download latest Windows release](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js `^24.22.3` or `>=26.13.1` for source builds · Requires your own API key
 
-The [source changes](CHANGELOG.md) may be ahead of the latest Windows release. To try v0.3.0 alongside an installed version, use a [separate data folder](CONTRIBUTING.md#隔离测试数据). Older versions may be unable to reopen conversations updated by the new runtime.
+The [source changes](CHANGELOG.md) may be ahead of the latest Windows release. To try v0.3.0 alongside an installed version, use a [separate data folder](CONTRIBUTING_en-US.md#isolated-test-data). Older versions may be unable to reopen conversations updated by the new runtime.
 
 ## Quick start
 
@@ -16,6 +16,8 @@ Launch WorkPai from the Windows installer, or open PowerShell in the repository 
 npm ci
 npm run dev
 ```
+
+The development command compiles the host and plugins before launching Electron. Use `npm run typecheck` for static checks, `npm run build` to create runtime JavaScript, and `npm test` for the runtime regression suite. See the [English contribution guide](CONTRIBUTING_en-US.md) for the full workflow.
 
 Open **Settings → About** to see the WorkPai version and check for releases. When both platforms have the same version, WorkPai prefers GitCode for Simplified Chinese in Windows and GitHub for other system languages. In **General**, choose whether closing the window keeps WorkPai running in the system tray. Windows installer builds also support starting at login.
 
@@ -78,4 +80,4 @@ WorkPai's own code is available under the [MIT license](LICENSE). Third-party pa
 
 ## Documentation in Simplified Chinese
 
-[User guide](docs/guide.md) · [Architecture](docs/architecture.md) · [Development and testing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md)
+[User guide](docs/guide.md) · [Architecture](docs/architecture.md) · [Development and testing](CONTRIBUTING_en-US.md) · [Roadmap](ROADMAP.md)

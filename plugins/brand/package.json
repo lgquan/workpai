@@ -5,7 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./index.mjs",
-    "./client": "./client.js"
+    "./client": "./generated/client.js"
   },
   "dsh": {
     "client": {

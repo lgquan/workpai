@@ -1,33 +1,26 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { createRuntime } from './generated/runtime.js';
+import { createViews } from './generated/views.js';
 import { test } from 'node:test';
-import { runInNewContext } from 'node:vm';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 test('worker subagent rows retain SDK progress when DSH closes an intermediate tool step', () => {
-  const client = readFileSync(new URL('./client.js', import.meta.url), 'utf8');
-  const nextDefinition = '    const workerTaskDefinition = {';
-  assert.ok(client.includes(nextDefinition));
   let active = 'zh';
-  const window = {
-    locale: { getSnapshot: () => ({ active }), resolveText: labels => labels[active] },
-    __ModuleLoader__: {
-      load({ factory }) {
-        factory(name => name === 'react'
-          ? { ...React, useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot() }
-          : new Proxy({}, { get: () => () => null }));
-      },
-    },
-  };
-  runInNewContext(client.replace(nextDefinition, `    uiLocale = window.locale;\n    window.WorkerSubagent = WorkerSubagent;\n${nextDefinition}`), { window });
+  const window = {};
+  const require = name => name === 'react'
+    ? { ...React, useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot() }
+    : new Proxy({}, { get: () => () => null });
+  const runtime = createRuntime(require, window);
+  runtime.setLocale({ getSnapshot: () => ({ active }), resolveText: labels => labels[active] });
+  const { WorkerSubagent } = createViews(require, window, runtime);
 
   const callId = 'subagent:css';
   const at = '2026-12-04T11:07:52.222Z';
   const syntheticResult = { isError: true, error: { name: 'Interrupted', code: 'interrupted' } };
   function render(progress, block = syntheticResult) {
     const source = { subscribe: () => () => {}, getSnapshot: () => progress ? { [callId]: progress } : {} };
-    return renderToStaticMarkup(React.createElement(window.WorkerSubagent, { source, callId, phase: 'result', block }));
+    return renderToStaticMarkup(React.createElement(WorkerSubagent, { source, callId, phase: 'result', block }));
   }
 
   const running = { state: 'running', at, label: '检查 CSS 横向溢出', lastTool: 'Grep', toolCount: 7 };

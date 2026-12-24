@@ -1,0 +1,9 @@
+{
+  "extends": "../../src/official/tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "typed",
+    "outDir": "generated",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"]
+  },
+  "include": ["typed/**/*.ts"]
+}

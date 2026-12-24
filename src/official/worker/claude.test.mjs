@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { sdkMainEvent, sdkToolInputDelta } from '../generated/worker/claude-messages.js';
 import { parseWorkerHandoff } from './handoff.mjs';
+import { createChatInput } from './chat-input.mjs';
+import { ClaudeWorkerError } from './errors.mjs';
+import { isClaudeNoResponseMarker } from './transcript.mjs';
 import { ClaudeContextWindowError, ClaudeSessionUnavailableError, createSdkChatTranscript, sdkExecutionError, sdkExecutionEvent, sdkInputs, sdkSessionFailure } from './claude.mjs';
 
 test('worker handoffs accept bounded evidence and reject host metadata or invalid references', () => {
@@ -34,6 +38,22 @@ test('Claude records the SDK turn limit even when the error subtype is generic',
   assert.match(sdkExecutionError('rate_limit', {}).message, /当前繁忙/u);
   assert.equal(sdkExecutionError('max_output_tokens', {}).diagnosticCode, 'SDK_MAX_OUTPUT_TOKENS');
   assert.match(sdkExecutionError(undefined, { stop_reason: 'max_tokens' }).message, /输出长度上限/u);
+});
+
+test('SDK failures keep Worker error identity and map only bounded diagnostics', () => {
+  for (const [reason, status] of [
+    ['invalid_request', 400], ['authentication_failed', 401], ['billing_error', 402], ['rate_limit', 429],
+  ]) {
+    const failure = sdkExecutionError(reason, { subtype: 'error_during_execution' });
+    assert.ok(failure instanceof ClaudeWorkerError);
+    assert.equal(failure.status, status);
+    assert.equal(failure.diagnosticCode, 'SDK_' + reason.toUpperCase());
+  }
+  const failure = sdkExecutionError('secret reason', { subtype: 'secret subtype', errors: ['private details', 'x'.repeat(65)] });
+  assert.equal(failure.diagnosticCode, 'SDK_EXECUTION_FAILED');
+  assert.equal(failure.sdkSubtype, undefined);
+  assert.equal(failure.sdkErrorCode, undefined);
+  assert.doesNotMatch(failure.message, /secret|private/u);
 });
 
 test('only an explicit context rejection of the first unchanged prompt can restart a resumed SDK session', () => {
@@ -157,6 +177,47 @@ test('Worker transcript streams readable reasoning and visible text and acknowle
   assert.deepEqual(events.at(-1), { type: 'chat-turn', inputIds: ['first', 'follow-up'], status: 'completed', output: 'Result',
     assistantId: 'msg_1', assistantIds: ['msg_1'], usage: { inputTokens: 23, outputTokens: 4, cacheReadTokens: 8,
       cacheWriteTokens: 3, reasoningTokens: 2, complete: true } });
+});
+
+test('tool input progress and incomplete frames never finish a turn or expose arguments', async () => {
+  const events = [];
+  const observe = createSdkChatTranscript(new Set(['input']), event => events.push(event));
+  const frame = delta => ({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta } });
+  const tool = frame({ type: 'input_json_delta', partial_json: '{"path":' });
+  assert.equal(sdkToolInputDelta(tool), true);
+  assert.equal(sdkToolInputDelta(frame({ type: 'text_delta', partial_json: 'unexpected' })), false);
+  assert.deepEqual(sdkExecutionEvent(tool, 'waiting-model'), { type: 'execution', stage: 'receiving-model' });
+  for (const message of [frame(undefined), frame({ type: 'input_json_delta' }), frame({ type: 'signature_delta' }),
+    { ...tool, parent_tool_use_id: 'child' }, { type: 'system', subtype: 'future', result: 'private' }]) {
+    assert.equal(sdkExecutionEvent(message, 'waiting-model'), undefined);
+    await observe(message);
+  }
+  await observe(tool);
+  await observe({ type: 'system', subtype: 'compact_boundary' });
+  assert.deepEqual(events, []);
+  await observe({ type: 'result', subtype: 'error_during_execution', user_message_uuid: 'input',
+    usage: { input_tokens: 3, output_tokens: 0 }, errors: ['cancelled'] });
+  assert.equal(events.at(-1).status, 'failed');
+  assert.equal(events.at(-1).usage.complete, false);
+  assert.equal(events.at(-1).usage.outputTokens, 0);
+});
+
+test('only the main SDK result settles a turn and only a main boundary resets compaction', () => {
+  const normalize = message => sdkMainEvent(message, isClaudeNoResponseMarker);
+  const boundary = { type: 'system', subtype: 'compact_boundary' };
+  const child = { ...boundary, parent_tool_use_id: 'tool' };
+  assert.equal(normalize(child), undefined);
+  assert.equal(sdkExecutionEvent(child, 'compacting'), undefined);
+  assert.deepEqual(normalize(boundary), { type: 'compact', boundary });
+  assert.equal(normalize({ type: 'system', subtype: 'future', result: 'looks complete' }), undefined);
+  assert.equal(normalize({ type: 'assistant', parent_tool_use_id: 'tool' }), undefined);
+  assert.equal(normalize({ type: 'assistant', message: { model: '<synthetic>',
+    content: [{ type: 'text', text: 'No response requested.' }] } }), undefined);
+  const failure = normalize({ type: 'assistant', error: 'overloaded', message: { content: [{ type: 'text', text: 'private' }] } });
+  assert.deepEqual(failure, { type: 'assistant', error: 'overloaded', progressed: false, text: '' });
+  const usage = { input_tokens: 0, output_tokens: 0 };
+  assert.deepEqual(normalize({ type: 'result', subtype: 'success', is_error: true, usage }),
+    { type: 'result', complete: false, usage });
 });
 
 test('project steering is acknowledged at its first top-level model request and respects result boundaries', async () => {
@@ -298,4 +359,49 @@ test('Claude request guidance follows only the individual voice input in a mixed
     'Normal typing',
     [{ type: 'text', text: 'Next voice input' }, { type: 'text', text: '<voice-reply-guidance>\nSecond style\n</voice-reply-guidance>' }],
   ]);
+});
+
+test('SDK input preserves image and instruction order and records only acknowledged messages', async t => {
+  const submitted = new Set();
+  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'YWJj' } };
+  const messages = (async function* () {
+    yield { id: 'first', text: 'duplicate' };
+    yield { id: 'next', text: 'follow-up' };
+  })();
+  const calls = [];
+  const input = sdkInputs('look', 'first', messages, t.signal, submitted, true, 'brief', [image], async id => {
+    calls.push(id);
+    assert.ok(!submitted.has(id));
+    if (id === 'next') throw new Error('receipt unavailable');
+  }, ['A', 'B']);
+  assert.deepEqual((await input.next()).value.message.content, [
+    { type: 'text', text: 'look' }, image, { type: 'text', text: 'A' }, { type: 'text', text: 'B' },
+    { type: 'text', text: '<voice-reply-guidance>\nbrief\n</voice-reply-guidance>' },
+  ]);
+  await assert.rejects(input.next(), /receipt unavailable/u);
+  assert.deepEqual(calls, ['first', 'next']);
+  assert.deepEqual([...submitted], ['first']);
+});
+
+test('memory input is a single plain SDK message with no submission ID', async t => {
+  const input = sdkInputs('organize', undefined, undefined, t.signal);
+  assert.deepEqual((await input.next()).value, {
+    type: 'user', session_id: '', parent_tool_use_id: null, message: { role: 'user', content: 'organize' },
+  });
+  assert.equal((await input.next()).done, true);
+});
+
+test('chat input drains queued and live messages and closes only after the last input settles', async t => {
+  const queue = createChatInput({ id: 'first' }, [{ id: 'second', text: 'queued', state: 'queued' }], t.signal);
+  const messages = queue[Symbol.asyncIterator]();
+  assert.deepEqual((await messages.next()).value, { id: 'second', text: 'queued' });
+  const waiting = messages.next();
+  queue.push({ id: 'third', text: 'live', replyGuidance: 'brief' });
+  assert.deepEqual((await waiting).value, { id: 'third', text: 'live', replyGuidance: 'brief' });
+  queue.settle(['first', 'second']);
+  assert.equal(queue.open, true);
+  const closing = messages.next();
+  queue.settle(['third']);
+  assert.equal((await closing).done, true);
+  assert.equal(queue.open, false);
 });

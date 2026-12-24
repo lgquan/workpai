@@ -1289,6 +1289,62 @@ test('a changed model invalidates the delayed attempt and repeated failures cons
   assert.equal(failed.calls.length, 2);
 });
 
+test('one restart drain admits independent project chats, serializes siblings and ignores duplicate wakeups', { timeout: 5000 }, async t => {
+  const barrier = Promise.withResolvers();
+  const calls = [];
+  const fixture = await workerFixture(t, async input => {
+    calls.push(input.prompt);
+    await Promise.race([barrier.promise, once(input.signal, 'abort')]);
+    input.signal.throwIfAborted();
+    return { text: input.prompt, sessionId: randomUUID() };
+  });
+  const conversationId = 'session-main';
+  const scope = { conversationId, cwd: fixture.workspace, workerId: projectWorkerId, resolveModel: () => selectedModel };
+  await fixture.service.createWorkerSession({ ...scope, id: randomUUID(), text: 'initial' });
+  await fixture.restart(state => {
+    const template = state.tasks[0];
+    state.tasks = ['first', 'sibling', 'other'].map((text, index) => {
+      const id = randomUUID();
+      return { ...template, id, prompt: text, attemptInputId: id, status: 'queued', phase: 'queued',
+        conversationId: index === 2 ? 'session-unused' : conversationId,
+        chatInputs: [{ id, text, state: 'queued', at: template.createdAt }] };
+    });
+  });
+  calls.length = 0;
+  fixture.service.recoverFollowUps();
+  fixture.service.recoverFollowUps();
+  const waitFor = async count => {
+    for (let n = 0; n < 100 && calls.length < count; n++) await delay(10);
+    assert.equal(calls.length, count);
+  };
+  try {
+    await waitFor(2);
+    assert.deepEqual([...calls].sort(), ['first', 'other']);
+  } finally { barrier.resolve(); }
+  await waitFor(3);
+  assert.equal(calls[2], 'sibling');
+});
+
+test('restart retires unsent follow-ups for archived conversations without dispatch', async t => {
+  const calls = [];
+  const fixture = await workerFixture(t, async input => {
+    calls.push(input.prompt);
+    return { text: input.prompt, sessionId: sdkSession };
+  });
+  const { id } = await fixture.service.dispatch({ workerName: '开发专家', conversationId: 'session-main',
+    workspace: fixture.workspace, prompt: '原任务', submissionId: 'archived', modelSelection: selectedModel });
+  fixture.archivedSessionIds.push('session-main');
+  await fixture.restart(state => {
+    state.tasks[0].chatInputs.push({ id: randomUUID(), text: '待发送', followUpRequestId: 'waiting',
+      state: 'queued', at: new Date().toISOString() });
+  });
+  calls.length = 0;
+  fixture.service.recoverFollowUps();
+  for (let n = 0; n < 100 && fixture.service.getTask(id).continuation.state === 'queued'; n++) await delay(10);
+  assert.equal(fixture.service.getTask(id).continuation.state, 'not-delivered');
+  assert.deepEqual(calls, []);
+});
+
 test('a pending Claude project message survives shutdown and starts once after recovery', async t => {
   const entered = Promise.withResolvers();
   const calls = [];

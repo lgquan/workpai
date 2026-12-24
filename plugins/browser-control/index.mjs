@@ -1,1 +1,1 @@
-export function apply() {}
+export { apply } from './generated/index.js';

@@ -106,6 +106,31 @@ test('attributes model output, retries and overlapping tools to their own Claude
   assert.equal(latest('html').phase, 'receiving-text');
 });
 
+test('conflicting child tool IDs and superseded model responses never claim another child’s progress', async () => {
+  const events = [];
+  const progress = createClaudeProgress(new Set(), event => events.push(event));
+  for (const agentId of ['first', 'second']) {
+    await progress.observe({ type: 'system', subtype: 'task_started', task_type: 'local_agent', task_id: agentId });
+    for (const id of [agentId, 'shared']) {
+      const tool = { agentId, id, tool: 'Read' };
+      await progress.beginChildTool(tool);
+      await progress.settleChildTool({ ...tool, state: 'completed' });
+    }
+  }
+  const start = (requestId, ...toolResultIds) => progress.modelActivity({ type: 'start', requestId, toolResultIds });
+  await start('ambiguous', 'shared', 'first');
+  await start('old', 'first');
+  await start('current', 'first');
+  events.length = 0;
+  for (const requestId of ['ambiguous', 'old']) {
+    await progress.modelActivity({ type: 'output', requestId, outputKind: 'text' });
+    await progress.modelActivity({ type: 'end', requestId });
+  }
+  await progress.modelActivity({ type: 'output', requestId: 'current', outputKind: 'reasoning' });
+  await progress.modelActivity({ type: 'end', requestId: 'current' });
+  assert.deepEqual(events.map(({ id, phase }) => [id, phase]), [['first', 'reasoning'], ['first', 'waiting-next']]);
+});
+
 test('projects only acknowledged checklist changes in the main Claude thread', async () => {
   const events = [];
   const progress = createClaudeProgress(new Set(['first-input', 'next-input']), event => events.push(event));

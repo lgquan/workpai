@@ -21,7 +21,7 @@ Trace the affected action from its UI entry point to the service that owns the s
 | Voice calls | [Voice plugin](plugins/voice/) and [host integration](src/official/voice-host.mjs) |
 | Settings, composer, or chat layout | [Desktop UI plugin](plugins/ui/) and [style registration](plugins/ui/index.mjs) |
 
-`npm run dev` starts the desktop under `src/official/`. The `src/desktop/` entry runs only in the classic development UI.
+`npm run dev` starts the desktop under `src/official/`. The `src/desktop/` entry runs only in the classic development UI. Stable `.mjs` and `.cjs` files remain as bootstraps or compatibility adapters. Edit maintained implementations under `typed/` and never edit generated output.
 Keep DSH customizations in the repository's adapters and plugins so dependency reinstalls preserve them.
 
 ## Preserve conversation boundaries
@@ -50,7 +50,8 @@ npm run dev
 Keep the same shell and profile to test persistence across restarts. Quit from the system tray to stop the app fully.
 Use a sample workspace and synthetic conversations. Remove credentials, private paths, and personal data from fixtures, logs, and screenshots before sharing them.
 
-Choose checks for the affected behavior. Run nearby `*.test.mjs` files with `node --test`.
+Run `npm run typecheck` and `npm run build` before testing a fresh checkout. Use `npm run test:list` to inspect the runtime test and generated-module mapping, then run `npm test` for the full runtime suite. After editing host TypeScript, regenerate its JavaScript with `npm run build:host`. Edit the sources under `src/official/typed/` and leave `generated/` out of commits.
+Choose checks for the affected behavior. The unified runner only passes `.test.mjs` and `.test.js` files to Node. Static contracts under `test/types/` are checked by `npm run typecheck`.
 For Marina and desktop UI changes, run the focused regression suite.
 
 ```powershell

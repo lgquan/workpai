@@ -9,6 +9,7 @@ import { Session } from '@deepseek-ai/dsh-session-store';
 import { testDataService } from '../test/session-fixture.mjs';
 import { answerTaskQuestion } from './task-question.mjs';
 import { createNativeTaskQuestions } from './native-task-question.mjs';
+import { createProjectRouter } from '../project-router.mjs';
 import { createWorkspaceProjects } from '../workspace-projects.mjs';
 
 test('task questions retrieve older keyword matches, follow recorded sources, and limit clickable references', async () => {
@@ -29,10 +30,7 @@ test('task questions retrieve older keyword matches, follow recorded sources, an
   assert.deepEqual(answer.references, [{ id: 'first', title: '交付 PDF' }, { id: 'follow-up', title: '渲染图片' }]);
 });
 
-test('removing a workspace clears its assistant records, cancels requests and recovers missed cleanup', async t => {
-  const dataRoot = await mkdtemp(join(tmpdir(), 'workpai-project-assistant-'));
-  const historyPath = join(dataRoot, 'project-assistant', 'history.sqlite');
-  const legacyPath = join(dataRoot, 'task-questions.sqlite');
+function assistantContext(dataRoot) {
   const workspaces = new Map(['remove', 'keep', 'missed'].map(id => [id, { id, path: join(dataRoot, id) }]));
   const agents = new Map();
   const projections = new Map([['workpai-task-question-previous', 'old question'], ['session-claude', 'keep']]);
@@ -55,6 +53,70 @@ test('removing a workspace clears its assistant records, cancels requests and re
     logger: { warn: error => assert.fail(error) },
     emit() {},
   };
+  return { ctx, agents, workspaces, projections };
+}
+
+async function submitPrompt(native, sessionId, requestId, text) {
+  const method = 'session/prompt';
+  const response = await native.handleRequest(new Request(`http://localhost/api/${method}`, {
+    method: 'POST', body: JSON.stringify({ type: 'client-request', rpcId: 'fixture', method,
+      payload: { args: { request: { requestId, sessionId, mode: 'queue', content: [{ type: 'text', text }] } } } }),
+  }));
+  return (await response.json()).result;
+}
+
+test('project assistant preserves disjoint DSH cache counts across storage and replay', { timeout: 15_000 }, async t => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'workpai-assistant-usage-'));
+  const historyPath = join(dataRoot, 'project-assistant', 'history.sqlite');
+  const { ctx, agents } = assistantContext(dataRoot);
+  const sample = { inputTokens: 12, outputTokens: 7, cacheReadTokens: 4, cacheWriteTokens: 4, reasoningTokens: 3 };
+  ctx.llm = { async *stream() {
+    yield { type: 'text-delta', index: 0, text: '回答内容' };
+    yield { type: 'usage', usage: sample };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  } };
+  const workers = { projectWorkerWorkspace: () => true, listTasks: () => [] };
+  const router = createProjectRouter(ctx, workers);
+  const open = () => createNativeTaskQuestions(ctx, workers, undefined, undefined, dataRoot, router);
+  let native = open();
+  t.after(async () => {
+    native.close();
+    await router.close();
+    await rm(dataRoot, { recursive: true, force: true });
+  });
+  // Old rows lack a format marker. Preserve their existing interpretation and stored values.
+  const previous = JSON.stringify({ inputTokens: 10, outputTokens: 5, cacheReadTokens: 2, complete: true });
+  {
+    using db = new DatabaseSync(historyPath);
+    db.prepare(`INSERT INTO task_question_turns
+      (conversationId, requestId, question, askedAt, status, answer, answeredAt, usage)
+      VALUES ('workspace:keep', 'old', 'old', '2026-01-01T00:00:00Z', 'completed', 'done', '2026-01-01T00:00:01Z', ?)`).run(previous);
+  }
+  const session = async () => (await native.prepareProject('keep', t.signal)).sessionId;
+  const usage = id => agents.get(id).session.snapshotEvents().filter(event => event.type === 'assistant/attempt')
+    .map(event => event.data.stream[0].chunk.usage);
+  const id = await session();
+  assert.equal((await submitPrompt(native, id, 'next', '查进度')).ok, true);
+  await agents.get(id).whenIdle();
+  const expected = [
+    { inputTokens: 8, outputTokens: 5, cacheReadTokens: 2, totalTokens: 15 },
+    { ...sample, totalTokens: 27 },
+  ];
+  assert.deepEqual(usage(id), expected);
+  native.close();
+  native = open();
+  assert.deepEqual(usage(await session()), expected);
+  using db = new DatabaseSync(historyPath, { readOnly: true });
+  const rows = db.prepare('SELECT usage FROM task_question_turns ORDER BY rowid').all();
+  assert.equal(rows[0].usage, previous);
+  assert.deepEqual(JSON.parse(rows[1].usage), { ...sample, inputTokens: 20, requests: 1, complete: true });
+});
+
+test('removing a workspace clears its assistant records, cancels requests and recovers missed cleanup', async t => {
+  const dataRoot = await mkdtemp(join(tmpdir(), 'workpai-project-assistant-'));
+  const historyPath = join(dataRoot, 'project-assistant', 'history.sqlite');
+  const legacyPath = join(dataRoot, 'task-questions.sqlite');
+  const { ctx, agents, workspaces, projections } = assistantContext(dataRoot);
   const pending = Promise.withResolvers();
   let requestSignal;
   const router = { async answer({ question, signal, workspaceId, onActivity }) {
@@ -83,14 +145,7 @@ test('removing a workspace clears its assistant records, cancels requests and re
   });
   const signal = new AbortController().signal;
   const session = async id => (await native.prepareProject(id, signal)).sessionId;
-  async function submit(sessionId, requestId, text) {
-    const method = 'session/prompt';
-    const response = await native.handleRequest(new Request(`http://localhost/api/${method}`, {
-      method: 'POST', body: JSON.stringify({ type: 'client-request', rpcId: 'fixture', method,
-        payload: { args: { request: { requestId, sessionId, mode: 'queue', content: [{ type: 'text', text }] } } } }),
-    }));
-    return (await response.json()).result;
-  }
+  const submit = (sessionId, requestId, text) => submitPrompt(native, sessionId, requestId, text);
   async function removeProject(id, allowed = true) {
     const pathname = '/api/workspace/delete';
     const request = new Request(`http://localhost${pathname}`, {

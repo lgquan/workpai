@@ -5,7 +5,10 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { Script, runInNewContext } from 'node:vm';
+import { Context } from '@deepseek-ai/cordis';
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
+import { SessionDataService } from '@deepseek-ai/dsh-session-data';
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection';
 import { Session } from '@deepseek-ai/dsh-session-store';
 import { createTestSession, testDataService } from '../test/session-fixture.mjs';
 import { SESSION_LOG_FILENAME } from '@deepseek-ai/dsh-session-log-export';
@@ -15,6 +18,8 @@ import { handleWorkerRequest } from './api.mjs';
 import { WorkerError } from './errors.mjs';
 import { createNativeWorkerConversations, projectResumeProjection } from './native-conversation.mjs';
 import { workerComposerAdapter } from './native-composer.mjs';
+import { workerTrajectoryTimingProjection } from './native-trajectory.mjs';
+import { workerPerformanceProjection } from './performance.mjs';
 import { projectChatEvent } from '../project-chat.mjs';
 import { projectRouterReply } from '../project-router.mjs';
 
@@ -372,6 +377,77 @@ test('a delayed title respects manual renames, archive, and cancellation', async
       }
     });
   }
+});
+
+test('reopening a project rebuilds DSH timings, task anchors, resumable work and usage exactly once', async () => {
+  const startedAt = '2026-12-09T01:00:00.000Z';
+  const firstOutputAt = '2026-12-09T01:00:00.500Z';
+  const finishedAt = '2026-12-09T01:00:02.000Z';
+  const contextUsage = { usedTokens: 25, contextWindow: 100_000 };
+  const performance = { llmMs: 2000, toolMs: 0, ttftMs: 500, ttftSteps: 1, decodeMs: 1500, decodeTokens: 12 };
+  const snapshot = JSON.stringify({
+    entries: [
+      { id: 'user:input-a', type: 'user', taskId: 'task-a', text: 'Find report', state: 'accepted', at: startedAt },
+      { id: 'assistant:msg-a:session-a', type: 'assistant', text: 'Found.', at: finishedAt },
+    ],
+    session: { status: 'interrupted', resumeTaskId: 'task-a' }, model, contextUsage, performance,
+    turnMetrics: [{ inputIds: ['input-a'], assistantId: 'assistant:msg-a:session-a',
+      requests: [{ assistantId: 'msg-a', startedAt, firstOutputAt, finishedAt }] }],
+  });
+  // The host rebuilds this transient DSH view from the Worker snapshot each time it starts.
+  async function reopen() {
+    const runtime = new Context();
+    let workers;
+    let session;
+    try {
+      await runtime.plugin(SessionDataService).await();
+      await runtime.plugin(SessionProjectionRegistry).await();
+      for (const projection of [workerTrajectoryTimingProjection, projectResumeProjection, workerContextProjection, workerPerformanceProjection]) {
+        await runtime.sessionProjections.register(projection);
+      }
+      workers = createNativeWorkerConversations({
+        sessionData: runtime.sessionData,
+        sessions: {
+          prepare: (data, options) => Session.fromData(data, options),
+          enter(value) { session = value; return () => {}; }, announce() {},
+        },
+        workspaceRegistry: { archivedSessionIds: [scope.conversationId] },
+        agents: { enter: () => () => {} }, emit() {}, logger: { warn: assert.fail },
+      }, {
+        onWorkerChanged: () => () => {},
+        readWorkerSession: async () => JSON.parse(snapshot),
+        listTasks: () => [{ id: 'task-a', projectWorker: true, title: 'Find report', prompt: 'Find report' }],
+      }, async () => model);
+      const request = { ...scope, direct: true, preview: true };
+      await workers.prepare(request);
+      await workers.prepare(request);
+      const events = await session.readEvents();
+      const records = events.filter(event => event.ignorable && event.type.startsWith('plugin:'));
+      assert.deepEqual(records.map(event => event.type), [
+        'plugin:workpai-worker/trajectory-timing', 'plugin:workpai/project-resume', 'plugin:workpai-worker/task',
+        'plugin:workpai-worker/context-usage', 'plugin:workpai-worker/session-performance',
+      ]);
+      const end = events.find(event => event.type === 'turn/end');
+      assert.deepEqual(records[2].data, {
+        id: 'task-a', taskId: 'task-a', workerName: 'WorkPai Worker', title: 'Find report', prompt: 'Find report',
+        turn: end.data.turn, anchorSeq: end.seq + 0.2, projectWorker: true, direct: true,
+      });
+      const reply = events.find(event => event.type === 'assistant/message');
+      const { values, error } = runtime.sessionProjections.snapshot(session);
+      assert.ifError(error);
+      assert.deepEqual(values, {
+        workPaiWorkerTrajectoryTiming: { [reply.seq]: {
+          startedAt: Date.parse(startedAt), firstOutputAt: Date.parse(firstOutputAt), finishedAt: Date.parse(finishedAt),
+        } },
+        workPaiProjectResume: 'task-a', workPaiWorkerContext: contextUsage, workPaiWorkerPerformance: performance,
+      });
+      return values;
+    } finally {
+      await workers?.close();
+      await runtime.fiber.dispose();
+    }
+  }
+  assert.deepEqual(await reopen(), await reopen());
 });
 
 test('restored project task cards include the sequence of their original turn end', async () => {
