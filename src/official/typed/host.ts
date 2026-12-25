@@ -324,6 +324,7 @@ export function bindHost({
         dataRoot, onReceipt: dailyUsage?.record, credentials: ctx.get('credentials'), workspaceRegistry: ctx.get('workspaceRegistry'), models: workerModels,
         openConnectors: (...args) => ctx.get('workPaiConnectors')?.openWorker(...args),
         workerOnly: true, worktrees: projectWorktrees, dispatchProjectWork, resolveProjectModel: resolveModel, diagnostics,
+        listProjectSkills: async (...args) => nativeWorkers?.listProjectSkills(...args) ?? [],
         readProjectSkill: (...args) => nativeWorkers?.readProjectSkill(...args),
         officePython: resolveOfficePython(process.env.DSH_PRIMARY_RUNTIME && resolve(process.env.DSH_PRIMARY_RUNTIME)),
         onProjectReply: (conversationId, event) => ctx.screenVoice.readAloud.update(conversationId, event),

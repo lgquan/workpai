@@ -1,6 +1,7 @@
 import { extname } from 'node:path';
 import { objectRecord } from './gateway-values.js';
 import { WorkerError } from './errors.js';
+import { systemSkills } from './system-skills.js';
 import { projectWorkerId } from './worker-session.js';
 
 const apiRoot = '/api/worker';
@@ -206,7 +207,7 @@ export function bindWorkerApi(isDirectProjectChat: ProjectChatPredicate, maxKnow
       }
       if (pathname === apiRoot + '/skill-market') {
         const id = searchParams.get('id') ?? undefined;
-        if (method === 'GET') return reply({ skills: await workers.marketSkills() });
+        if (method === 'GET') return reply({ skills: await workers.marketSkills(), systemSkills });
         if (method === 'DELETE') return reply({ skills: await workers.removeMarketSkill(id) });
         if (method === 'PUT') {
           const input = await readJson(request);

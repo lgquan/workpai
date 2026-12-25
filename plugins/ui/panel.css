@@ -444,6 +444,7 @@
 .workpai-skill-dialog-controls,
 .workpai-skill-dialog-footer { display: flex; align-items: center; gap: 8px; }
 .workpai-skill-dialog.workpai-skill-preview { width: min(560px, 100%); height: auto; grid-template-rows: auto; }
+.workpai-skill-dialog.workpai-skill-system { height: auto; max-height: min(720px, 85dvh); }
 .workpai-skill-preview .workpai-skill-dialog-footer { justify-content: flex-end; }
 .workpai-skill-dialog-top,
 .workpai-skill-dialog-footer { justify-content: space-between; }

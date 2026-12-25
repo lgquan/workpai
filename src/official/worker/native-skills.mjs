@@ -5,28 +5,36 @@ import { promisify } from 'node:util';
 import { resolvePwshPath } from '@deepseek-ai/dsh-pwsh-local';
 import { isUserInvocable, renderSkillContent } from '@deepseek-ai/dsh-skill';
 import { resolvePrimaryRuntime } from '@deepseek-ai/dsh-tool-workspace-dependencies';
+import { isOfficeSkill, windowsDiagnosisSkill } from '../generated/worker/system-skills.js';
 import { maxSkillBytes } from './skill-files.mjs';
 import { contains, workspacePath } from './workspace-path.mjs';
 
-export const windowsDiagnosisSkill = 'diagnose-windows-sandbox-acl';
+export { isOfficeSkill, windowsDiagnosisSkill };
 export const officeFormatSkills = ['office-docx', 'office-pptx', 'office-xlsx'];
 export const windowsDiagnosisApproval = 'WindowsSandboxDiagnosis';
 export const aclRepairTimeoutMs = 120_000;
-export const isOfficeSkill = skill => skill.provider === 'dsh-office' && skill.name === 'office';
 const runFile = promisify(execFile);
 
 export function slashSkillNames(text) {
   return [...new Set(Array.from(text.matchAll(/(^|\s)\/([a-z0-9]+(?:-[a-z0-9]+)*)(?=\s|$)/gu), match => match[2]))];
 }
 
+function skillRegistry(ctx, agent) {
+  return (agent && ctx.get('agentPresets')?.serviceFor(agent, 'skills')) ?? ctx.get('skills');
+}
+
+export async function listNativeSkills(ctx, agent, cwd, signal) {
+  return skillRegistry(ctx, agent)?.list({ cwd, scope: agent, signal }) ?? [];
+}
+
 export async function readNativeSkill(ctx, agent, cwd, name, signal, { model = false } = {}) {
-  const registry = (agent && ctx.get('agentPresets')?.serviceFor(agent, 'skills')) ?? ctx.get('skills');
+  const registry = skillRegistry(ctx, agent);
   const options = { cwd, scope: agent, signal };
   let skill = await registry?.get(name, options);
   // DSH now ships one Office skill. An exact match from another provider still wins.
   if (!skill && officeFormatSkills.includes(name)) {
     skill = await registry?.get('office', options);
-    if (skill?.provider !== 'dsh-office') return undefined;
+    if (!skill || !isOfficeSkill(skill)) return undefined;
   }
   if (!skill || (model ? !skill.invocation.modelInvocable : !isUserInvocable(skill))) return undefined;
   if (Buffer.byteLength(skill.content) > maxSkillBytes) throw new Error(`技能 ${name} 超过加载上限。`);

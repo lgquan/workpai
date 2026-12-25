@@ -3,6 +3,7 @@ import { access, glob, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { Script } from 'node:vm';
+import { stageWorkPaiHelp, verifyWorkPaiHelp } from './build-workpai-help.mjs';
 
 const compiler = createRequire(import.meta.url).resolve('typescript/bin/tsc');
 const projects = new Map([
@@ -34,9 +35,11 @@ export async function verifyStagedModules(root, directory) {
   for (const project of projects.values()) {
     await verifyOutput(join(root, project), join(directory, project, 'generated'));
   }
+  await verifyWorkPaiHelp(root, directory);
 }
 
-async function buildProject(source) {
+async function buildProject(root, project) {
+  const source = join(root, project);
   const staging = await mkdtemp(join(source, '.build-'));
   const output = join(source, 'generated');
   const next = join(staging, 'next');
@@ -51,6 +54,7 @@ async function buildProject(source) {
       new Script(script, { filename: path });
       await writeFile(path, script);
     }
+    if (project === projects.get('host')) await stageWorkPaiHelp(root, next);
     await verifyOutput(source, next);
     // Replace the whole tree so deleted or renamed modules never survive a successful build.
     await rename(output, previous).catch(error => {
@@ -70,5 +74,5 @@ async function buildProject(source) {
 if (import.meta.main) {
   const project = projects.get(process.argv[2]);
   if (!project) throw new Error('Expected a TypeScript project name: ' + [...projects.keys()].join(', '));
-  await buildProject(join(import.meta.dirname, '..', project));
+  await buildProject(join(import.meta.dirname, '..'), project);
 }

@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import type { SkillDefinition } from '@deepseek-ai/dsh-skill';
+import type { SkillDefinition, SkillSummary } from '@deepseek-ai/dsh-skill';
 import { limitWorkerAccess } from './access.js';
 import { taskFileAccess } from './attachments.js';
 import { createChatInput } from './chat-input.js';
+import { helpTool } from './claude-help.js';
 import type { WorkerImage } from './claude-inputs.js';
 import { diagnoseAclTool, loadOfficeSkillTool, readSkillResourceTool } from './claude-skill-tools.js';
 import type { ProjectSkills } from './claude-skills.js';
@@ -20,14 +21,18 @@ import { completedSourceEvidence, openingPrompt, promptWithSourceEvidence, promp
 import type { ExecutionTask, Knowledge, KnowledgeChange, KnowledgeScope, ProjectReply, RequestSample, RunOutput,
   SkillResult, Speech, TaskExecutorDependencies, TaskMetrics, TaskRuntime, TaskUpdate, WindowCheck } from './service-execute-types.js';
 import { boundedText, executionMessage } from './service-values.js';
-import { maxSkillSearchFieldLength, requestedSkillActions, skillAuthorId } from './skill-authoring.js';
+import { hasInstallCommand, marketInstallTargets, marketNames, maxSkillSearchFieldLength, requestedSkillActions, skillAuthorId } from './skill-authoring.js';
 import { skillFile } from './skill-files.js';
+import { skillTurnReceipts } from './skill-receipts.js';
+import { isOfficeSkill, isSystemNativeSkill, windowsDiagnosisSkill } from './system-skills.js';
+import { requestsIndependentReview, requestsTaskSettings, taskSettingsContext } from './task-assistants.js';
 import { mergeWorkerUsage, sdkTurnUsage, type WorkerUsage } from './usage.js';
 import { completedReplies, type WorkerTurnMetric } from './worker-history.js';
 import { updateGroupChecklist, updateWorkerChecklist, updateWorkerSubagent } from './worker-progress.js';
 import { assistantEntryId, interruptedAttempts, latestSessionContext, projectWorkerId, projectWorkerName,
   resumeSessionId, sameModel, sessionFields } from './worker-session.js';
 import { historySaveTool, unavailableOfficeTools, workspaceCommandApprovalMs } from './workspace-mcp.js';
+import { authorizeComputerUseAction } from './computer-use-policy.js';
 
 function canRetryFreshSession(error: unknown) {
   return typeof error === 'object' && error !== null && 'code' in error
@@ -49,8 +54,8 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
     openProjectLedger, lookupMemory, profilePrompt, projectKnowledgeGuidance, knowledge, knowledgeAdministratorId,
     projectKnowledgeIds, prepareKnowledgeOperation, managePersonalKnowledge, readPersonalKnowledge,
     skillEnabled, findWorkerSkills,
-    listSkills, skillDetails, manageSkills, readProjectSkill, slashSkillNames, isOfficeSkill,
-    windowsDiagnosisSkill, windowsDiagnosisApproval, prepareWindowsDiagnosis, runWindowsDiagnosis,
+    listSkills, skillDetails, manageSkills, listProjectSkills, readProjectSkill, slashSkillNames,
+    windowsDiagnosisApproval, prepareWindowsDiagnosis, runWindowsDiagnosis,
     initializeProjectInstructions, prepareProjectInstructions, temporaryWorkerPrompt, analysisScope,
     createDeliveryEvidence, parseWorkerHandoff, retryableInput, workerReplies, onProjectReply, publishWorker,
     publishWorkerReply, createWorkerOutput, saveGatewayReasoning, workerTurnMetrics, recordChatEvent,
@@ -177,8 +182,14 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
     const skillRequest = projectChat ? (skillReferences ? runtime.prompt.replace(skillReferences, '$1') : runtime.prompt)
       : task.workerId === skillAuthorId && (collectHandoff ? task.skillRequest : runtime.prompt);
     const skillActions = skillRequest ? requestedSkillActions(skillRequest) : [];
-    const verifySkillInstall = collectHandoff && skillActions.includes('install');
-    let skillInstallReceipt: SkillResult | undefined;
+    const verifySkillInstall = collectHandoff && !projectChat && skillActions.includes('install');
+    let selectedMarketIds: string[] | undefined;
+    const skillReceipts = skillTurnReceipts();
+    const installs: SkillResult[] = [];
+    let skillNotice: string | undefined;
+    runtime.skillAuthorization = new AbortController();
+    if (runtime.hasAdditionalInput) runtime.skillAuthorization.abort();
+    const skillSignal = AbortSignal.any([signal, runtime.skillAuthorization.signal]);
     let skillInstallError: unknown;
 
     const publish = () => publishWorker(task);
@@ -244,6 +255,14 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
       const files = visibleFiles.length ? taskFileAccess(attachments ?? unavailableFiles, visibleFiles, signal) : undefined;
       const currentTask = getTask(getState(), task.id);
       const reviewPlan = Boolean(runtime.planModeId);
+      const directSkills = projectChat && !manualCompact && !requestedSkills.length && runtime.prompt.trim() !== initializeProjectInstructions;
+      const independentReview = directSkills && (task.projectReview === true || requestsIndependentReview(runtime.prompt));
+      const restrictedTurn = reviewPlan || independentReview;
+      const taskSettings = directSkills && requestsTaskSettings(runtime.prompt)
+        ? await taskSettingsContext(deps.listTaskModels, {
+          provider: task.model?.provider, model: route.model ?? task.model?.model,
+          effort: reasoning.effort, efforts: reasoning.efforts,
+        }) : undefined;
       if (reviewPlan && getState().projectPlans?.[task.conversationId]?.id !== runtime.planModeId) {
         throw new WorkerError('计划模式已退出。', 409);
       }
@@ -275,7 +294,7 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
       const previousContextWindow = manualCompact && latestSessionContext(records, resume, task.model)?.contextWindow;
       const worker = resolveWorker(getState(), task.workerId);
       if (!worker) throw new WorkerError('找不到这个专家。', 404);
-      const access = limitWorkerAccess(currentTask.config.access,
+      const access = independentReview ? 'read-only' : limitWorkerAccess(currentTask.config.access,
         workerAccess(getState(), currentTask, worker, currentTask.attemptConversationId, task.attemptKind === 'legacy'));
       if (task.projectExecutionId && task.attemptKind !== 'chat' && access !== task.delegatedAccess) {
         throw new WorkerError('本阶段所需的专家权限已收窄，请检查授权后重跑。', 403);
@@ -331,15 +350,31 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
       const resolveNativeSkill = (name: string, toolSignal: AbortSignal, options?: { model: true }) =>
         readProjectSkill?.(scope, cwd, name, toolSignal, options);
       const nativeSkills: SkillDefinition[] = [];
-      if (projectChat && runtime.fromProjectComposer && readProjectSkill && !manualCompact && !initializeInstructions) {
+      const useProjectSkills = projectChat && !manualCompact && !initializeInstructions;
+      if (useProjectSkills && runtime.fromProjectComposer && readProjectSkill) {
         for (const name of slashSkillNames(runtime.prompt)) {
           if (['plan', 'compact', 'init-project'].includes(name)) continue;
           const skill = await resolveNativeSkill(name, signal);
           if (skill && !nativeSkills.some(item => item.name === skill.name)) nativeSkills.push(skill);
         }
       }
-      const diagnosis = nativeSkills.find(skill => skill.name === windowsDiagnosisSkill && skill.provider === 'dsh-windows-acl');
-      const historySource: ClaudeWorkerOptions['historySource'] = projectChat && !reviewPlan && !manualCompact && !initializeInstructions && access !== 'read-only' ? {
+      let defaultNativeSkills: SkillSummary[] = [];
+      if (useProjectSkills && listProjectSkills) {
+        // Discover tool resources once. Never load a namesake's body or block chat on a slow provider.
+        const discovery = AbortSignal.any([signal, AbortSignal.timeout(1500)]);
+        try {
+          const summaries = await listProjectSkills(scope, cwd, discovery);
+          defaultNativeSkills = summaries.filter(skill => isSystemNativeSkill(skill) && skill.invocation.modelInvocable
+            && (skill.name !== windowsDiagnosisSkill || process.platform === 'win32')
+            && !nativeSkills.some(selected => selected.name === skill.name));
+        } catch {
+          // The built-in instructions remain available even without the optional DSH tools.
+          signal.throwIfAborted();
+        }
+      }
+      const toolSkills = [...nativeSkills, ...defaultNativeSkills];
+      const diagnosis = toolSkills.find(skill => skill.name === windowsDiagnosisSkill && isSystemNativeSkill(skill));
+      const historySource: ClaudeWorkerOptions['historySource'] = projectChat && !restrictedTurn && !manualCompact && !initializeInstructions && access !== 'read-only' ? {
         async read(toolSignal) {
           const current = workerRecords(getState(), task.conversationId, task.workerId, workspace);
           const rows = await workerEntries(current, cwd, toolSignal, { view: 'source' });
@@ -352,8 +387,8 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
           if (limitWorkerAccess(latest.config.access, granted) === 'read-only') throw new WorkerError('当前会话只读。', 403);
         },
       } : undefined;
-      const canDiagnose = diagnosis && process.platform === 'win32' && !reviewPlan && access !== 'read-only';
-      const canVerify = projectChat && !reviewPlan && !analysisOnly && !projectPlanning && !(collectHandoff && task.projectReview)
+      const canDiagnose = diagnosis && process.platform === 'win32' && !restrictedTurn && access !== 'read-only';
+      const canVerify = projectChat && !restrictedTurn && !analysisOnly && !projectPlanning && !(collectHandoff && task.projectReview)
         && !manualCompact && !initializeInstructions && Boolean(attachments?.saveImage);
       const canCaptureWindow = canVerify && Boolean(captureTestWindow);
       const controlled = canCaptureWindow && windowTasks && !isStandalone?.(registeredWorkspace(workspace));
@@ -370,7 +405,11 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
           signal: live, driver: windowDriver, controlled,
           onClose: () => approvals.delete(controller),
           async approve(target, approvalSignal, step, control) {
-            if (!valid()) return false;
+            if (!valid()) return { allowed: false, decision: 'deny' as const };
+            const authorization = authorizeComputerUseAction({ access, controlled, action: step.action, target: step.target,
+              value: step.value, direction: step.direction, control });
+            if (authorization.decision === 'auto') return authorization;
+            if (authorization.decision === 'deny' || authorization.decision === 'handoff') return authorization;
             const approved = await requestWorkerInteraction(task, runtime, interactionLifetime.signal, {
               toolUseId: 'window:' + randomUUID(), signal: approvalSignal,
               // Only the pending card needs the value. Do not copy it to the approval log.
@@ -378,18 +417,19 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
                 value: step.value, direction: step.direction },
             }, approvalCollection, { tool: controlled ? windowOperationApproval : windowCheckApproval,
               path: target.title, scope: target.path, ...(controlled && { windowAppId: target.windowAppId, windowAction: step.action, access }) }, interactionPolicy);
-            return approved === true && !approvalSignal.aborted && valid();
+            return { allowed: approved === true && !approvalSignal.aborted && valid(), decision: 'confirm' as const };
           },
           async handoff(target, waiting, uncertain) {
             if (valid()) await requestWorkerInteraction(task, runtime, interactionLifetime.signal, {
               toolUseId: 'window-handoff:' + randomUUID(), signal: waiting,
             }, approvalCollection, { tool: windowHandoff, path: target.title, uncertain }, interactionPolicy);
           },
-          record(target, action, outcome, durationMs) {
+          record(target, action, outcome, durationMs, decision) {
             const identity = target && [target.windowAppId, target.appId, target.path, target.pid, target.started, target.hwnd];
             void diagnostics?.write('info', 'app.worker.window', {
               category: 'feature', sessionId: task.conversationId, workspaceId: runtime.workspaceId, operationId: task.id,
-              stage: action, outcome, durationMs, ...(identity && { artifactId: browserFingerprint(JSON.stringify(identity)) }),
+              stage: action, outcome, durationMs, ...(decision && { decision }),
+              ...(identity && { artifactId: browserFingerprint(JSON.stringify(identity)) }),
             });
           },
         });
@@ -398,15 +438,16 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
         windowCheck ??= openWindowCheck();
         return windowCheck.run(input, toolSignal);
       };
-      const usesOfficeSkill = nativeSkills.some(isOfficeSkill);
+      const usesOfficeSkill = toolSkills.some(isOfficeSkill);
       translated = route.protocol === 'openai-completions';
       if (route.baseUrl) {
         // Claude resume may advertise previous MCP schemas even when the SDK now denies those tools.
-        const officeNames = manualCompact ? [] : officeToolNames({ officeKit: reviewPlan || initializeInstructions ? undefined : officeKit,
-          access, acceptsImages: route.acceptsImages, presentFiles: reviewPlan ? undefined : presentFiles });
+        const officeNames = manualCompact ? [] : officeToolNames({ officeKit: restrictedTurn || initializeInstructions ? undefined : officeKit,
+          access, acceptsImages: route.acceptsImages, presentFiles: restrictedTurn ? undefined : presentFiles });
         gateway = await startGateway({
           ...route, signal, onReceipt, onModelActivity: execution.onModelActivity, reasoning: reasoning.gateway, reasoningReplay: messages.reasoningReplay,
           excludedTools: new Set([...unavailableOfficeTools(officeNames),
+            ...(!useProjectSkills ? [helpTool] : []),
             ...(canTestWindow ? [] : [windowCheckTool]),
             ...(controlled ? [] : [operateWindowTool]),
             ...(canCaptureWindow ? [] : [windowScreenshotTool]),
@@ -414,7 +455,7 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
             ...(historySource ? [] : [historySaveTool]),
             ...(!canDiagnose ? [diagnoseAclTool] : []),
             ...(!usesOfficeSkill ? [loadOfficeSkillTool] : []),
-            ...(!usesOfficeSkill && !nativeSkills.some(skill => skill.name !== windowsDiagnosisSkill && skill.resourceBase?.kind === 'directory')
+            ...(!usesOfficeSkill && !toolSkills.some(skill => skill.name !== windowsDiagnosisSkill && skill.resourceBase?.kind === 'directory')
               ? [readSkillResourceTool] : []),
           ]),
           onReasoningRejection(message = reasoningRejectionMessage) { execution.onReasoningRejection(message); },
@@ -455,24 +496,26 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
         });
         return mounted;
       };
-      if (projectChat && !manualCompact && !reviewPlan && !initializeInstructions) {
+      if (projectChat && !manualCompact && !restrictedTurn && !initializeInstructions) {
         runtime.evidence = createDeliveryEvidence(task, original?.text);
       }
       const ledger = projectChat && !manualCompact && !initializeInstructions
         ? await openProjectLedger?.(task.conversationId, signal) : undefined;
-      const writeLedger = !reviewPlan && ledger?.write && ledger.write.bind(ledger);
+      const writeLedger = !restrictedTurn && ledger?.write && ledger.write.bind(ledger);
       const invokeWorker = (sessionId: string | undefined, prompt: string, images: WorkerImage[]) => run({
-        reviewPlan,
-        connectors: projectChat && !reviewPlan && !analysisOnly && !projectPlanning && !manualCompact && !initializeInstructions
+        reviewPlan, independentReview,
+        connectors: projectChat && !restrictedTurn && !analysisOnly && !projectPlanning && !manualCompact && !initializeInstructions
           ? openConnectors?.(registeredWorkspace(workspace)?.id, task.conversationId, signal, route.acceptsImages === true) : undefined,
         ...(ledger && { projectLedger: { read: ledger.read,
           write: writeLedger && (input => writeLedger(progressInputId ?? runtime.promptId, input)) } }),
         prompt: initializeInstructions ? '请初始化当前工作区的项目约定。' : prompt,
         promptId: task.recovery?.attemptId ?? runtime.promptId, messages: manualCompact ? undefined : runtime.input, manualCompact,
         projectWorker: projectChat,
-        ...(projectChat && access === 'full-access' && !reviewPlan && !manualCompact && !initializeInstructions
+        ...(projectChat && access === 'full-access' && !restrictedTurn && !manualCompact && !initializeInstructions
           && { localServices: localServices.scope(task.conversationId, task.id) }),
-        ...(nativeSkills.length && { nativeSkills, resolveNativeSkill, officePython }),
+        ...(nativeSkills.length && { nativeSkills }),
+        ...(defaultNativeSkills.length && { defaultNativeSkills }),
+        ...(usesOfficeSkill && { resolveNativeSkill, officePython }),
         ...(canDiagnose && { async diagnoseWindows(path, toolSignal) {
           const { target, script } = await prepareWindowsDiagnosis(diagnosis, cwd, path);
           const policy = currentPolicy(task.id);
@@ -487,8 +530,8 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
         } }),
         ...(continuation && { continuation }),
         ...(initializeInstructions && { proposeProjectInstructions }),
-        ...(!reviewPlan && !initializeInstructions && canDispatch && { startParallelWork }),
-        ...(projectChat && !reviewPlan && controlBrowser && !initializeInstructions && !manualCompact && {
+        ...(!restrictedTurn && !initializeInstructions && canDispatch && { startParallelWork }),
+        ...(projectChat && !restrictedTurn && controlBrowser && !initializeInstructions && !manualCompact && {
           sidebarBrowser: async (operation, input, toolSignal) => {
             const live = AbortSignal.any([signal, interactionLifetime.signal, ...(toolSignal ? [toolSignal] : [])]);
             const control = async (operation: string, input: Record<string, unknown>, lifetime = live, timeout = 120_000) => {
@@ -547,7 +590,8 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
         verbatimPrompt: !manualCompact && (task.origin === 'direct' || task.attemptKind === 'chat'),
         collectHandoff: collectHandoff && !reviewPlan && !initializeInstructions, projectPlanning, projectReview: collectHandoff && task.projectReview === true,
         systemPrompt: [projectChat ? task.config.prompt : worker.builtin ? worker.prompt : worker.temporaryScope ? temporaryWorkerPrompt : task.config.prompt,
-          projectChat && knowledge && projectKnowledgeGuidance, profilePrompt()].filter(Boolean).join('\n\n'),
+          projectChat && knowledge && projectKnowledgeGuidance, profilePrompt(), taskSettings,
+          independentReview && '本轮为独立审查，按 independent-review 的要求只读复核。'].filter(Boolean).join('\n\n'),
         ...(projectChat && !manualCompact && !initializeInstructions && lookupMemory && {
           lookupMemory: input => lookupMemory(task.conversationId, workspace, input, signal),
         }),
@@ -568,17 +612,31 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
               return readPersonalKnowledge(knowledge, input, libraryIds);
             },
           }),
-          ...(projectChat && !reviewPlan && { manageKnowledge: input => manageProjectKnowledge(knowledge, input) }),
-          ...(knowledgeAdmin && !reviewPlan && {
+          ...(projectChat && !restrictedTurn && { manageKnowledge: input => manageProjectKnowledge(knowledge, input) }),
+          ...(knowledgeAdmin && !restrictedTurn && {
             manageKnowledge: input => {
               signal.throwIfAborted();
               return managePersonalKnowledge(knowledge, input);
             },
           }),
         }),
-        ...(!manualCompact && !initializeInstructions && (projectChat || (!reviewPlan && skillActions.length > 0)) && {
+        ...(!manualCompact && !initializeInstructions && (projectChat || (!restrictedTurn && skillActions.length > 0)) && {
           skillManager: async input => {
+            const targets = input.ids ?? (input.id ? [input.id] : []);
             try {
+              if (independentReview && !['list', 'search', 'read', 'use'].includes(input.action)) {
+                throw new WorkerError('独立审查期间只读，不能修改技能。', 403);
+              }
+              if (projectChat && input.action === 'list' && input.scope === 'market') {
+                if (input.ids || input.source !== undefined || input.resources || input.id !== undefined) {
+                  throw new WorkerError('查市场请使用 query 和分页参数。');
+                }
+                return listSkills(input);
+              }
+              if (input.scope === 'market' && input.action !== 'install') throw new WorkerError('市场只支持查询和安装。');
+              if (input.action === 'install' && input.ids && !projectChat) {
+                throw new WorkerError('委托只支持单项安装。请在项目会话或临时聊天中批量安装。');
+              }
               if (projectChat && input.action === 'search') {
                 const topic = input.query?.trim();
                 const nextStep = input.nextStep?.trim();
@@ -598,23 +656,39 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
                 const skills = await findWorkerSkills(query, { rankCategory: false, maxDescriptionMatches: Infinity, limit: 10 });
                 return { skills, scope: 'library' };
               }
-              if (projectChat && input.action === 'list' && (reviewPlan || !skillActions.includes('list'))) {
+              if (projectChat && input.action === 'list' && (restrictedTurn || !skillActions.includes('list'))) {
                 if (input.query?.trim() && !skillActions.includes('list')) {
                   throw new WorkerError('按当前任务匹配技能请用 search，并提供 query 和 nextStep。');
                 }
-                return { ...await listSkills(input, { enabledOnly: reviewPlan }), scope: 'library' };
+                return { ...await listSkills(input, { enabledOnly: restrictedTurn }), scope: 'library' };
               }
               if (projectChat && input.action === 'read') {
-                if (!input.id || (!skillEnabled(input.id) && (reviewPlan || !skillActions.includes('read')))) {
+                if (!input.id || (!skillEnabled(input.id) && (restrictedTurn || !skillActions.includes('read')))) {
                   throw new WorkerError('该技能未启用。', 404);
                 }
                 return skillDetails(input.id);
               }
-              if (reviewPlan) throw new WorkerError('计划模式只允许查找和加载技能。', 403);
-              const result = await manageSkills(input, { request: skillRequest, workspace: cwd, signal, skillTarget: task.skillTarget });
-              if (input.action === 'install') skillInstallReceipt = result;
+              if (restrictedTurn) throw new WorkerError('计划模式只允许查找和加载技能。', 403);
+              skillSignal.throwIfAborted();
+              if (input.action === 'install' && selectedMarketIds?.length === 0) {
+                throw new WorkerError('本轮未确认安装目标，请重新选择。', 403);
+              }
+              if (selectedMarketIds && input.action === 'install' && input.scope !== 'market') {
+                throw new WorkerError('本轮仅确认了市场技能，不可换用其他来源。', 403);
+              }
+              const request = input.action === 'install' && input.scope === 'market' && selectedMarketIds
+                ? '从市场安装 ' + selectedMarketIds.join('、') : skillRequest;
+              if (input.source && (input.action === 'create' || input.action === 'install')) {
+                const root = await usableWorkspace(task.workspace);
+                const current = projectChat && worktrees ? await worktrees.executionDirectory(task.conversationId, root) : root;
+                if (current !== cwd) throw new WorkerError('执行目录已变更，请重新确认来源。', 409);
+              }
+              const result = await manageSkills(input, { request, workspace, executionDirectory: cwd, signal: skillSignal, skillTarget: task.skillTarget });
+              if (input.action === 'install') installs.push(result);
+              if (projectChat) skillReceipts.record(input.action, targets, result);
               return result;
             } catch (error) {
+              if (projectChat) skillReceipts.record(input.action, targets);
               if (input.action === 'install' && error && typeof error === 'object' && 'message' in error) {
                 skillInstallError = error.message;
               }
@@ -622,19 +696,45 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
             }
           },
         }),
-        ...(projectChat && !manualCompact && !initializeInstructions && {
-          projectSkills: { mount: mountProjectSkill, enabled: skillEnabled, requested: requestedSkills },
+        ...(useProjectSkills && {
+          onHelpLookup: skillReceipts.onHelpLookup,
+          projectSkills: { enabled: skillEnabled, requested: requestedSkills, async mount(id, prepare) {
+            try {
+              const skill = await mountProjectSkill(id, prepare);
+              skillReceipts.mounted(id, true);
+              return skill;
+            } catch (error) {
+              skillReceipts.mounted(id, false);
+              throw error;
+            }
+          } },
         }),
         skills: initializeInstructions ? [] : projectChat ? availableSkills
-          : reviewPlan ? [] : (worker.builtin ? worker.skills : task.config.skills).filter(name => skillEnabled(name)),
+          : restrictedTurn ? [] : (worker.builtin ? worker.skills : task.config.skills).filter(name => skillEnabled(name)),
         access: initializeInstructions ? 'read-only' : access, cwd, configDir, apiKey: gateway?.apiKey ?? route.apiKey,
         baseUrl: gateway?.baseUrl,
         gatewayMode: translated, model: route.model, sessionId, signal, contextWindow: route.contextWindow, requestContexts,
         subscribeModelActivity: execution.subscribeModelActivity,
         reasoning: reasoning.claude,
         previousContextWindow,
-        ...(!manualCompact && { requestUserQuestions: request => requestUserQuestions(task, runtime, interactionLifetime.signal, request) }),
-        ...(!reviewPlan && !manualCompact && !initializeInstructions && typeof checkBrowser === 'function' && {
+        ...(!manualCompact && { requestUserQuestions: async request => {
+          const marketQuestion = projectChat && !restrictedTurn && !request.agentId && skillRequest && hasInstallCommand(skillRequest)
+            ? request.questions.findIndex(question => question.question === '要安装哪些市场技能？') : -1;
+          // A pending, cancelled or qualified choice cannot fall back to the original request.
+          if (marketQuestion >= 0) selectedMarketIds = [];
+          const answers = await requestUserQuestions(task, runtime, interactionLifetime.signal, request);
+          if (marketQuestion >= 0 && skillRequest) {
+            const named = marketInstallTargets(skillRequest);
+            const answer = answers?.[marketQuestion];
+            const question = request.questions[marketQuestion];
+            if (answer?.selected.length && !answer.custom && answer.selected.every(id =>
+              marketNames.get(id) === id && (!named.size || named.has(id)) && question.options.some(option => option.label === id))) {
+              selectedMarketIds = answer.selected;
+            }
+          }
+          return answers;
+        } }),
+        ...(!restrictedTurn && !manualCompact && !initializeInstructions && typeof checkBrowser === 'function' && {
           checkBrowser: (input, toolSignal) => requestBrowserCheck(task, runtime, interactionLifetime.signal, input, toolSignal),
         }),
         ...(canVerify && {
@@ -647,21 +747,21 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
             return requestWindowScreenshot(task, runtime, interactionLifetime.signal, input, toolSignal, windowCheck);
           } }),
         }),
-        ...(access === 'read-only' && !reviewPlan && !initializeInstructions && !analysisOnly && !task.projectExecutionId && !task.projectPlanning && !manualCompact && {
+        ...(access === 'read-only' && !restrictedTurn && !initializeInstructions && !analysisOnly && !task.projectExecutionId && !task.projectPlanning && !manualCompact && {
           requestFileApproval: request => requestFileApproval(task, runtime, interactionLifetime.signal, request),
         }),
-        ...(workspaceTools && !reviewPlan && access === 'workspace-write' && !manualCompact && !initializeInstructions && commandApprovalPolicy(getState(), currentTask) && {
+        ...(workspaceTools && !restrictedTurn && access === 'workspace-write' && !manualCompact && !initializeInstructions && commandApprovalPolicy(getState(), currentTask) && {
           requestCommandAccess: (input, execute) => requestCommandApproval(task, runtime, interactionLifetime.signal, input, execute),
         }),
-        replyGuidance: runtime.replyGuidance, images, files, beginFileChanges: reviewPlan ? undefined : beginFileChanges,
-        historySource, workspaceTools: reviewPlan ? undefined : workspaceTools, reserveWrite: reviewPlan ? undefined : reserveWrite,
+        replyGuidance: runtime.replyGuidance, images, files, beginFileChanges: restrictedTurn ? undefined : beginFileChanges,
+        historySource, workspaceTools: restrictedTurn ? undefined : workspaceTools, reserveWrite: restrictedTurn ? undefined : reserveWrite,
         ...(projectChat && { onToolStart() {
           runtime.toolStarted = true;
           if (!runtime.replyGuidance) return;
           runtime.voiceToolStarted = true;
           notifyVoiceSpeech({ type: 'reset' });
         } }),
-        officeKit: initializeInstructions || reviewPlan ? undefined : officeKit, presentFiles: reviewPlan ? undefined : presentFiles,
+        officeKit: initializeInstructions || restrictedTurn ? undefined : officeKit, presentFiles: restrictedTurn ? undefined : presentFiles,
         acceptsImages: route.acceptsImages === true,
         async onInputSubmitted(id) {
           const input = getTask(getState(), task.id).chatInputs?.find(input => input.id === id);
@@ -724,8 +824,11 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
             let turnMetrics: WorkerTurnMetric | undefined;
             if (event.type === 'chat-turn') {
               runtime.health?.resetFailures(event.status);
+              skillNotice = skillReceipts.finish(event.output ?? '', ids.includes(runtime.promptId) ? runtime.prompt : undefined);
+              if (skillNotice && event.status === 'completed') event = { ...event, output: skillNotice };
               turnMetrics = workerTurnMetrics({ ...event, ...(projectChat && !manualCompact && { memoryTurn: new Date().toISOString() }) },
                 requestSamples, runtime.sessionId, translated);
+              if (turnMetrics && skillNotice && event.status === 'completed') turnMetrics.skillNotice = skillNotice;
               if (!ids.includes(runtime.promptId) && runtime.primaryOutcome) runtime.separateTurn = true;
               if (ids.includes(runtime.promptId)) {
                 publishProjectReply({ type: event.status === 'completed' ? 'finish' : 'cancel' });
@@ -736,8 +839,9 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
                   : { status: 'failed', progress: '任务执行失败。', error: '未能完成原任务。', result: '' };
               }
             }
+            const chatEvent = event;
             await transaction(draft => {
-              recordChatEvent(getTask(draft, task.id), runtime, event, ids, turnMetrics);
+              recordChatEvent(getTask(draft, task.id), runtime, chatEvent, ids, turnMetrics);
             }, () => {
               if (event.type === 'chat-turn') runtime.input.settle(event.inputIds);
             });
@@ -891,6 +995,8 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
       });
       signal.removeEventListener('abort', onStop);
     }
+    const skillInstallReceipt = installs.length > 1 ? installs : installs[0];
+    if (output) output.text = skillNotice ?? skillReceipts.finish(output.text, runtime.prompt) ?? output.text;
     await messages.persistReasoning(output?.sessionId ?? runtime.sessionId).catch((error: unknown) => { runError ??= error; });
 
     if (!translated && !attemptUsage && output?.usage) attemptUsage = sdkTurnUsage(output.usage, !runError);
@@ -908,6 +1014,7 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
     if (controller.signal.aborted) {
       const closed = isClosed();
       await updateTask(task.id, { ...terminal, status: closed ? 'interrupted' : 'cancelled',
+        ...(skillInstallReceipt && { result: boundedText('WorkPai 技能库安装回执：' + JSON.stringify(skillInstallReceipt), 30_000) }),
         progress: closed ? '应用关闭时任务中断。' : '任务已取消。', error: '' }, { delegatedOutcome });
     } else if (runError && !skillInstallReceipt) {
       const modelError = execution.failure(runError);

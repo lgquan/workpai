@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { Session } from '@deepseek-ai/dsh-session-store';
 import { testDataService } from '../test/session-fixture.mjs';
+import { handleWorkerRequest } from './api.mjs';
 import { createNativeWorkerConversations } from './native-conversation.mjs';
 
 const scope = { conversationId: 'session-lifecycle', workerId: 'worker-test', cwd: resolve('test-workspace') };
@@ -78,6 +79,36 @@ test('opening a native view rechecks archive state and cancellation after readin
   assert.equal(reads.length, 0);
   await worker.prepare({ ...direct, preview: true });
   assert.equal(reads.length, 1);
+});
+
+test('opening a project chat exposes agent state synchronously during session announcement', async t => {
+  const fallback = { ...model, model: 'previous' };
+  const { worker, workers, ctx, agents, reads } = fixture(t,
+    () => ({ entries: [], session: { status: 'running' } }), () => ({ ...metadata, model: fallback }));
+  const observations = [];
+  t.mock.method(ctx.sessions, 'announce', session => {
+    // DSH builds its session list summary synchronously on session/created.
+    const agent = agents.find(item => item.session === session);
+    observations.push({ status: agent.status, model: agent.model.current(), idle: agent.whenIdle() });
+  });
+  const query = { async observeSession() {
+    return { header: { cwd: scope.cwd }, events: [{ type: 'plugin:workpai/project-chat', data: { version: 2 } }],
+      [Symbol.dispose]() {} };
+  } };
+  const request = new Request(`https://test.local/api/worker/conversations/${scope.conversationId}/workers/workpai-project-worker/native`, {
+    method: 'POST', headers: { 'x-workpai-worker': '1', 'content-type': 'application/json' }, body: '{}',
+  });
+  const response = await handleWorkerRequest(workers, request, query, worker.prepare);
+  const result = await response.json();
+  assert.equal(response.status, 200, result.error);
+  assert.equal(result.sessionId, agents[0].id);
+  assert.equal(observations.length, 1);
+  assert.equal(observations[0].status, 'idle');
+  assert.deepEqual(observations[0].model, fallback);
+  await observations[0].idle;
+  assert.equal(reads.length, 1);
+  assert.equal(agents[0].status, 'running');
+  assert.deepEqual(agents[0].model.current(), model);
 });
 
 test('a failed announcement detaches both registrations and allows a clean retry', async t => {

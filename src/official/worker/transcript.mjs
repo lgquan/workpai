@@ -22,7 +22,8 @@ const maxToolChars = 4_000;
 const traceArgumentKeys = {
   Agent: ['description', 'subagent_type'], Task: ['description', 'subagent_type'], Skill: ['skill'],
   Read: ['offset', 'limit', 'pages'], Glob: ['pattern'], Grep: ['pattern', 'glob'],
-  mcp__workpai_skill_author__manage_skills: ['action', 'query', 'nextStep', 'id', 'offset', 'limit'],
+  mcp__workpai_skill_author__manage_skills: ['action', 'scope', 'query', 'nextStep', 'id', 'ids', 'offset', 'limit'],
+  mcp__workpai_help__lookup_workpai_help: ['query', 'topic'],
   mcp__workpai_workspace__save_from_history: ['action', 'ref', 'kind', 'language', 'block', 'path', 'offset'],
   mcp__workpai_workspace__office_render: ['input', 'pages', 'sheet', 'range'],
   mcp__workpai_workspace__office_convert: ['input', 'output', 'format', 'sheet'],

@@ -105,7 +105,8 @@ test('skill management imports, edits, toggles, and uninstalls a package through
   await manage('卸载这个技能', { action: 'remove', id });
   await assert.rejects(stat(dir), { code: 'ENOENT' });
   assert.ok(!(await service.marketSkills()).some(skill => skill.id === id));
-  assert.deepEqual(await manage('重新安装这个技能', { action: 'install', source }), { id, action: 'install', enabled: true });
+  await assert.rejects(manage('重新安装这个技能', { action: 'install', source }), /来源/u);
+  assert.deepEqual(await manage('重新安装 release.zip 技能', { action: 'install', source }), { id, action: 'install', enabled: true });
 });
 
 test('publishing saves a discoverable personal skill and preserves existing content', async t => {

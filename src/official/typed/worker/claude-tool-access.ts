@@ -6,6 +6,7 @@ import { anySearchInput, anySearchTool } from './anysearch.js';
 import { writeTools, type ToolPolicy } from './claude-permissions.js';
 import { browserToolName } from './claude-task-tools.js';
 import { clockToolName } from './clock.js';
+import { helpInput, helpTool } from './claude-help.js';
 import { contains, usablePath, workspacePath } from './workspace-path.js';
 
 export const readTools = ['Read', 'Glob', 'Grep'];
@@ -41,6 +42,7 @@ export async function toolInput(
   if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
   if (toolsOutsideTask.includes(name)) return undefined;
   if (name === clockToolName) return Object.keys(input).length === 0 ? input : undefined;
+  if (name === helpTool) return helpInput(input);
   if (name === anySearchTool) return hasSkill('anysearch') ? anySearchInput(input) : undefined;
   if (name === aihotTool) return hasSkill('aihot') ? aihotInput(input) : undefined;
   if (name === 'Skill') {

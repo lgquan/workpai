@@ -8,6 +8,12 @@
 
 后续新增功能和业务模块默认使用严格 TypeScript，并维护在对应工程的源码目录。宿主和多数插件使用 `typed/`，语音插件沿用 `plugins/voice/src/`。运行时 JavaScript 由构建生成。启动器、构建与发布脚本、稳定兼容入口、外部动态适配器和明确登记的回退实现可以继续使用 JavaScript，新增这类文件时应在代码评审或架构说明中记录原因。测试可以按运行边界使用 `.mjs` 或 `.js`，类型契约放在 `test/types/`。`generated/` 只保存构建输出，不作为源码编辑。
 
+## WorkPai 使用助手
+
+项目会话、临时聊天和 Marina 共用[本地指南查询](../src/official/typed/worker/workpai-help.ts)。Worker 在普通和计划模式中注册只读工具。Marina 通过[兼容入口](../src/official/worker/workpai-help.mjs)接入同一查询，无需建立项目会话或委托 Worker。工具只接受问题文字或主题编号，不读取用户目录或设置。
+
+[构建脚本](../scripts/build-workpai-help.mjs)从[使用指南](guide.md)提取带主题编号的章节，编译宿主时写入临时输出目录。它与其他构建脚本一样直接由 Node.js 执行。手册索引跟随应用代码更新，启动回退时使用对应版本的索引。构建或打包检查发现内容错误时停止。运行中若手册缺失或版本不一致，查询报告资料不可用，普通对话仍可继续。
+
 ## 一次项目请求
 
 1. Electron 提供窗口与本地静态资源。独立 Node.js 进程运行 Harness 工作区和设置服务。桌面入口见 [main.mjs](../src/main.mjs)。
@@ -35,7 +41,7 @@
 
 **Marina 通话与桌面控制**　普通通话开启共享后，按提问附上桌面截图。用户切换到「控制桌面」时，通话共享停止。[语音宿主](../src/official/voice-host.mjs)在启动和重连时核对 Marina 会话及当前模型的图片输入能力。[控制器](../src/official/marina-control.mjs)根据文字指令或增量转写管理[任务队列](../src/official/marina-queue.mjs)，结合前台控件和按需采集的画面选择下一步。[桌面执行器](../src/official/marina-desktop.mjs)复核现场，优先使用可用的 Windows UI Automation 控件，也可执行键鼠输入。用户可暂停、改口或停止。
 
-**Worker 单窗口操作**　[Worker 服务](../src/official/worker/service.mjs)默认在完全访问的执行轮提供 `check_test_window`。打开[指定窗口试用开关](guide.md#指定窗口操作试用)后，常规项目执行轮改用 `operate_window`。三个权限档位均需确认目标和每次操作。[会话管理](../src/official/worker/window-check.mjs)绑定本轮目标、授权和截图资格。[窗口执行器](../src/official/window-session.mjs)启动隔离的 DSH `cua-mcp` 进程，通过 UI Automation 读取控件、触发、选择、填写和滚动。派发前核对身份和控件状态，用户接管或撤销授权后断开连接。
+**Worker 单窗口操作**　[Worker 服务](../src/official/worker/service.mjs)默认在完全访问的执行轮提供 `check_test_window`。打开[指定窗口试用开关](guide.md#指定窗口操作试用)后，常规项目执行轮改用 `operate_window`。[权限策略](../src/official/typed/worker/computer-use-policy.ts)在只读时禁止点击、选择和填写，工作区内修改时逐次确认，完全访问时允许经过核验的普通本地动作自动执行。识别到高风险动作仍需确认，登录验证交给用户。[会话管理](../src/official/worker/window-check.mjs)绑定本轮目标、授权和截图资格。[窗口执行器](../src/official/window-session.mjs)启动隔离的 DSH `cua-mcp` 进程，通过 UI Automation 读取控件、触发、选择、填写和滚动。派发前核对身份和控件状态，用户接管或撤销授权后断开连接。
 
 **回复配图**　[截图选择器](../plugins/playwright-check/screenshots.mjs)只接受本轮工具返回的截图编号，按所选顺序引用原图或生成拼图。撤销窗口授权会移除待交付的窗口截图和包含它们的拼图。[历史投影](../src/official/worker/native-history.mjs)把成功交付的图片作为原生附件呈现在回复中。
 

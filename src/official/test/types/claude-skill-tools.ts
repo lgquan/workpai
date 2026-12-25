@@ -7,7 +7,7 @@ declare const native: Parameters<typeof bindSkillTools>[1];
 declare const skill: SkillDefinition;
 const { skillGuidance, createSkillAuthorServer, createNativeSkillTools } = bindSkillTools(authoring, native);
 const author = createSkillAuthorServer({
-  reviewPlan: true, projectSkills: { enabled: () => true }, skillUsageGuidance: skillGuidance(true),
+  reviewPlan: true, projectSkills: { enabled: () => true },
   skillManager(input) {
     const nextStep: string | undefined = input.nextStep;
     const offset: number | undefined = input.offset;
@@ -25,7 +25,7 @@ const options: Parameters<typeof createNativeSkillTools>[0] = {
 };
 const tools = createNativeSkillTools(options);
 const data: Record<string, unknown> | false | undefined = tools.inputFor(loadOfficeSkillTool, { name: 'office-docx' });
-void [server, data, tools.servers('python')];
+void [server, data, tools.servers('python'), skillGuidance(true)];
 
 // @ts-expect-error Plan mode excludes installation.
 planSkillActions.includes('install');

@@ -23,6 +23,9 @@ void skills.listSkills({ offset: 0, limit: 5 }, { enabledOnly: true });
 void skills.findWorkerSkills('test', { rankCategory: false, ids: ['demo'] });
 void collectSkillImport('demo.zip', options, signal).then(skill => installPersonalSkill(options.configDir, skill, signal));
 void authoring.publishPersonalSkill('config', { id: 'demo', description: 'Sample', body: 'Test' }, signal);
+void authoring.publishPersonalSkill('config', { id: 'demo', source: 'draft', resources: ['assets/data.csv'] }, signal, 'workspace');
+// @ts-expect-error draft resources are relative file names, never file contents
+void authoring.publishPersonalSkill('config', { id: 'demo', source: 'draft', resources: [Buffer.alloc(1)] }, signal, 'workspace');
 void files.stageSkillResources('from', 'to', signal);
 rankWorkerSkills(marketEntries, 'demo', { limit: 5 });
 escapeRegExp('demo.name');

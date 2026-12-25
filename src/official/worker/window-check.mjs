@@ -49,12 +49,13 @@ export function createWindowCheck({ signal, driver, approve, controlled = false,
     if (!session && step.action !== 'inspect') throw new Error('请先用 inspect 读取测试窗口。');
     const live = AbortSignal.any([signal, lifetime.signal, toolSignal].filter(Boolean));
     const started = Date.now();
-    let before, approved = false, outcome = 'failed';
+    let before, approved = false, outcome = 'failed', decision = 'confirm';
     busy = true;
     try {
       live.throwIfAborted();
       if (step.action === 'handoff') {
         outcome = 'handoff';
+        decision = 'handoff';
         return await transfer(toolSignal);
       }
       if (!session) {
@@ -69,7 +70,10 @@ export function createWindowCheck({ signal, driver, approve, controlled = false,
           target = { ...target, windowAppId: applicationId(target) };
         }
         const consent = AbortSignal.any([live, AbortSignal.timeout(browserCheckApprovalMs)]);
-        if (await approve(target, consent, step) !== true || consent.aborted) {
+        const authorization = await approve(target, consent, step);
+        const allowed = authorization === true || authorization?.allowed === true;
+        if (authorization && typeof authorization === 'object' && typeof authorization.decision === 'string') decision = authorization.decision;
+        if (!allowed || consent.aborted) {
           outcome = consent.aborted ? 'cancelled' : 'denied';
           await close();
           return { status: 'skipped', reason: '窗口未获批准或已取消，本轮已停止。' };
@@ -85,7 +89,10 @@ export function createWindowCheck({ signal, driver, approve, controlled = false,
       const result = await session.run(step, request, write ? async (control, current) => {
         const consent = AbortSignal.any([request, current, AbortSignal.timeout(browserCheckApprovalMs)]);
         before = control;
-        if (await approve(target, consent, step, control) !== true || consent.aborted) return false;
+        const authorization = await approve(target, consent, step, control);
+        const allowed = authorization === true || authorization?.allowed === true;
+        if (authorization && typeof authorization === 'object' && typeof authorization.decision === 'string') decision = authorization.decision;
+        if (!allowed || consent.aborted) return false;
         verifyTarget();
         approved = true;
         return true;
@@ -100,7 +107,7 @@ export function createWindowCheck({ signal, driver, approve, controlled = false,
       if (write && (!approved || result.dispatched !== true)) throw new Error('缺少本次操作回执。');
       const { controls } = result;
       outcome = 'completed';
-      return { status: outcome, title, action: step.action, controls, truncated: result.truncated,
+      return { status: outcome, title, action: step.action, controls, truncated: result.truncated, decision,
         ...(write && { before, dispatched: result.dispatched }),
         preview: `${title} · ${step.action} · ${controls.length} 个控件${result.truncated ? '（部分）' : ''}` };
     } catch (error) {
@@ -126,7 +133,7 @@ export function createWindowCheck({ signal, driver, approve, controlled = false,
       throw error;
     } finally {
       busy = false;
-      if (controlled) record?.(target, step.action, outcome, Date.now() - started);
+      if (controlled) record?.(target, step.action, outcome, Date.now() - started, decision);
     }
   }
 

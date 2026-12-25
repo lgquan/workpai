@@ -12,7 +12,7 @@ import { workspaceWriteWaitEvent } from './workspace-writes.mjs';
 import { isDirectProjectChat, publishProjectChat, worktreeProjectionEvent } from '../project-chat.mjs';
 import { projectWorkerId } from './service.mjs';
 import { projectClaudeSessionPrefix, workerSessionPrefix } from './native-composer.mjs';
-import { readNativeSkill } from './native-skills.mjs';
+import { listNativeSkills, readNativeSkill } from './native-skills.mjs';
 import { createNativeWorkerConversations as createNativeWorkerConversationsTyped } from '../generated/worker/native-lifecycle.js';
 
 export { healthEvent, runHealthProjection, modelRetryProjection } from '../generated/worker/native-input.js';
@@ -23,7 +23,7 @@ export function createNativeWorkerConversations(ctx, workers, resolveModel, work
     ctx, workers, resolveModel, worktrees, organizerModel,
     projectClaudeSessionPrefix, workerSessionPrefix, projectWorkerId,
     worktreeProjectionEvent, workspaceWriteWaitEvent,
-    readPrompt, fileChunks, prepareTransientSession, readNativeSkill, isDirectProjectChat,
+    readPrompt, fileChunks, prepareTransientSession, listNativeSkills, readNativeSkill, isDirectProjectChat,
     initialConversationTitle, appendConversationTitle, generateConversationTitle, publishProjectChat,
     createNativeWorkerHistory: options => createNativeWorkerHistory(options),
     sessionLogZipFilename,

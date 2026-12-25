@@ -5,6 +5,7 @@ import type { SessionSelectModelValue } from '@deepseek-ai/dsh-api-session-contr
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
+import type { SkillSummary } from '@deepseek-ai/dsh-skill';
 import { snapshotSubagentDescriptor } from '@deepseek-ai/dsh-subagent';
 import { SESSION_LOG_EXPORT_PATH } from '@deepseek-ai/dsh-session-log-export';
 import { createProjectActivity, type ProjectActivityContext, type ProjectActivityWorkers, type ProjectActivityView } from './native-project.js';
@@ -122,6 +123,7 @@ interface LifecycleContext extends Omit<ProjectActivityContext, 'sessionControll
   get(name: string): unknown;
 }
 interface SkillBinding {
+  listNativeSkills(ctx: LifecycleContext, agent: AgentLike | undefined, cwd: string, signal: AbortSignal): Promise<SkillSummary[]>;
   readNativeSkill(ctx: LifecycleContext, agent: AgentLike | undefined, cwd: string, name: string, signal: AbortSignal, options?: { model?: boolean }): unknown;
 }
 export interface LifecycleBindings {
@@ -138,6 +140,7 @@ export interface LifecycleBindings {
   readPrompt(content: unknown, view: NativeView, ctx: LifecycleContext): Promise<{ imageReceipts: readonly string[]; text: string; imageAttachments?: readonly unknown[]; fileAttachments?: readonly unknown[] }>;
   fileChunks(request: Request): AsyncIterable<Uint8Array>;
   prepareTransientSession(ctx: LifecycleContext, id: string, options: { meta: Record<string, unknown> }): Session;
+  listNativeSkills: SkillBinding['listNativeSkills'];
   readNativeSkill: SkillBinding['readNativeSkill'];
   isDirectProjectChat(shell: unknown): boolean;
   initialConversationTitle(row: ProjectActivityView extends never ? never : import('./native-project.js').PromptRow): { title: string; prompt?: string };
@@ -183,6 +186,7 @@ function agentModel(model: Model): AgentModelSelection | undefined {
 export interface NativeConversations {
   prepare(input: Scope & { taskId?: string; messageId?: string; signal?: AbortSignal; direct?: boolean; preview?: boolean }): Promise<{ sessionId: string; anchor?: unknown }>;
   handleRequest(request: Request): Promise<Response | undefined>;
+  listProjectSkills(scope: Scope, cwd: string, signal: AbortSignal): Promise<SkillSummary[]>;
   readProjectSkill(scope: Scope, cwd: string, name: string, signal: AbortSignal, options?: { model?: boolean }): unknown;
   readAloudConversation(id: string): string;
   readAloudMessage(sessionId: string, messageId: string): string;
@@ -335,6 +339,10 @@ export function createNativeWorkerConversations(bindings: LifecycleBindings): Na
     }
   }
   const nativeConversations: NativeConversations = {
+    listProjectSkills(scope, cwd, signal) {
+      const view = views.get(nativeId(scope, true, bindings));
+      return bindings.listNativeSkills(ctx, view?.agent, cwd, signal);
+    },
     readProjectSkill(scope, cwd, name, signal, options) {
       const view = views.get(nativeId(scope, true, bindings));
       if (view && ctx.commands.list(view.agent).some(command => command.name === name)) return;
@@ -381,16 +389,41 @@ export function createNativeWorkerConversations(bindings: LifecycleBindings): Na
           const detachSession = ctx.sessions.enter(session);
           let detachAgent: (() => void) | undefined;
           try {
-            const base = { scope, session, fallbackModel, direct, publishedTasks: new Set<string>(), uploads: new Map<string, FileAttachmentRef>(), tail: Promise.resolve(), running: false, idleWaiters: [], controller: new AbortController(), transcriptCache: new Map<string, unknown>(), titleTask: undefined };
-            let mounted: NativeView;
-            const agent: AgentLike = { id: session.id, session, ctx, options: {}, model: { current: () => mounted.model ?? mounted.fallbackModel }, inbox: { nextTurn: [], nextStep: [] }, get status() { return mounted.running ? 'running' : 'idle'; }, whenIdle: () => mounted.running ? new Promise<void>(resolve => mounted.idleWaiters.push(resolve)) : Promise.resolve(), cancel: () => { void workers.stopWorker(scope).catch(() => undefined); } };
+            // DSH reads the agent synchronously during announcement. Keep this same state through later refreshes.
+            const state: Omit<NativeView, 'agent' | 'history' | 'dispose'> = {
+              scope, session, fallbackModel, direct, publishedTasks: new Set(), uploads: new Map(),
+              tail: Promise.resolve(), running: false, idleWaiters: [], controller: new AbortController(),
+              transcriptCache: new Map(),
+            };
+            const agent: AgentLike = {
+              id: session.id, session, ctx, options: {},
+              model: { current: () => state.model ?? state.fallbackModel },
+              inbox: { nextTurn: [], nextStep: [] },
+              get status() { return state.running ? 'running' : 'idle'; },
+              whenIdle: () => state.running ? new Promise<void>(resolve => state.idleWaiters.push(resolve)) : Promise.resolve(),
+              cancel: () => { void workers.stopWorker(scope).catch(() => undefined); },
+            };
             detachAgent = ctx.agents.enter(agent);
             ctx.sessions.announce(session);
             if (worktree) appendPluginRecord(session, bindings.worktreeProjectionEvent, { worktree });
             if (!direct) session.append('subagent/descriptor', snapshotSubagentDescriptor({ mode: 'continuable', provider: 'workpai-worker', label: metadata.workerName }));
-            const history = bindings.createNativeWorkerHistory({ session, model: () => mounted.model ?? mounted.fallbackModel, projectQueue: direct, publishAssistantStream: (frame: AssistantStreamFrame) => ctx.emit('agent/assistant-stream', { agent, frame }) });
-            mounted = { ...base, agent, history, dispose: () => { if (mounted.timer) clearTimeout(mounted.timer); mounted.transcriptCache.clear(); mounted.history.close(); for (const resolve of mounted.idleWaiters.splice(0)) resolve(); detachAgent?.(); ctx.emit('agent/disposed', { agent }); detachSession(); } };
-            view = mounted; views.set(sessionId, mounted);
+            const history = bindings.createNativeWorkerHistory({
+              session, model: agent.model.current, projectQueue: direct,
+              publishAssistantStream: (frame: AssistantStreamFrame) => ctx.emit('agent/assistant-stream', { agent, frame }),
+            });
+            view = Object.assign(state, {
+              agent, history,
+              dispose() {
+                if (state.timer) clearTimeout(state.timer);
+                state.transcriptCache.clear();
+                history.close();
+                for (const resolve of state.idleWaiters.splice(0)) resolve();
+                detachAgent?.();
+                ctx.emit('agent/disposed', { agent });
+                detachSession();
+              },
+            });
+            views.set(sessionId, view);
           } catch (error) { detachAgent?.(); detachSession(); throw error; }
         }
       }

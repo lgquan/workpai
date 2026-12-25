@@ -11,12 +11,12 @@ Trace the affected action from its UI entry point to the service that owns the s
 
 | If you are changing | Start here |
 | --- | --- |
-| Window startup or desktop IPC | [Electron entry](src/main.mjs), [desktop](src/official/desktop.mjs), [preload bridge](src/official/preload.cjs) |
+| Window startup or desktop IPC | [Electron entry](src/main.mjs), [desktop](src/official/desktop.mjs), [preload bridge](src/official/typed/preload.cts) |
 | Workspace services or plugin registration | [Node.js host](src/official/host.mjs) |
 | Project Worker, model calls, or tool registration | [Claude integration](src/official/worker/claude.mjs) and [workspace tools](src/official/worker/dsh-workspace-tools.mjs) |
 | Project assistant or conversation lookup | [Project router](src/official/project-router.mjs) and [project history](src/official/project-history.mjs) |
 | Memory or shared project tasks | [Memory plugin](plugins/memory/) and [task board](plugins/project-tasks/) |
-| Marina or WeChat messages | [Personal assistant](plugins/global-router/), [WeChat bridge](src/official/wechat.mjs), [settings UI](plugins/ui/client.wechat.js) |
+| Marina or WeChat messages | [Personal assistant](plugins/global-router/), [WeChat bridge](src/official/wechat.mjs), [settings UI](plugins/ui/typed/client.wechat.ts) |
 | MCP, skills, or knowledge bases | [Connectors](plugins/connectors/), [skill catalog](src/official/worker/skill-market.mjs), [knowledge service](src/official/knowledge.mjs) |
 | Voice calls | [Voice plugin](plugins/voice/) and [host integration](src/official/voice-host.mjs) |
 | Settings, composer, or chat layout | [Desktop UI plugin](plugins/ui/) and [style registration](plugins/ui/index.mjs) |

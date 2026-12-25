@@ -36,7 +36,7 @@ test('the global logo and wordmark can render independent actions in the install
   assert.ok(patched.includes('` · 个人助理`:` · Personal assistant`):toggleLabel'));
 });
 
-test('only Marina can list current sidebar projects and read the local clock', async t => {
+test('only Marina can list current sidebar projects, read the local clock and consult product help', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'workpai-global-project-list-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const workspaces = Array.from({ length: 51 }, (_, index) => ({
@@ -62,11 +62,21 @@ test('only Marina can list current sidebar projects and read the local clock', a
   created({ agent: { id: 'unrelated', ctx: agentContext } });
   assert.equal(tools.has('list_projects'), false);
   assert.equal(tools.has('current_time'), false);
+  assert.equal(tools.has('lookup_workpai_help'), false);
   created({ agent: { id: globalRouterId, ctx: agentContext } });
   assert.match(persona, /你叫 Marina，中文名是玛瑞娜，昵称是娜娜/u);
   assert.match(persona, /用 list_projects 查项目列表/u);
   const list = tools.get('list_projects');
   const request = { signal: new AbortController().signal };
+  assert.match(persona, /lookup_workpai_help/u);
+  const help = tools.get('lookup_workpai_help');
+  const { lookupWorkPaiHelp } = await import('../../src/official/worker/workpai-help.mjs');
+  const input = { query: '怎样设置项目权限？' };
+  assert.deepEqual(help.execute(input, request), lookupWorkPaiHelp(input));
+  assert.equal(help.execute(input, request).sections[0].topic, 'permissions');
+  assert.equal(help.execute({ ...input, path: 'private' }, request).status, 'invalid_input');
+  assert.throws(() => help.execute(input, { signal: AbortSignal.abort() }), /aborted/iu);
+  assert.equal(tools.has('manage_skills'), false);
   const first = list.execute({}, request);
   assert.deepEqual(first, { total: 51, nextOffset: 50,
     projects: workspaces.slice(0, 50).map(({ id, title }) => ({ workspaceId: id, name: title })) });

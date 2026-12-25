@@ -10,10 +10,9 @@ import { z } from 'zod';
 import { WorkerError } from './errors.js';
 import { hasSkillFileError, maxSkillBytes, maxSkillFiles as fileLimit, maxSkillPackageBytes as archiveLimit,
   maxSkillResourceBytes as resourceLimit, portableSkillPath as portableParts, readSkillMarkdown, skillFile } from './skill-files.js';
-import { validNewSkillId } from './skill-authoring.js';
+import { checkedSkillPackage, markCreatedSkill, verifyCreatedSkill, type SkillPackage, type SkillPackageFile } from './skill-package.js';
 
-export type SkillPackageFile = [name: string, data: Uint8Array];
-export interface SkillPackage { id: string; files: SkillPackageFile[] }
+export type { SkillPackage, SkillPackageFile } from './skill-package.js';
 interface ImportOptions { request: string; configDir: string; workspace?: string }
 
 const gitTree = z.object({
@@ -181,26 +180,12 @@ export async function collectSkillImport(source: string | undefined, options: Im
   const url = URL.parse(source);
   const files = url && !isAbsolute(source) ? await remoteFiles(url, AbortSignal.any([signal, AbortSignal.timeout(60_000)]))
     : await localFiles(source, options);
-  const markdown = files.find(([name]) => name === 'SKILL.md')?.[1];
-  const text = markdown && Buffer.from(markdown).toString('utf8');
-  const header = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u.exec(text ?? '')?.[1];
-  const id = header?.match(/^name:[ \t]*['"]?([a-z0-9-]+)['"]?[ \t]*\r?$/mu)?.[1];
-  if (!markdown || !header || !validNewSkillId(id) || !/^description:\s*\S/mu.test(header) || markdown.byteLength > maxSkillBytes) {
-    throw new WorkerError('SKILL.md 须包含有效的 name 和 description，文件不能超过 64 KB。');
-  }
-  let total = 0;
-  const names = new Set<string>();
-  for (const [name, data] of files) {
-    total += data.byteLength;
-    const key = name.toLowerCase();
-    if (!portableParts(name) || names.has(key) || total > archiveLimit) throw new WorkerError('技能包包含冲突文件或超过大小上限。');
-    names.add(key);
-  }
+  const { id } = checkedSkillPackage(files);
   return { id, files };
 }
 
 export async function installPersonalSkill(
-  configDir: string, { id, files }: SkillPackage, signal?: AbortSignal,
+  configDir: string, { id, files }: SkillPackage, signal?: AbortSignal, mode: 'import' | 'create' | 'anysearch' = 'import',
 ): Promise<{ id: string; existing?: true }> {
   const root = join(configDir, 'skills');
   if (!(await lstat(root)).isDirectory()) throw new WorkerError('个人技能库不可用。');
@@ -210,18 +195,20 @@ export async function installPersonalSkill(
     if (files.length === 1 && await skillFile(configDir, id)
         && await readSkillMarkdown(join(target, 'SKILL.md')) === Buffer.from(files[0][1]).toString('utf8')) return { id, existing: true };
     if (!existing.isDirectory() || (await readdir(target)).length) {
-      throw new WorkerError('技能目录已存在。可编辑已有技能，或卸载后重新安装。', 409);
+      throw new WorkerError('已有同 ID 的技能或技能目录已存在。可编辑已有技能，或选择其他 ID。', 409);
     }
   }
   const staging = join(root, `.${randomUUID()}.tmp`);
   try {
     await mkdir(staging);
     for (const [name, data] of files) {
+      signal?.throwIfAborted();
       const path = join(staging, ...name.split('/'));
       await mkdir(dirname(path), { recursive: true });
       await writeFile(path, data, { flag: 'wx' });
     }
-    await writeFile(join(staging, importMarker), '');
+    if (mode === 'import') await writeFile(join(staging, importMarker), '');
+    else if (mode === 'create' && files.length > 1) await markCreatedSkill(staging, files);
     signal?.throwIfAborted();
     if (existing) await rmdir(target);
     await rename(staging, target);
@@ -233,10 +220,19 @@ export async function installPersonalSkill(
 
 export async function removeImportedSkill(path: string) {
   const folder = dirname(path);
+  const created = await verifyCreatedSkill(folder);
   const marker = await lstat(join(folder, importMarker)).catch(error => { if (!hasSkillFileError(error, 'ENOENT')) throw error; return undefined; });
-  if (!marker?.isFile()) return false;
+  if (!created && !marker?.isFile()) return false;
   const trash = join(dirname(folder), `.${randomUUID()}.removed`);
   await rename(folder, trash);
+  if (created) {
+    try {
+      if (!await verifyCreatedSkill(trash)) throw new WorkerError('技能包清单发生变化，已停止卸载。', 409);
+    } catch (error) {
+      await rename(trash, folder);
+      throw error;
+    }
+  }
   await rm(trash, { recursive: true, force: true, maxRetries: 3, retryDelay: 40 });
   return true;
 }

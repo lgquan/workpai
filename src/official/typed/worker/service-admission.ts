@@ -99,6 +99,7 @@ type Session = {
 };
 type Admission = { records: Task[]; worker: Worker; duplicate?: true; queuedBehindWork?: boolean };
 type Runtime = {
+  skillAuthorization?: AbortController;
   workspace: string; conversationId: string; projectChat: boolean; controller: AbortController;
   input: Pick<ChatInput, 'open' | 'push'>; manualCompact?: boolean; prompt: string; planModeId?: string; access: WorkerAccess;
   primaryOutcome?: { status: 'completed' | 'failed' }; voiceToolStarted?: boolean; saveInBackground: boolean; hasAdditionalInput: boolean;
@@ -281,6 +282,7 @@ export function createWorkerAdmission(deps: WorkerAdmissionDependencies) {
     const runtime = running.get(taskId);
     if (!runtime?.input.open) return;
     runtime.hasAdditionalInput = true;
+    runtime.skillAuthorization?.abort(new WorkerError('用户已补充要求，请在新的回合确认技能操作。', 409));
     runtime.input.push(input);
     browserTargets.delete(input.id);
   }

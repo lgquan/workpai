@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { link, lstat, mkdir, readFile, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, readFile, readdir, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { unzipSync } from 'fflate';
 import { z } from 'zod';
 import { WorkerError } from './errors.js';
 import { escapeRegExp } from './regexp.js';
-import { hasSkillFileError, parseSkillMarkdown, readSkillMarkdown, skillFile } from './skill-files.js';
+import { hasSkillFileError, maxSkillResourceBytes, parseSkillMarkdown, readSkillMarkdown, skillFile } from './skill-files.js';
 import { installPersonalSkill, type SkillPackageFile } from './skill-import.js';
 
 // The generated module sits one directory deeper than the original JS entry.
@@ -65,7 +65,10 @@ export const marketEntries = [...catalogSkills.values()].map(({ group, bundle, .
 
 async function catalogSource(folder: string) {
   if (!(await entry(folder))?.isDirectory()) return;
-  return readFile(join(folder, '.workpai-source.json'), 'utf8').then(text => {
+  const marker = join(folder, '.workpai-source.json');
+  const info = await entry(marker);
+  if (!info?.isFile() || info.nlink !== 1 || info.size > 4096) return;
+  return readFile(marker, 'utf8').then(text => {
     const source: unknown = JSON.parse(text);
     return sourceInfo.safeParse(source).data;
   }).catch(() => undefined);
@@ -83,32 +86,35 @@ export async function installedSkillInfo(configDir: string, id: string) {
     description: description ?? '', marketplace };
 }
 
-export async function installCatalogSkill(configDir: string, id: string) {
-  const skill = catalogSkills.get(id);
-  if (!skill) throw new WorkerError('该技能尚未安装。', 404);
+async function readCatalogPackage(skill: CatalogSkill): Promise<SkillPackageFile[]> {
   const { repository, revision, archive: filename, sha256 } = skill.bundle;
-  const folder = join(configDir, 'skills', id);
-  const source = await catalogSource(folder);
-  let files: SkillPackageFile[];
   try {
     const archive = await readFile(new URL(filename, marketAssets));
     if (digest(archive) !== sha256) throw new Error('Archive checksum mismatch');
     const root = repository.split('/')[1] + '-' + revision + '/';
-    const prefix = root + 'skills/' + (skill.group ? skill.group + '/' : '') + id + '/';
+    const prefix = root + 'skills/' + (skill.group ? skill.group + '/' : '') + skill.id + '/';
     const contents = unzipSync(archive, { filter: file => !file.name.endsWith('/') &&
       (file.name.startsWith(prefix) || file.name === root + 'LICENSE') });
     if (!contents[prefix + 'SKILL.md'] || !contents[root + 'LICENSE']) throw new Error('Package missing');
-    files = Object.entries(contents).map(([name, data]) => [name.startsWith(prefix) ? name.slice(prefix.length) : 'LICENSE', data]);
+    return Object.entries(contents).map(([name, data]) => [name.startsWith(prefix) ? name.slice(prefix.length) : 'LICENSE', data]);
   } catch {
     throw new WorkerError('应用内置的技能包缺失或损坏。', 500);
   }
+}
+
+export async function installCatalogSkill(configDir: string, id: string, signal?: AbortSignal) {
+  const skill = catalogSkills.get(id);
+  if (!skill) throw new WorkerError('该技能未收录到市场。', 404);
+  const { repository, revision } = skill.bundle;
+  const files = await readCatalogPackage(skill);
+  const source = await catalogSource(join(configDir, 'skills', id));
   if (source?.repository === repository && source.revision === revision && source.group === skill.group) {
     // Older installations can leave supporting files after uninstall.
-    await restorePackageFiles(configDir, id, files);
+    await restorePackageFiles(configDir, id, files, signal);
     return;
   }
   const provenance = Buffer.from(JSON.stringify({ repository, revision, group: skill.group }));
-  await installPersonalSkill(configDir, { id, files: [...files, ['.workpai-source.json', provenance]] });
+  await installPersonalSkill(configDir, { id, files: [...files, ['.workpai-source.json', provenance]] }, signal);
 }
 
 const skillSegmenter = new Intl.Segmenter('zh', { granularity: 'word' });
@@ -195,6 +201,99 @@ async function packageFile(configDir: string, id: string, relativePath: string, 
 
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
+// Cache only digests of the verified application archives. Always read the current personal copy.
+const bundledDigests = new Map<string, Map<string, string>>([[marketSkill.id, files]]);
+
+export function marketSource(id: string) {
+  if (id === marketSkill.id) return { id, source: 'anysearch-ai/anysearch-skill', revision };
+  const skill = catalogSkills.get(id);
+  if (!skill) throw new WorkerError('该技能未收录到市场。', 404);
+  return { id, source: skill.bundle.repository, revision: skill.bundle.revision };
+}
+
+export interface MarketState {
+  status: 'available' | 'already_installed' | 'disabled' | 'needs_repair' | 'version_mismatch' | 'conflict' | 'failed';
+  installed: boolean;
+  enabled: boolean;
+  verified: boolean;
+  issue?: string;
+  missing?: string[];
+}
+
+// Do not walk unknown subdirectories or treat additional user files as shipped resources.
+async function extraPackageFile(folder: string, expected: Map<string, string>, anySearch: boolean) {
+  const dirs = new Set(['']);
+  const metadata = new Set(anySearch ? ['.env'] : ['.workpai-imported', '.workpai-source.json']);
+  for (const name of expected.keys()) {
+    const parts = name.split('/');
+    while (parts.length > 1) {
+      parts.pop();
+      dirs.add(parts.join('/'));
+    }
+  }
+  const pending = [''];
+  for (const dir of pending) {
+    for (const file of await readdir(join(folder, dir), { withFileTypes: true })) {
+      const name = dir ? dir + '/' + file.name : file.name;
+      if (file.isDirectory() && dirs.has(name)) pending.push(name);
+      else if (!file.isFile() || (!metadata.has(name) && !expected.has(name))) return name;
+    }
+  }
+}
+
+export async function inspectMarketSkill(configDir: string, id: string, enabled: boolean): Promise<MarketState> {
+  const skill = catalogSkills.get(id);
+  if (!skill && id !== marketSkill.id) throw new WorkerError('该技能未收录到市场。', 404);
+  const root = join(configDir, 'skills');
+  const folder = join(root, id);
+  const absent = { installed: false, enabled: false, verified: false };
+  const conflict = { ...absent, status: 'conflict', issue: '同名个人技能或来源不明，已保留原件。' } as const;
+  if (!(await entry(root))?.isDirectory()) throw new WorkerError('技能安装目录不可用。', 409);
+  const existing = await entry(folder);
+  if (existing && !existing.isDirectory()) return conflict;
+  if (!existing || (await readdir(folder, { withFileTypes: true })).every(file =>
+    id === marketSkill.id && file.isFile() && file.name === '.env')) {
+    return { ...absent, status: 'available' };
+  }
+  const manifest = await skillFile(configDir, id);
+  const current = { installed: Boolean(manifest), enabled: Boolean(manifest && enabled), verified: false };
+  if (skill) {
+    const source = await catalogSource(folder);
+    if (source?.repository !== skill.bundle.repository || source.group !== skill.group) return conflict;
+    if (source.revision !== skill.bundle.revision) {
+      return { ...current, status: 'version_mismatch', issue: '本地版本与市场版本不一致，请先核对版本。' };
+    }
+    if (!bundledDigests.has(id)) {
+      const entries = await readCatalogPackage(skill);
+      bundledDigests.set(id, new Map(entries.map(([name, bytes]) => [name, digest(bytes)])));
+    }
+  }
+  const expected = bundledDigests.get(id);
+  if (!expected) throw new WorkerError('技能包校验清单不可用。', 500);
+  const extra = await extraPackageFile(folder, expected, !skill);
+  if (extra) return { ...current, status: 'conflict', issue: '发现额外文件或不支持的目录项，已保留原件：' + extra };
+  const missing: string[] = [];
+  for (const [name, hash] of expected) {
+    const path = await packageFile(configDir, id, name);
+    const info = path && await entry(path);
+    if (!path || !info) {
+      missing.push(name);
+    } else if (!info.isFile() || info.nlink !== 1 || info.size > maxSkillResourceBytes || digest(await readFile(path)) !== hash) {
+      return { ...current, status: 'conflict', issue: '本地文件有改动，已保留原件：' + name };
+    }
+  }
+  if (missing.length === expected.size && !skill) return conflict;
+  if (missing.length) {
+    const issue = skill ? '缺少市场文件，请先核对本地副本。' : '请在 AnySearch 详情中选择“补齐官方文件”。';
+    return { ...current, status: 'needs_repair', missing, issue };
+  }
+  const parsed = manifest && parseSkillMarkdown(await readSkillMarkdown(manifest));
+  if (!parsed || parsed.name !== id || !parsed.description || !parsed.body.trim()) {
+    return { ...current, status: 'failed', issue: '技能入口无法解析或与目标不符，请检查 SKILL.md。' };
+  }
+  return { ...current, verified: true, status: enabled ? 'already_installed' : 'disabled' };
+}
+
 export async function marketSkillComplete(configDir: string) {
   const checks = await Promise.all([...files.keys()].map(async relativePath => {
     const path = await packageFile(configDir, marketSkill.id, relativePath);
@@ -223,18 +322,25 @@ async function readAnySearchPackage(): Promise<SkillPackageFile[]> {
   }
 }
 
-export async function installMarketSkill(configDir: string) {
+export async function installMarketSkill(configDir: string, signal?: AbortSignal) {
   const root = join(configDir, 'skills');
   if (!(await entry(root))?.isDirectory()) throw new WorkerError('技能安装目录不可用。', 409);
   if (await marketSkillComplete(configDir)) return;
 
-  await restorePackageFiles(configDir, marketSkill.id, await readAnySearchPackage());
+  const files = await readAnySearchPackage();
+  if (!await entry(join(root, marketSkill.id))) {
+    await installPersonalSkill(configDir, { id: marketSkill.id, files }, signal, 'anysearch');
+  } else {
+    // Repair an older copy or install alongside a retained .env without overwriting user files.
+    await restorePackageFiles(configDir, marketSkill.id, files, signal);
+  }
 }
 
-async function restorePackageFiles(configDir: string, id: string, files: readonly SkillPackageFile[]) {
+async function restorePackageFiles(configDir: string, id: string, files: readonly SkillPackageFile[], signal?: AbortSignal) {
   // Publish the manifest last so interrupted installs can be retried from the market.
   const ordered = [...files].sort(([left], [right]) => Number(left === 'SKILL.md') - Number(right === 'SKILL.md'));
   for (const [relativePath, bytes] of ordered) {
+    signal?.throwIfAborted();
     const path = await packageFile(configDir, id, relativePath, true);
     if (!path) throw new WorkerError('技能安装目录不可用。', 409);
     const existing = await entry(path);
@@ -243,6 +349,7 @@ async function restorePackageFiles(configDir: string, id: string, files: readonl
     const temporary = join(dirname(path), '.skill-' + randomUUID());
     try {
       await writeFile(temporary, bytes, { flag: 'wx', mode: 0o644 });
+      signal?.throwIfAborted();
       await link(temporary, path).catch(async error => {
         if (!hasSkillFileError(error, 'EEXIST') || !(await entry(path))?.isFile()) throw error;
       });

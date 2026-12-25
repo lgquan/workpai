@@ -4,9 +4,9 @@
 
 WorkPai is a local-first AI workspace for software projects on Windows. Write and review code with WorkPai Worker, find past decisions with the project assistant, or talk to Marina, your personal assistant, by voice or through WeChat.
 
-**Source v0.3.0** · [Download latest Windows release](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js `^24.22.3` or `>=26.13.1` for source builds · Requires your own API key
+**Source v0.3.1** · [Download latest Windows release](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js `^24.22.3` or `>=26.13.1` for source builds · Requires your own API key
 
-The [source changes](CHANGELOG.md) may be ahead of the latest Windows release. To try v0.3.0 alongside an installed version, use a [separate data folder](CONTRIBUTING_en-US.md#isolated-test-data). Older versions may be unable to reopen conversations updated by the new runtime.
+The [source changes](CHANGELOG.md) may be ahead of the latest Windows release. To try v0.3.1 alongside an installed version, use a [separate data folder](CONTRIBUTING_en-US.md#isolated-test-data). If you switch back, use v0.3.1 or later to uninstall multi-file skills created in this version.
 
 ## Quick start
 
@@ -50,7 +50,7 @@ Create the provider and select the model in a project conversation. Your provide
 
 **Try Marina's desktop control (experimental).** Select a model that accepts images in Marina, open the floating window with **Ctrl+Alt+M**, then select **Control desktop**. Type “Open Calculator” and follow up with “Calculate 12 × 8.” Voice commands also require microphone access and Alibaba Cloud Model Studio Audio 3.1 transcription. Marina can operate the entire desktop and send screenshots to your model. Close sensitive windows first. Use the floating controls to pause, resume or stop.
 
-**Limit a project Worker to one window (experimental, off by default).** Exit WorkPai from the tray, set `$env:WORKPAI_WORKER_WINDOW_TASKS = '1'` in PowerShell, then run `npm run dev` in the same terminal. Give the Worker the exact title of a test window. Review the app and title before allowing it to read the controls. Each click, selection, text entry, scroll or screenshot needs separate approval. Available actions depend on Windows UI Automation support. To return to the default tools, exit WorkPai, run `Remove-Item Env:WORKPAI_WORKER_WINDOW_TASKS` and restart.
+**Limit a project Worker to one window (experimental, off by default).** Exit WorkPai from the tray, set `$env:WORKPAI_WORKER_WINDOW_TASKS = '1'` in PowerShell, then run `npm run dev` in the same terminal. Give the Worker the exact title of a test window with no sensitive information. Read-only mode blocks clicks, selections and text entry. Workspace write asks before each action. Full access allows routine local actions after the window and controls are verified. Flagged actions such as sending or deleting still require approval, as do screenshots. Handle sign-in and verification yourself. To restore the default tools, exit WorkPai, run `Remove-Item Env:WORKPAI_WORKER_WINDOW_TASKS` and restart.
 
 ## Working with WorkPai
 
@@ -68,6 +68,7 @@ Create the provider and select the model in a project conversation. Your provide
 | Find a past decision | Search **Memory** (记忆) within a conversation or across the project. The project assistant can also look up original messages and tasks. |
 | Track progress | Open **Tasks** (任务) to review progress, next steps, and supporting evidence. You and the Worker can both update the board. |
 | Use tools and reference material | Select **+** in the message box to choose a skill, an MCP connector, or a knowledge base authorized for the project. The skill marketplace installs skills bundled with the source. |
+| Explore built-in skills | Open **Skills → System** to read the instructions for all eight skills. Project conversations and temporary chats load them all by default. Try “Save my weekly report workflow and template as a skill” or “Install code-review and tdd from the marketplace.” Ask Marina how to use a feature in this version. |
 | Delegate a task | Ask Marina to start or continue a task in a project or temporary chat and report back on the desktop or in WeChat. Specify a configured model if needed. Permission changes apply to the whole project. |
 | Find past conversations | Ask Marina to look up earlier messages by keyword and date or check the original wording of a memory. Scroll up to load older conversations. |
 | Talk to Marina | Click the otter on the home screen or at the top left. Configure a voice service for calls, or link WeChat under **Settings → Bots** (设置 → 机器人). Messages from WeChat appear in the same Marina conversation on your desktop. |

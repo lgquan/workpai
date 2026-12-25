@@ -16,8 +16,9 @@ import { isSensitiveWindowTarget, operateWindowInput, operateWindowTool, windowC
   windowScreenshotTool, presentScreenshotsTool } from '../../../plugins/playwright-check/tools.mjs';
 import { prepareWorkerDataDirectory } from '../data-directory.mjs';
 import { listenFetchCompatiblePort } from '../fetch-port.mjs';
-import { loadOfficeSkillTool, readSkillResourceTool, runClaudeMemoryAgent, runClaudeWorker } from './claude.mjs';
-import { officeFormatSkills, readNativeSkill } from './native-skills.mjs';
+import { handleWorkerRequest } from './api.mjs';
+import { diagnoseAclTool, loadOfficeSkillTool, readSkillResourceTool, runClaudeMemoryAgent, runClaudeWorker } from './claude.mjs';
+import { listNativeSkills, officeFormatSkills, readNativeSkill, windowsDiagnosisSkill } from './native-skills.mjs';
 import { startWorkerGateway } from './gateway.mjs';
 import { applyPatchTool, workspaceCommandTool } from './workspace-mcp.mjs';
 import { anySearchTool } from './anysearch.mjs';
@@ -271,6 +272,11 @@ test('Office format commands use the bundled skill and preserve the original Cla
     await registry.dispose();
   });
   const load = (name, signal, options) => readNativeSkill(ctx, undefined, workspace, name, signal, options);
+  const [summary] = await listNativeSkills(ctx, undefined, workspace, t.signal);
+  assert.equal(summary.name, 'office');
+  assert.equal(summary.source, 'bundled');
+  assert.equal(summary.resourceBase.kind, 'directory');
+  assert.ok(!('content' in summary));
   const nativeSkills = [await load('office')];
   for (const name of officeFormatSkills) assert.deepEqual(await load(name), nativeSkills[0]);
   const unregister = ctx.skills.register({
@@ -331,7 +337,7 @@ test('Office format commands use the bundled skill and preserve the original Cla
   assert.ok(activity.some(event => event.tool === loadOfficeSkillTool && event.state === 'completed'));
 });
 
-test('project Worker resumes a migrated Claude session and reloads project instructions', { timeout: 25_000 }, async t => {
+test('project Worker loads system skills before searching and reloads project instructions on resume', { timeout: 25_000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-project-prompt-')));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   const workspace = join(root, 'work');
@@ -351,7 +357,9 @@ test('project Worker resumes a migrated Claude session and reloads project instr
   const server = createServer(async (request, response) => {
     if (!request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
-    received.push({ system: JSON.stringify(body.system), tools: body.tools.map(tool => tool.name), messages: body.messages });
+    const system = Array.isArray(body.system) ? body.system.map(part => part.text).join('\n') : body.system;
+    received.push({ system, tools: body.tools.map(tool => tool.name), messages: body.messages,
+      skillDescription: body.tools.find(tool => tool.name === 'mcp__workpai_skill_author__manage_skills')?.description });
     reply(response, body, `msg_project_${received.length}`, [{ type: 'text', text: 'OK' }]);
   });
   server.listen(0, '127.0.0.1');
@@ -360,10 +368,22 @@ test('project Worker resumes a migrated Claude session and reloads project instr
     server.closeAllConnections();
     return new Promise(resolve => server.close(resolve));
   });
+  const catalog = await handleWorkerRequest({ marketSkills: async () => [] }, new Request('http://localhost/api/worker/skill-market'));
+  const { systemSkills } = await catalog.json();
+  assert.deepEqual(systemSkills.map(skill => skill.id),
+    ['skill-creator', 'skill-installer', 'office', windowsDiagnosisSkill, 'computer-use', 'workpai-help', 'task-settings', 'independent-review']);
+  const office = { name: 'office', provider: 'dsh-office', source: 'bundled', content: 'Office upstream marker' };
+  const diagnosis = { name: windowsDiagnosisSkill, provider: 'dsh-windows-acl', source: 'bundled',
+    description: 'Diagnosis upstream marker', content: 'Diagnosis script marker' };
+  const activities = [];
   const options = { prompt: 'Summarize the project notes.', systemPrompt: 'WorkPai instructions marker.',
+    defaultNativeSkills: [office, diagnosis], officePython: async () => 'fixture-python',
+    onEvent(event) { if (event.type === 'activity' && event.tool === 'Skill') activities.push(event); },
+    projectSkills: { enabled: () => false, mount: () => assert.fail('unexpected personal skill mount') },
+    skillManager: () => assert.fail('unexpected skill lookup'),
     cwd: workspace, configDir, model: 'claude-sonnet-4-6', apiKey: 'fixture-key',
     baseUrl: 'http://127.0.0.1:' + server.address().port, access: 'read-only', projectWorker: true, signal: t.signal };
-  const first = await runClaudeWorker(options);
+  const first = await runClaudeWorker({ ...options, promptId: randomUUID() });
   assert.equal(first.text, 'OK');
   assert.ok(first.sessionId);
   await Promise.all([
@@ -372,7 +392,7 @@ test('project Worker resumes a migrated Claude session and reloads project instr
   ]);
   const workerDirectory = await prepareWorkerDataDirectory(root);
   const migratedOptions = { ...options, configDir: join(workerDirectory, 'claude') };
-  const resumed = await runClaudeWorker({ ...migratedOptions, prompt: 'Continue the previous summary.', sessionId: first.sessionId });
+  const resumed = await runClaudeWorker({ ...migratedOptions, promptId: randomUUID(), prompt: 'Continue the previous summary.', sessionId: first.sessionId });
   assert.equal(resumed.text, 'OK');
   assert.equal(resumed.sessionId, first.sessionId);
   assert.equal(received.length, 2);
@@ -401,7 +421,33 @@ test('project Worker resumes a migrated Claude session and reloads project instr
   await mkdir(emptyWorkspace);
   assert.equal((await runClaudeWorker({ ...migratedOptions, cwd: emptyWorkspace, prompt: '新建项目约定。' })).text, 'OK');
   assert.equal(received.length, 3);
+  assert.deepEqual(activities, []);
+  for (const { system, tools } of received) {
+    assert.doesNotMatch(system, /斜杠显式/u);
+    assert.ok(!tools.includes(diagnoseAclTool));
+  }
+  const explicit = await runClaudeWorker({ ...migratedOptions, prompt: '/office /' + windowsDiagnosisSkill + ' 检查表格',
+    promptId: randomUUID(), defaultNativeSkills: [], nativeSkills: [office, diagnosis], access: 'workspace-write',
+    diagnoseWindows: () => assert.fail('unexpected Windows diagnosis') });
+  assert.equal(explicit.text, 'OK');
+  assert.equal(received.length, 4);
+  assert.match(received[3].system, /斜杠显式/u);
+  assert.ok(received[3].tools.includes(diagnoseAclTool));
+  assert.deepEqual(activities.filter(event => event.state === 'completed').map(event => event.displayArgs.skill), ['office', windowsDiagnosisSkill]);
   for (const request of received) {
+    assert.ok(request.tools.includes('mcp__workpai_help__lookup_workpai_help'));
+    for (const { id, markdown } of systemSkills) {
+      assert.equal(request.system.split(`<skill_content name="${id}">`).length - 1, 1, id);
+      assert.equal(request.system.split(markdown).length - 1, 1, id);
+      assert.ok(!JSON.stringify(request.messages).includes(JSON.stringify(markdown).slice(1, -1)), id);
+    }
+    assert.doesNotMatch(JSON.stringify([request.system, request.messages]), /upstream marker|Diagnosis script marker/u);
+    assert.doesNotMatch(request.skillDescription, /自动加载|在回答、提问或执行前用 search/u);
+    assert.match(request.system, /优先使用用户明确指定的个人技能/u);
+    assert.doesNotMatch(request.system, /按需加载|本轮设置与可用选项/u);
+    assert.match(request.system, /fixture-python/u);
+    assert.ok(request.tools.includes(loadOfficeSkillTool) && request.tools.includes(readSkillResourceTool));
+    assert.ok(request.tools.includes('mcp__workpai_skill_author__manage_skills'));
     assert.match(request.system, /用户指定了文件就按指定位置处理。否则优先更新已有/u);
     assert.match(request.system, /默认在工作区根目录创建 AGENTS\.md/u);
   }

@@ -2,18 +2,25 @@ import { unlink } from 'node:fs/promises';
 import type { ClaudeWorkerOptions } from './claude-worker.js';
 import type { bindClaudeSkills } from './claude-skills.js';
 import { WorkerError } from './errors.js';
-import { editPersonalSkill, publishPersonalSkill, requestedSkillActions } from './skill-authoring.js';
+import { assertSkillImportAuthorized, editPersonalSkill, publishPersonalSkill, requestedSkillActions } from './skill-authoring.js';
 import { readSkillMarkdown, skillFile } from './skill-files.js';
 import { collectSkillImport, installPersonalSkill, removeImportedSkill } from './skill-import.js';
 import {
-  installedSkillInfo, installCatalogSkill, installMarketSkill, marketEntries, marketSkill, marketSkillComplete,
+  installedSkillInfo, installCatalogSkill, installMarketSkill, marketEntries, marketSkill,
   rankWorkerSkills, uninstallMarketSkill, type SkillRanking,
 } from './skill-market.js';
+import { installMarketTargets, listMarketSkills, readMarketState } from './service-market.js';
 import { pendingStatuses } from './worker-session.js';
 import type { TaskScope } from './worker-state.js';
 
 type SkillInput = Parameters<NonNullable<ClaudeWorkerOptions['skillManager']>>[0];
-interface SkillOptions { request: string | false | undefined; workspace?: string; signal: AbortSignal; skillTarget?: string }
+interface SkillOptions {
+  request: string | false | undefined;
+  workspace?: string;
+  executionDirectory?: string;
+  signal: AbortSignal;
+  skillTarget?: string;
+}
 interface SkillSettings { anySearchEnabled?: boolean; disabledSkills?: string[] }
 export interface ServiceSkillState extends SkillSettings {
   workers: { skills: string[] }[];
@@ -33,9 +40,8 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
   const { configDir, getState, requireOpen, usableWorkspace, transaction, listClaudeWorkerSkills } = deps;
 
   async function marketSnapshot(draft: SkillSettings = getState()) {
-    const installed = Boolean(await skillFile(configDir, marketSkill.id));
-    return { ...marketSkill, marketplace: true, installed, complete: installed && await marketSkillComplete(configDir),
-      enabled: installed && draft.anySearchEnabled !== false };
+    const state = await readMarketState(configDir, marketSkill.id, skillEnabled(marketSkill.id, draft));
+    return { ...marketSkill, marketplace: true, ...state, complete: state.verified, repairable: state.status === 'needs_repair' };
   }
 
   function skillEnabled(id: string, draft: SkillSettings = getState()) {
@@ -67,18 +73,23 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
   async function marketSkills(draft: SkillSettings = getState()) {
     const installed = await installedSkillRows(draft);
     const installedIds = new Set(installed.map(skill => skill.id));
-    return [...installed,
-      ...marketEntries.filter(skill => !installedIds.has(skill.id)).map(skill =>
-        ({ ...skill, installed: false, complete: false, enabled: false }))];
+    const rows = [...installed, ...marketEntries.filter(skill => !installedIds.has(skill.id))];
+    return Promise.all(rows.map(async row => {
+      if (row.id === marketSkill.id || !('marketplace' in row) || !row.marketplace) return row;
+      const state = await readMarketState(configDir, row.id, skillEnabled(row.id, draft));
+      return { ...row, ...state, complete: state.verified };
+    }));
   }
 
   async function listSkills(
-    { query, offset = 0, limit = 50 }: Pick<SkillInput, 'query' | 'offset' | 'limit'> = {}, { enabledOnly = false } = {},
+    { query, scope, offset = 0, limit = scope === 'market' ? 10 : 50 }: Pick<SkillInput, 'query' | 'scope' | 'offset' | 'limit'> = {},
+    { enabledOnly = false } = {},
   ) {
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > 100_000
         || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
       throw new WorkerError('技能列表分页参数无效。');
     }
+    if (scope === 'market') return listMarketSkills(configDir, skillEnabled, query, offset, limit);
     const term = query?.trim().toLowerCase();
     const matches = (await installedSkillRows()).filter(skill => (!enabledOnly || (skill.installed && skill.enabled))
       && (!term || [skill.id, skill.name, skill.description, skill.category].some(value => value?.toLowerCase().includes(term))));
@@ -120,22 +131,45 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
   }
 
   async function toggleSkill(draft: ServiceSkillState, enabled: boolean, id: string) {
+    if (!await skillFile(configDir, id)) throw new WorkerError('该技能尚未安装。', 404);
     if (id === marketSkill.id) {
-      if (enabled) await installMarketSkill(configDir);
       draft.anySearchEnabled = enabled;
       return;
     }
-    if (!await skillFile(configDir, id)) throw new WorkerError('该技能尚未安装。', 404);
     const disabled = new Set(draft.disabledSkills ?? []);
     if (enabled) disabled.delete(id);
     else disabled.add(id);
     draft.disabledSkills = [...disabled];
   }
 
-  async function manageSkills(input: SkillInput, { request, workspace, signal, skillTarget }: SkillOptions) {
+  async function installOne(draft: ServiceSkillState, id: string, signal?: AbortSignal) {
+    const state = await readMarketState(configDir, id, skillEnabled(id, draft));
+    if (state.status !== 'available') return { ...state, status: state.status };
+    signal?.throwIfAborted();
+    if (id === marketSkill.id) await installMarketSkill(configDir, signal);
+    else await installCatalogSkill(configDir, id, signal);
+    const verified = await readMarketState(configDir, id, true);
+    if (!verified.verified) throw new WorkerError(verified.issue ?? '安装后回读失败，请先重新核对当前状态。', 409);
+    if (id === marketSkill.id) draft.anySearchEnabled = true;
+    else draft.disabledSkills = draft.disabledSkills?.filter(name => name !== id);
+    return { ...verified, status: 'installed' as const };
+  }
+
+  async function manageSkills(input: SkillInput, { request, workspace, executionDirectory, signal, skillTarget }: SkillOptions) {
     requireOpen();
     signal.throwIfAborted();
-    const { action, id } = input;
+    const { action, id, ids, scope, source: path, resources } = input;
+    if ((scope !== undefined && scope !== 'library' && scope !== 'market')
+      || (scope === 'market' && action !== 'install' && action !== 'list')
+      || (ids !== undefined && (action !== 'install' || scope !== 'market'))
+      || (resources !== undefined && action !== 'create')
+      || (path !== undefined && (scope === 'market' || (action !== 'create' && action !== 'install') || (action === 'install' && id !== undefined)))
+      || (action === 'list' && id !== undefined)
+      || (action !== 'create' && (input.description !== undefined || input.body !== undefined))
+      || (action !== 'edit' && input.markdown !== undefined)) {
+      throw new WorkerError('技能操作参数冲突，请检查操作、来源、目标和资源清单。');
+    }
+    if (action === 'list' && scope === 'market') return listSkills(input);
     if (!request || action === 'search' || action === 'use' || !requestedSkillActions(request).includes(action)) {
       throw new WorkerError('本轮用户请求未授权该技能操作。', 403);
     }
@@ -146,9 +180,17 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
       if (!id) throw new WorkerError('请选择技能 ID。');
       return skillDetails(id);
     }
-    const official = action === 'install' && id === marketSkill.id && !input.source;
-    const source = action === 'install' && !official
-      ? await collectSkillImport(input.source, { request, configDir, workspace: workspace && await usableWorkspace(workspace) }, signal)
+    if (action === 'install' && (scope === 'market' || (scope === undefined && id === marketSkill.id))) {
+      return installMarketTargets(input, request, signal, skillTarget, target => transaction(async draft => {
+        requireOpen();
+        signal.throwIfAborted();
+        return installOne(draft, target, signal);
+      }));
+    }
+    const directory = workspace && path !== undefined ? executionDirectory ?? await usableWorkspace(workspace) : undefined;
+    if (action === 'install' && path !== undefined) assertSkillImportAuthorized(request, path, directory, skillTarget);
+    const source = action === 'install'
+      ? await collectSkillImport(input.source, { request, configDir, workspace: directory }, signal)
       : undefined;
     if (action === 'install' && skillTarget) {
       const selected = skillTarget.normalize('NFKC').trim().toLowerCase();
@@ -161,13 +203,9 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
       switch (action) {
         case 'create':
         case 'install': {
-          if (official) {
-            await toggleSkill(draft, true, id);
-            return { id, action, enabled: true };
-          }
           if (action === 'install' && !source) throw new WorkerError('请提供技能下载链接或本地路径。');
           const skill = source ? await installPersonalSkill(configDir, source, signal)
-            : await publishPersonalSkill(configDir, input, signal);
+            : await publishPersonalSkill(configDir, input, signal, directory);
           if (!skill.existing) draft.disabledSkills = draft.disabledSkills?.filter(name => name !== skill.id);
           return { ...skill, action, enabled: skillEnabled(skill.id, draft) };
         }
@@ -194,7 +232,11 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
   async function repairMarketSkill() {
     return transaction(async draft => {
       requireOpen();
+      const state = await marketSnapshot(draft);
+      if (!state.repairable) throw new WorkerError(state.issue ?? '当前没有可补齐的 AnySearch 文件。', 409);
       await installMarketSkill(configDir);
+      const result = await marketSnapshot(draft);
+      if (!result.complete) throw new WorkerError(result.issue ?? '补齐后核对失败。', 409);
       return marketSkills(draft);
     });
   }
@@ -210,9 +252,9 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
   async function setMarketSkill(enabled: boolean, id = marketSkill.id) {
     return transaction(async draft => {
       requireOpen();
-      if (enabled && id !== marketSkill.id && !await skillFile(configDir, id)) {
-        await installCatalogSkill(configDir, id);
-        draft.disabledSkills = draft.disabledSkills?.filter(name => name !== id);
+      if (enabled && !await skillFile(configDir, id)) {
+        const result = await installOne(draft, id);
+        if (!result.verified) throw new WorkerError(result.issue ?? '请检查市场安装状态。', 409);
       } else await toggleSkill(draft, enabled, id);
       return marketSkills(draft);
     });

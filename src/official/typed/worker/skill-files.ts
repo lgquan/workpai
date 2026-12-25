@@ -41,12 +41,19 @@ export async function readSkillMarkdown(path: string) {
   return buffer.toString('utf8', 0, bytesRead);
 }
 
-export function parseSkillMarkdown(markdown: string): { name?: string; description?: string; body: string } {
+export function skillFrontmatter(markdown: string) {
   const source = markdown.replace(/^\uFEFF/u, '');
   const frontmatter = /^---[ \t]*\r?\n([\s\S]*?)(?<=\n)---[ \t]*(?:\r?\n|$)/u.exec(source);
-  if (!frontmatter) return { body: source };
+  if (!frontmatter) return;
   const metadata = frontmatter[1];
   const document = parseDocument(metadata, { schema: 'failsafe' });
+  return { metadata, document, body: source.slice(frontmatter[0].length) };
+}
+
+export function parseSkillMarkdown(markdown: string): { name?: string; description?: string; body: string } {
+  const parsed = skillFrontmatter(markdown);
+  if (!parsed) return { body: markdown.replace(/^\uFEFF/u, '') };
+  const { metadata, document, body } = parsed;
   function field(key: 'name' | 'description') {
     if (!document.errors.length) {
       const value = document.get(key);
@@ -56,7 +63,7 @@ export function parseSkillMarkdown(markdown: string): { name?: string; descripti
     const line = metadata.match(new RegExp('^' + key + ':[ \\t]*([^\\r\\n]+)', 'mu'))?.[1].trim();
     return line && !/^[|>]/u.test(line) ? line.replace(/^(['"])(.*?)\1$/u, '$2').replaceAll('\\"', '"') : undefined;
   }
-  return { name: field('name'), description: field('description'), body: source.slice(frontmatter[0].length) };
+  return { name: field('name'), description: field('description'), body };
 }
 
 export async function stageSkillResources(source: string, target: string, signal?: AbortSignal) {

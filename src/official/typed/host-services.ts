@@ -85,6 +85,7 @@ interface WorkerService extends Close {
     Promise<{ applied?: boolean; target?: string; verificationQueued?: boolean }>;
 }
 interface NativeConversations extends Close {
+  listProjectSkills: NonNullable<TaskExecutorDependencies['listProjectSkills']>;
   readAloudConversation(id: string): string;
   readAloudMessage(id: string, messageId: string): string | undefined;
   readProjectSkill(...args: unknown[]): unknown;
@@ -279,6 +280,7 @@ export interface HostBindings {
     dispatchProjectWork: NonNullable<TaskExecutorDependencies['dispatchProjectWork']>;
     resolveProjectModel: ResolveModel;
     openConnectors(...args: unknown[]): unknown;
+    listProjectSkills: NonNullable<TaskExecutorDependencies['listProjectSkills']>;
     readProjectSkill(...args: unknown[]): unknown;
     onProjectReply(conversationId: string, event: unknown): void;
     lookupMemory: RuntimeServices['workPaiMemory']['lookup'];

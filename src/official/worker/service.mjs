@@ -35,7 +35,7 @@ import { listClaudeWorkerSkills, runClaudeWorker } from './claude.mjs';
 import { WorkerError } from './errors.mjs';
 import { startWorkerGateway } from './gateway.mjs';
 import { parseWorkerHandoff } from './handoff.mjs';
-import { isOfficeSkill, prepareWindowsDiagnosis, runWindowsDiagnosis, slashSkillNames, windowsDiagnosisApproval, windowsDiagnosisSkill } from './native-skills.mjs';
+import { prepareWindowsDiagnosis, runWindowsDiagnosis, slashSkillNames, windowsDiagnosisApproval } from './native-skills.mjs';
 import { measuredWorkerPerformance, measuredWorkerToolTime } from './performance.mjs';
 import { skillFile } from './skill-files.mjs';
 import { skillAuthorId, skillAuthoringGuide } from './skill-authoring.mjs';
@@ -124,7 +124,7 @@ function interruptTasks(state, { onStartup, archived } = {}) {
   }
 }
 
-export async function createWorkerService({ dataRoot, credentials, workspaceRegistry, models, attachments, beginFileChanges, checkBrowser, controlBrowser, captureTestWindow, workspaceTools, officeKit, presentFiles, openConnectors, readProjectSkill, officePython,
+export async function createWorkerService({ dataRoot, credentials, workspaceRegistry, models, attachments, beginFileChanges, checkBrowser, controlBrowser, captureTestWindow, workspaceTools, officeKit, presentFiles, openConnectors, listProjectSkills, readProjectSkill, officePython,
   windowDriver = () => import('../window-session.mjs'), windowTasks = false, isStandalone,
   profilePrompt = () => '',
   knowledge, lookupMemory, openProjectLedger, resolveProjectModel, workerOnly = false,
@@ -347,6 +347,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
   });
 
   const execute = createTaskExecutor({
+    listTaskModels: models?.list && (() => models.list()),
     getState: () => state, isClosed: () => closed, getTask, transaction, requireOpen, requireUnarchived, updateTask, stopQueue, saveBackground,
     run, startGateway, onReceipt, readTranscript, taskRoute, resolveProjectModel, configDir, dataDirectory,
     registeredWorkspace, usableWorkspace, resolveWorker, workerAccess, workerEntries, worktrees,
@@ -355,8 +356,8 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     openProjectLedger, lookupMemory, profilePrompt, projectKnowledgeGuidance, knowledge, knowledgeAdministratorId,
     projectKnowledgeIds, prepareKnowledgeOperation, managePersonalKnowledge, readPersonalKnowledge,
     skillEnabled, findWorkerSkills,
-    listSkills, skillDetails, manageSkills, readProjectSkill, slashSkillNames, isOfficeSkill,
-    windowsDiagnosisSkill, windowsDiagnosisApproval, prepareWindowsDiagnosis, runWindowsDiagnosis,
+    listSkills, skillDetails, manageSkills, listProjectSkills, readProjectSkill, slashSkillNames,
+    windowsDiagnosisApproval, prepareWindowsDiagnosis, runWindowsDiagnosis,
     initializeProjectInstructions, prepareProjectInstructions, temporaryWorkerPrompt, analysisScope,
     createDeliveryEvidence, parseWorkerHandoff, retryableInput, workerReplies, onProjectReply, publishWorker,
     publishWorkerReply, createWorkerOutput, saveGatewayReasoning, workerTurnMetrics, recordChatEvent,

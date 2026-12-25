@@ -197,11 +197,41 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
         }
       });
     }
+    function localizedSystemSkill(skill: { id: string; name: string; description: string; markdown: string }) {
+      switch (skill.id) {
+        case "skill-creator":
+          return { ...skill, name: skill.id,
+            description: uiText(skill.description, "Save and verify a reusable workflow with templates, reference files and scripts.") };
+        case "skill-installer":
+          return { ...skill, name: skill.id,
+            description: uiText(skill.description, "Browse and install market skills or import a local package or public link.") };
+        case "workpai-help":
+          return { ...skill, name: skill.id,
+            description: uiText(skill.description, "Find features, instructions and troubleshooting steps in the guide for this version.") };
+        case "task-settings":
+          return { ...skill, name: skill.id,
+            description: uiText(skill.description, "Compare available models and reasoning levels for speed, cost and quality.") };
+        case "independent-review":
+          return { ...skill, name: skill.id,
+            description: uiText(skill.description, "Check code, documents or spreadsheets against requirements and report evidence and gaps.") };
+        case "office":
+          return { ...skill, name: skill.id,
+            description: uiText(skill.description, "Create and edit Word, PowerPoint, and Excel files and check the results.") };
+        case "diagnose-windows-sandbox-acl":
+          return { ...skill, name: skill.id,
+            description: uiText(skill.description, "On Windows, diagnose and repair unexpected workspace permission errors with your approval.") };
+        default:
+          return { ...skill, name: skill.id };
+      }
+    }
     function SkillMarket({ startTrial, catalog }) {
       useUiLocale();
       const { Catalog, CatalogCard, CatalogSwitch, useCatalogView } = catalog;
       const view = useCatalogView();
       const [catalogSkills, setSkills] = useState(null);
+      const [systemSkills, setSystemSkills] = useState([]);
+      const system = systemSkills.map(localizedSystemSkill);
+      const builtIn = view.tab === "system";
       const skills = catalogSkills?.map((skill) => skill.marketplace && skill.id === "liquid-glass" ? { ...skill, description: uiText("使用 Liquid Glass UI 设计 React 液态玻璃界面，提供控件、菜单和弹窗的组件手册与布局指南。", skill.description) } : skill);
       const [pending, setPending] = useState(null);
       const [error, setError] = useState("");
@@ -209,8 +239,9 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
       const [markdown, setMarkdown] = useState(null);
       const [deleteSkill, setDeleteSkill] = useState(null);
       const [status, setStatus] = useState("");
-      const detail = skills?.find((skill) => skill.id === detailId);
+      const detail = (builtIn ? system : skills)?.find((skill) => skill.id === detailId);
       const installedDetailId = detail?.installed ? detail.id : null;
+      const instructions = builtIn ? detail?.markdown : markdown;
       const market = skills?.filter((skill) => skill.marketplace) ?? [];
       const installed = skills?.filter((skill) => skill.installed) ?? [];
       const categoryOf = (skill) => skill.marketplace ? skill.category : "custom";
@@ -229,6 +260,7 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
         try {
           const data = await request("/skill-market", "GET", void 0, signal);
           setSkills(data.skills);
+          setSystemSkills(data.systemSkills ?? []);
         } catch (failure) {
           if (!signal?.aborted) setError(failure.message);
         }
@@ -303,12 +335,14 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
           item: skill,
           view: view.tab,
           mark: h("span", { className: "workpai-connector-mark", "aria-hidden": true }, h(IconCordisPluginOutlineRegular, { size: 22 })),
+          status: builtIn ? uiText("默认加载", "Auto-loaded") : void 0,
           description: skill.description,
           pending: working,
           disabled: Boolean(pending),
-          available: skill.enabled && !working,
+          available: builtIn || (skill.enabled && !working),
           pendingLabel: working ? pending.installing ? uiText("安装中", "Installing") : uiText("处理中", "Working") : void 0,
-          marketStatus: skill.installed ? uiText("已安装", "Installed") : void 0,
+          marketStatus: skill.issue ? uiText("需检查", "Check details") : skill.installed ? uiText("已安装", "Installed") : void 0,
+          marketWarning: Boolean(skill.issue),
           marketAction: uiText("安装", "Install"),
           onOpen: () => {
             setError("");
@@ -325,10 +359,13 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
         h(Catalog, {
           id: "workpai-skill",
           label: uiText("技能", "Skills"),
-          description: uiText("发现和管理项目中可使用的技能", "Discover and manage skills for your projects"),
+          description: builtIn
+            ? uiText("所有系统技能均默认加载。点击卡片可查看说明。", "All system skills load automatically. Select a card to read its instructions.")
+            : uiText("发现和管理项目中可使用的技能", "Discover and manage skills for your projects"),
           view,
           market,
           installed,
+          system,
           categories,
           categoryOf,
           searchFields: (skill) => [skill.name, skill.id, skill.description],
@@ -344,7 +381,7 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
             onClose: closeDetails,
             title: detail.name + uiText(" 详情", " details"),
             headless: true,
-            className: "workpai-glass-dialog workpai-skill-dialog" + (detail.installed ? "" : " workpai-skill-preview")
+            className: "workpai-glass-dialog workpai-skill-dialog" + (builtIn ? " workpai-skill-system" : detail.installed ? "" : " workpai-skill-preview")
           },
           h(
             "div",
@@ -375,26 +412,29 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
           h(
             "header",
             { className: "workpai-skill-dialog-summary" },
-            h("h2", null, detail.name, " ", h("span", null, "Skill")),
+            h("h2", null, detail.name, " ", h("span", null, builtIn ? detail.id : "Skill")),
             h("p", null, detail.description),
-            detail.marketplace && detail.installed && !detail.complete && h("button", {
+            detail.marketplace && detail.issue &&
+              h("p", null, uiText(detail.issue, "Check the package for missing, changed or outdated files."),
+                detail.missing?.length ? " " + detail.missing.join(", ") : ""),
+            detail.marketplace && detail.id === "anysearch" && detail.repairable && h("button", {
               type: "button",
               disabled: Boolean(pending),
               onClick: () => changeSkill(detail, "POST", void 0, "/skill-market/repair")
             }, pending ? uiText("正在补齐…", "Restoring…") : uiText("补齐官方文件", "Restore official files"))
           ),
-          detail.installed && h(
+          (builtIn || detail.installed) && h(
             "section",
             { className: "workpai-skill-markdown", "aria-label": uiText("技能说明", "Skill instructions"), tabIndex: 0 },
-            markdown !== null ? h(MarkdownText, {
-              text: markdown.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---[^\S\r\n]*(?:\r?\n|$)/, ""),
+            instructions !== null ? h(MarkdownText, {
+              text: instructions.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---[^\S\r\n]*(?:\r?\n|$)/, ""),
               labels: markdownLabels,
               omitHtml: true
             }) : !error && h("p", { role: "status" }, uiText("正在读取技能说明…", "Loading skill instructions…"))
           ),
           error && h("p", { className: "workpai-skill-message workpai-worker-error", role: "alert" }, error),
           status && h("p", { className: "workpai-skill-message", role: "status" }, status),
-          h(
+          !builtIn && (detail.installed || !detail.issue) && h(
             "footer",
             { className: "workpai-skill-dialog-footer" },
             detail.installed ? h(

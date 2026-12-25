@@ -96,6 +96,7 @@ export interface WorkerTurnMetric {
   settledAt?: string;
   outcome?: 'completed' | 'failed';
   replyImages?: readonly ImageAttachmentRef[];
+  skillNotice?: string;
 }
 type StoredReasoning = Timestamped & { reasoning: string; reasoningInterrupted?: true };
 export interface WorkerHistoryRecord extends WorkerSessionRecord, Attachments {
@@ -181,13 +182,13 @@ export async function readWorkerEntries<Cache>(records: readonly WorkerHistoryRe
   }
   for (const task of records) mergeTask(rows, task, histories.get(task.sessionId ?? '') ?? [], live);
   for (const row of liveEntries) mergeLiveEntry(rows, row, liveSession);
-  if (!forMemory && !forSource) {
-    for (const task of records) {
-      for (const metric of task.turnMetrics ?? []) {
-        if (!metric.replyImages?.length || metric.outcome !== 'completed') continue;
-        const reply = (metric.assistantId ? rows.get(metric.assistantId) : undefined) ?? rows.get('result:' + metric.inputIds.at(-1));
-        if (reply?.type === 'assistant' && !reply.partial) reply.imageAttachments = metric.replyImages;
-      }
+  for (const task of records) {
+    for (const metric of task.turnMetrics ?? []) {
+      if ((!metric.replyImages?.length && !metric.skillNotice) || metric.outcome !== 'completed') continue;
+      const reply = (metric.assistantId ? rows.get(metric.assistantId) : undefined) ?? rows.get('result:' + metric.inputIds.at(-1));
+      if (reply?.type !== 'assistant' || reply.partial) continue;
+      if (metric.skillNotice && !reply.id.startsWith('result:')) reply.text = metric.skillNotice;
+      if (!forMemory && !forSource && metric.replyImages?.length) reply.imageAttachments = metric.replyImages;
     }
   }
   if (!messagesOnly) attachReviews(rows, records, live, liveSession);

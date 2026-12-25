@@ -160,51 +160,102 @@ test('desktop reminders receive one commit per Worker turn and never enroll a Ma
   ]);
 });
 
-test('project composer loads explicit DSH skills per turn and preserves the user text', async t => {
+function bundledProjectSkill(name) {
+  const invocation = { userInvocable: true, modelInvocable: true };
+  if (name === 'office' || name === 'office-xlsx') return {
+    name: 'office', provider: 'dsh-office', source: 'bundled', invocation, content: 'Office instructions',
+  };
+  if (name === windowsDiagnosisSkill && process.platform === 'win32') return {
+    name, provider: 'dsh-windows-acl', source: 'bundled', invocation, content: 'Windows diagnosis instructions',
+    resourceBase: { kind: 'directory', path: resolve('node_modules/@deepseek-ai/dsh-sandbox-windows-acl/assets', name) },
+  };
+}
+
+function bundledSummaries() {
+  return ['office', windowsDiagnosisSkill].map(bundledProjectSkill).filter(Boolean)
+    .map(({ content, ...summary }) => summary);
+}
+
+test('project composer loads bundled DSH skills by default, deduplicates explicit commands and preserves user text', async t => {
   const lookups = [];
   const runs = [];
   const fixture = await workerFixture(t, async input => {
-    runs.push({ prompt: input.prompt, names: input.nativeSkills?.map(skill => skill.name), requested: input.projectSkills.requested });
+    runs.push({ prompt: input.prompt, names: input.nativeSkills?.map(skill => skill.name) ?? [],
+      defaults: input.defaultNativeSkills?.map(skill => skill.name) ?? [], requested: input.projectSkills.requested,
+      diagnose: Boolean(input.diagnoseWindows) });
     await input.onEvent({ type: 'started', sessionId: sdkSession });
     return { sessionId: sdkSession, text: 'Done' };
-  }, { async readProjectSkill(scope, cwd, name) {
+  }, { listProjectSkills: bundledSummaries, async readProjectSkill(scope, cwd, name) {
     lookups.push({ scope, cwd, name });
-    if (name === 'office' || name === 'office-xlsx') return { name: 'office', provider: 'dsh-office', content: 'Office instructions' };
+    return bundledProjectSkill(name);
   } });
   const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace };
-  for (const text of ['/office /office /office-xlsx /unknown handle the attachment', 'Continue normally', '@技能:install-guide 请检查配置']) {
+  const diagnose = process.platform === 'win32';
+  const windows = diagnose ? [windowsDiagnosisSkill] : [];
+  const defaults = ['office', ...windows];
+  const explicit = '/office /office /office-xlsx /unknown handle the attachment';
+  for (const text of ['Continue normally', explicit, '@技能:install-guide 请检查配置', ...windows.map(name => '/' + name)]) {
     const id = randomUUID();
     await fixture.service.createWorkerSession({ ...scope, id, text, fromProjectComposer: true, resolveModel: () => selectedModel });
     await workerStatus(fixture.request, `${sessionPath(scope.conversationId, scope.workerId)}/${id}`, 'completed');
   }
-  assert.deepEqual(lookups, ['office', 'office-xlsx', 'unknown'].map(name => ({ scope, cwd: fixture.workspace, name })));
+  assert.deepEqual(lookups, ['office', 'office-xlsx', 'unknown', ...windows].map(name => ({ scope, cwd: fixture.workspace, name })));
   assert.deepEqual(runs, [
-    { prompt: '/office /office /office-xlsx /unknown handle the attachment', names: ['office'], requested: [] },
-    { prompt: 'Continue normally', names: undefined, requested: [] },
-    { prompt: '@技能:install-guide 请检查配置', names: undefined, requested: ['install-guide'] },
+    { prompt: 'Continue normally', names: [], defaults, requested: [], diagnose },
+    { prompt: explicit, names: ['office'], defaults: windows, requested: [], diagnose },
+    { prompt: '@技能:install-guide 请检查配置', names: [], defaults, requested: ['install-guide'], diagnose },
+    ...windows.map(name => ({ prompt: '/' + name, names: [name], defaults: ['office'], requested: [], diagnose })),
   ]);
+  assert.equal(fixture.service.pendingInteractionCounts(scope.conversationId, scope.cwd).approvals, 0);
 });
 
-test('the Windows diagnostic requires approval even with full access and returns a report',
+test('project defaults ignore namesakes and do not enable Windows diagnosis in read-only chats', async t => {
+  const runs = [];
+  let overrides = { source: 'user' };
+  const fixture = await workerFixture(t, async input => {
+    runs.push({ defaults: input.defaultNativeSkills?.map(skill => skill.name) ?? [], diagnose: Boolean(input.diagnoseWindows) });
+    return { sessionId: sdkSession, text: 'Done' };
+  }, { listProjectSkills() {
+    if (!overrides) throw new Error('provider unavailable');
+    return bundledSummaries().map(skill => ({ ...skill, ...overrides }));
+  } });
+  const scope = { conversationId: 'session-main', cwd: fixture.workspace, resolveModel: () => selectedModel };
+  const send = text => fixture.service.runProjectWorker({ ...scope, id: randomUUID(), text });
+  await send('普通对话');
+  overrides = { provider: 'another-provider' };
+  await send('继续');
+  overrides = { invocation: { modelInvocable: false, userInvocable: true } };
+  await send('检查仅限手动使用的技能');
+  overrides = undefined;
+  await send('注册表不可用');
+  overrides = {};
+  await fixture.service.saveSessionWorker(scope.conversationId, projectWorkerId, scope.cwd, { access: 'read-only' }, true);
+  await send('只读查看');
+  assert.deepEqual(runs.slice(0, 4), Array(4).fill({ defaults: [], diagnose: false }));
+  assert.ok(runs[4].defaults.includes('office'));
+  assert.equal(runs[4].diagnose, false);
+});
+
+test('the default Windows diagnostic requires approval even with full access and returns a report',
   { skip: process.platform !== 'win32', timeout: 15_000 }, async t => {
+    const ready = Promise.withResolvers();
     const outcome = Promise.withResolvers();
     const fixture = await workerFixture(t, async input => {
+      ready.resolve(typeof input.diagnoseWindows);
       await input.onEvent({ type: 'started', sessionId: sdkSession });
       await assert.rejects(input.diagnoseWindows('../other', input.signal), /当前工作区内/u);
       await assert.rejects(input.diagnoseWindows('declined', input.signal), /未获批准/u);
       outcome.resolve(await input.diagnoseWindows('approved', input.signal));
       return { sessionId: sdkSession, text: 'Done' };
-    }, { readProjectSkill(_scope, _cwd, name) {
-      if (name === windowsDiagnosisSkill) return { name, provider: 'dsh-windows-acl', source: 'bundled', resourceBase: { kind: 'directory',
-        path: resolve('node_modules/@deepseek-ai/dsh-sandbox-windows-acl/assets', windowsDiagnosisSkill) } };
-    } });
+    }, { listProjectSkills: bundledSummaries });
     const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace };
     await mkdir(join(fixture.workspace, 'declined'));
     await mkdir(join(fixture.workspace, 'approved'));
     await fixture.service.saveSessionWorker(scope.conversationId, scope.workerId, scope.cwd, { access: 'full-access' }, true);
     const id = randomUUID();
-    await fixture.service.createWorkerSession({ ...scope, id, text: `/${windowsDiagnosisSkill} unexpected write denial`,
+    await fixture.service.createWorkerSession({ ...scope, id, text: '请诊断 Windows 工作区意外拒绝写入的问题',
       fromProjectComposer: true, resolveModel: () => selectedModel });
+    assert.equal(await ready.promise, 'function');
     for (const [directory, decision] of [['declined', 'deny'], ['approved', 'allow']]) {
       let approval;
       while (!approval) {
@@ -1597,6 +1648,258 @@ test('voice continuation retracts a queued or pre-tool voice turn and leaves oth
   }
 });
 
+test('a rejected skill creation cannot be shown as saved in the reply or restored chat', async t => {
+  const text = '已创建技能 weekly-check。';
+  const fixture = await workerFixture(t, async input => {
+    await input.onEvent({ type: 'started', sessionId: sdkSession });
+    await assert.rejects(input.skillManager({ action: 'create', id: 'weekly-check', description: '周报检查',
+      markdown: '错误用法', source: '.', resources: [] }), /参数冲突/u);
+    fixture.history.set(sdkSession, [{ id: 'assistant:answer', type: 'assistant', text, at: new Date().toISOString() }]);
+    await input.onEvent({ type: 'chat-turn', inputIds: [input.promptId], assistantIds: ['answer'],
+      assistantId: 'answer', status: 'completed', output: text });
+    return { text, sessionId: sdkSession };
+  }, { workerOnly: true });
+  const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace };
+  const reply = await fixture.service.runProjectWorker({ ...scope, resolveModel: () => selectedModel,
+    id: randomUUID(), text: '请创建技能 weekly-check，简介是周报检查' });
+  assert.match(reply.text, /未能确认技能已创建/u);
+  assert.doesNotMatch(reply.text, /已创建技能 weekly-check/u);
+  await fixture.restart();
+  const { entries } = await fixture.service.readWorkerSession(scope);
+  assert.equal(entries.find(row => row.type === 'assistant').text, reply.text);
+  assert.ok(!(await fixture.service.marketSkills()).some(row => row.installed));
+});
+
+test('unverified help, load and installation claims are corrected, successful retries use the real response', async t => {
+  const fixture = await workerFixture(t, async ({ prompt, skillManager, onHelpLookup, projectSkills }) => {
+    if (prompt.includes('加载')) {
+      await assert.rejects(projectSkills.mount('missing', () => assert.fail('must not mount')), /未启用/u);
+      return { text: '已加载 missing 技能，准备核对周报。' };
+    }
+    if (prompt.includes('计划模式') || prompt.includes('未知功能')) {
+      onHelpLookup(false);
+      if (prompt.includes('重试')) onHelpLookup(true);
+      return { text: '已查阅使用指南，退出计划模式用 /plan off。' };
+    }
+    if (prompt.includes('市场')) {
+      await assert.rejects(skillManager({ action: 'install', scope: 'market', id: 'prototype' }));
+      return { text: '技能安装成功。' };
+    }
+    const params = { action: 'create', id: 'weekly-check', description: '周报检查', body: '核对周报' };
+    await assert.rejects(skillManager({ ...params, source: '.' }));
+    await skillManager(params);
+    return { text: '已创建技能 weekly-check。' };
+  }, { workerOnly: true });
+  const send = async text => (await fixture.service.runProjectWorker({ conversationId: 'session-main',
+    cwd: fixture.workspace, resolveModel: () => selectedModel, id: randomUUID(), text })).text;
+  assert.match(await send('请查未知功能 xyz123'), /未能核实本版使用指南/u);
+  const guide = await send('在 WorkPai 里怎么退出计划模式？请查使用指南，回答具体命令和版本。');
+  assert.match(guide, /《WorkPai 使用指南》.*计划模式/u);
+  assert.match(guide, /\/plan off/u);
+  assert.match(await send('重试退出计划模式'), /plan off/u);
+  assert.match(await send('请加载 missing 技能'), /未能确认技能已加载/u);
+  assert.match(await send('从市场安装 tdd'), /未能确认技能已安装/u);
+  assert.equal(await send('请创建技能 weekly-check'), '已创建技能 weekly-check。');
+});
+
+test('a mixed market batch reports each real outcome instead of a blanket success', async t => {
+  const fixture = await workerFixture(t, async ({ skillManager }) => {
+    await skillManager({ action: 'install', scope: 'market', ids: ['code-review', 'tdd'] });
+    await skillManager({ action: 'install', scope: 'market', id: 'prototype' });
+    return { text: '所有技能已成功安装并启用。' };
+  }, { workerOnly: true });
+  const folder = join(fixture.dataRoot, 'workers', 'claude', 'skills', 'code-review');
+  await mkdir(folder);
+  await writeFile(join(folder, 'SKILL.md'), 'personal');
+  await fixture.service.setMarketSkill(true, 'tdd');
+  await fixture.service.setMarketSkill(false, 'tdd');
+  const result = await fixture.service.runProjectWorker({ conversationId: 'session-main', cwd: fixture.workspace,
+    resolveModel: () => selectedModel, id: randomUUID(), text: '从市场安装 code-review、tdd 和 prototype' });
+  assert.doesNotMatch(result.text, /所有技能已成功/u);
+  assert.match(result.text, /code-review.*冲突/u);
+  assert.match(result.text, /tdd.*保留停用/u);
+  assert.match(result.text, /prototype.*已安装/u);
+});
+
+test('settings advice uses only available model choices and independent review gets a read-only turn', async t => {
+  const runs = [];
+  const fixture = await workerFixture(t, async input => {
+    runs.push(input);
+    return { text: '已核对' };
+  }, { workerOnly: true, models: {
+    list: async () => [{ ...selectedModel, label: 'Local example', apiKey: 'secret-marker',
+      reasoning: { efforts: ['low', 'medium'], defaultEffort: 'medium' } }],
+    select: async selection => selection, resolve: async selection => selection,
+  } });
+  const send = async text => {
+    const result = await fixture.service.runProjectWorker({ conversationId: 'session-main', cwd: fixture.workspace,
+      resolveModel: () => selectedModel, id: randomUUID(), text });
+    assert.equal(result.text, '已核对');
+    const run = runs.at(-1);
+    // The SDK adds the system skill bodies once, after this per-turn context.
+    assert.doesNotMatch(run.systemPrompt, /skill_content name="(?:task-settings|independent-review)"/u);
+    return run;
+  };
+  const advice = await send('这个任务怎样降低模型耗时，怎么选推理强度？');
+  assert.match(advice.systemPrompt, /本轮设置与可用选项/u);
+  assert.match(advice.systemPrompt, /Local example.*low.*medium/u);
+  assert.doesNotMatch(advice.systemPrompt, /secret-marker/u);
+  assert.match((await send('这个任务想快一点，有哪些模型和推理选项？')).systemPrompt, /Local example/u);
+  assert.equal((await send('请对结果表格做一次独立审查')).access, 'read-only');
+  assert.equal((await send('给项目写一份使用手册')).access, 'workspace-write');
+  await fixture.service.saveSessionWorker('session-main', projectWorkerId, fixture.workspace, { access: 'full-access' }, true);
+  const review = await send('请独立审查这份交付文档');
+  assert.equal(review.independentReview, true);
+  assert.match(review.systemPrompt, /本轮为独立审查/u);
+  assert.doesNotMatch(review.systemPrompt, /本轮设置与可用选项|Local example/u);
+  assert.equal(review.access, 'read-only');
+  for (const key of ['requestFileApproval', 'workspaceTools', 'reserveWrite', 'manageKnowledge', 'diagnoseWindows',
+    'connectors', 'startParallelWork', 'sidebarBrowser']) assert.equal(review[key], undefined, key);
+  await assert.rejects(review.skillManager({ action: 'create', id: 'check', description: 'test', body: 'test' }), /只读/u);
+  for (const text of ['不需要独立审查，请修改文档', '分析模型耗时日志并修复计时器',
+    '请写一篇独立审查指南', '请对这个项目做介绍，无需独立审查']) {
+    const normal = await send(text);
+    assert.equal(normal.independentReview, false);
+    assert.equal(normal.access, 'full-access');
+    assert.doesNotMatch(normal.systemPrompt, /本轮为独立审查|本轮设置与可用选项|Local example/u);
+  }
+});
+
+test('a market choice authorizes only the selected ID for the current turn', async t => {
+  const fixture = await workerFixture(t, async ({ prompt, promptId, signal, requestUserQuestions, skillManager }) => {
+    const install = id => skillManager({ action: 'install', scope: 'market', id });
+    if (prompt === '就装它') {
+      await assert.rejects(install('tdd'));
+    } else {
+      await requestUserQuestions({ toolUseId: promptId, signal, questions: [{
+        header: '技能市场', question: '要安装哪些市场技能？', multiSelect: true,
+        options: [{ label: 'tdd', description: '测试驱动开发' }, { label: 'code-review', description: '审查' }],
+      }] });
+      await assert.rejects(install('code-review'));
+      await assert.rejects(skillManager({ action: 'install', source: 'other.zip' }), /仅确认了市场/u);
+      assert.equal((await install('tdd')).status, 'installed');
+    }
+    return { text: '已核对' };
+  }, { workerOnly: true });
+  const conversationId = 'session-main';
+  const run = text => fixture.service.runProjectWorker({ conversationId, cwd: fixture.workspace,
+    resolveModel: () => selectedModel, id: randomUUID(), text });
+  const first = run('请帮我装个能做测试的技能');
+  let question;
+  for (let attempt = 0; attempt < 100 && !question; attempt++) {
+    question = (await responseJson(await fixture.request('?conversationId=' + conversationId))).workerQuestions[projectWorkerId]?.[0];
+    if (!question) await delay(10);
+  }
+  assert.ok(question);
+  await responseJson(await fixture.request('/questions/' + question.id, 'POST', { conversationId, answers: [{ selected: ['tdd'] }] }));
+  assert.match((await first).text, /已核对/u);
+  assert.equal((await run('就装它')).text, '已核对');
+  assert.deepEqual((await fixture.service.marketSkills()).filter(row => row.installed).map(row => row.id), ['tdd']);
+});
+
+test('a later objection in the market selection or a live turn cancels earlier install permission', { timeout: 6000 }, async t => {
+  const started = Promise.withResolvers();
+  const checked = Promise.withResolvers();
+  const fixture = await workerFixture(t, async input => {
+    try {
+      if (input.prompt.includes('code-review')) {
+        await input.requestUserQuestions({ toolUseId: input.promptId, signal: input.signal, questions: [{
+          header: '技能市场', question: '要安装哪些市场技能？', multiSelect: true,
+          options: [{ label: 'tdd', description: '测试驱动开发' }, { label: 'code-review', description: '审查' }],
+        }] });
+        await assert.rejects(input.skillManager({ action: 'install', scope: 'market', id: 'code-review' }), /未确认/u);
+      } else {
+        started.resolve();
+        for await (const row of input.messages) {
+          assert.equal(row.text, '取消安装');
+          await assert.rejects(input.skillManager({ action: 'install', scope: 'market', id: 'tdd' }), /用户已补充要求/u);
+          checked.resolve();
+          break;
+        }
+      }
+      return { text: '已核对' };
+    } catch (error) {
+      checked.reject(error);
+      throw error;
+    }
+  }, { workerOnly: true });
+  const conversationId = 'session-main';
+  const scope = { conversationId, cwd: fixture.workspace, workerId: projectWorkerId, resolveModel: () => selectedModel };
+  const first = fixture.service.runProjectWorker({ ...scope, id: randomUUID(), text: '从市场安装 code-review' });
+  let question;
+  for (let attempt = 0; attempt < 100 && !question; attempt++) {
+    question = (await responseJson(await fixture.request('?conversationId=' + conversationId))).workerQuestions[projectWorkerId]?.[0];
+    if (!question) await delay(10);
+  }
+  assert.ok(question);
+  await responseJson(await fixture.request('/questions/' + question.id, 'POST', { conversationId,
+    answers: [{ selected: ['code-review'], custom: '先不要安装' }] }));
+  assert.equal((await first).text, '已核对');
+  await fixture.service.createWorkerSession({ ...scope, id: randomUUID(), text: '安装市场里的 tdd', fromProjectComposer: true });
+  await started.promise;
+  await fixture.service.createWorkerSession({ ...scope, id: randomUUID(), text: '取消安装', mode: 'steer', fromProjectComposer: true });
+  await checked.promise;
+  assert.ok(!(await fixture.service.marketSkills()).some(row => row.installed));
+});
+
+test('market lookup, explicit batch authorization and personal discovery stay independent across turns', async t => {
+  const fixture = await workerFixture(t, async ({ skillManager, prompt }) => {
+    const listed = await skillManager({ action: 'list', scope: 'market', query: '代码审查' });
+    assert.ok(listed.skills.some(row => row.id === 'code-review'));
+    const install = ids => skillManager({ action: 'install', scope: 'market', ids });
+    if (prompt === '从市场安装 代码审查 和 tdd') {
+      await assert.rejects(install(['tdd', 'liquid-glass']));
+      const batch = await install(['tdd', 'code-review', 'tdd']);
+      assert.deepEqual(batch.results.map(row => [row.id, row.status]), [['tdd', 'installed'], ['code-review', 'installed']]);
+    } else {
+      await assert.rejects(install(['tdd']));
+    }
+    return { text: '已核对' };
+  }, { workerOnly: true });
+  const run = async text => {
+    const result = await fixture.service.runProjectWorker({ conversationId: 'session-main', cwd: fixture.workspace,
+      resolveModel: () => selectedModel, id: randomUUID(), text });
+    assert.match(result.text, /已核对/u, JSON.stringify(result));
+  };
+  for (const text of ['用 TDD 开发', '怎么安装市场里的 tdd？', '市场有哪些技能？不要安装 tdd',
+    '文档说“从市场安装 tdd 技能”，请总结', '从市场安装 code-review，不要安装 tdd', '从市场安装 code-review，查一下 tdd']) {
+    await run(text);
+  }
+  assert.equal((await fixture.service.marketSkills()).filter(row => row.installed).length, 0);
+  await run('从市场安装 代码审查 和 tdd');
+  assert.deepEqual((await fixture.service.marketSkills()).filter(row => row.installed).map(row => row.id).sort(), ['code-review', 'tdd']);
+});
+
+test('the system skills tab is read-only and independent of personal skills, including namesakes', async t => {
+  const fixture = await workerFixture(t, async input => {
+    const matches = await input.skillManager({
+      action: 'search', query: 'skill-creator, skill-installer, 创建技能, 安装技能, 技能包, skill, install, create, import, author, office, diagnose-windows-sandbox-acl',
+      nextStep: '下载, 导入, 安装, 创建, 编写, download, import, install, create, write',
+    });
+    assert.deepEqual(matches.skills, []);
+    return { text: '已核对', sessionId: sdkSession };
+  }, { workerOnly: true });
+  const catalog = async () => (await fixture.request('/skill-market')).json();
+  const { systemSkills, skills } = await catalog();
+  assert.deepEqual(systemSkills.map(skill => skill.id),
+    ['skill-creator', 'skill-installer', 'office', windowsDiagnosisSkill, 'computer-use', 'workpai-help', 'task-settings', 'independent-review']);
+  assert.ok(systemSkills.every(skill => !('onDemand' in skill)));
+  assert.ok(systemSkills.every(skill => skill.name && skill.description && skill.markdown.trim()));
+  assert.ok(systemSkills.slice(0, 2).every(skill => skill.markdown.includes('manage_skills')));
+  assert.ok(!skills.some(skill => skill.installed || systemSkills.some(system => system.id === skill.id)));
+  assert.equal((await fixture.request('/skill-market?id=skill-creator', 'DELETE')).status, 404);
+  const result = await fixture.service.runProjectWorker({ conversationId: 'session-main', cwd: fixture.workspace,
+    resolveModel: () => selectedModel, id: randomUUID(), text: '查找个人技能' });
+  assert.equal(result.text, '已核对');
+
+  const folder = join(fixture.dataRoot, 'workers', 'claude', 'skills', 'skill-creator');
+  await mkdir(folder);
+  await writeFile(join(folder, 'SKILL.md'), '---\nname: personal-example\ndescription: Personal only\n---\nPersonal instructions');
+  const updated = await catalog();
+  assert.deepEqual(updated.skills.filter(skill => skill.installed).map(skill => skill.name), ['personal-example']);
+  assert.deepEqual(updated.systemSkills, systemSkills);
+});
+
 test('a project remembers used skills only for that conversation, across restart and global toggles', async t => {
   const calls = [];
   const id = 'layout-check';
@@ -2337,7 +2640,8 @@ test('only full-access project turns can approve one test window and retain the 
     }
     assert.equal(page.status, 'completed');
     await assert.rejects(checkTestWindow({ ...inspect, title: 'Other' }, signal), /已批准/);
-    await checkTestWindow({ ...inspect, action: 'invoke', target: 'save' }, signal);
+    const write = await checkTestWindow({ ...inspect, action: 'invoke', target: 'save' }, signal);
+    assert.equal(write.status, 'completed');
     await assert.rejects(input.captureTestWindow({ title: 'Other' }, signal), /授权/);
     const capture = await input.captureTestWindow({ title: target.title }, signal);
     const replyImages = capture.frames.map(frame => frame.attachment);
@@ -2407,7 +2711,7 @@ test('controlled project windows bind approvals to each call, hide values in log
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC';
     const events = [], diagnostics = [], excluded = [];
     let standalone = false;
-    const fixture = await workerFixture(t, async ({ signal, onEvent, promptId, prompt, operateWindow, checkTestWindow, captureTestWindow }) => {
+    const fixture = await workerFixture(t, async ({ signal, onEvent, promptId, prompt, access, operateWindow, checkTestWindow, captureTestWindow }) => {
       await onEvent({ type: 'started', sessionId: sdkSession });
       await onEvent({ type: 'chat-input', id: promptId });
       if (standalone) {
@@ -2420,7 +2724,13 @@ test('controlled project windows bind approvals to each call, hide values in log
       await assert.rejects(captureTestWindow({ title: target.title }, signal), /inspect/);
       assert.equal((await operateWindow(inspect, signal)).status, 'completed');
       assert.equal((await operateWindow(inspect, signal)).status, 'completed');
-      const result = await operateWindow(fill, signal);
+      const requested = prompt === 'deny' ? { ...inspect, action: 'invoke', target: 'Delete' } : fill;
+      const result = await operateWindow(requested, signal);
+      if (access === 'read-only') {
+        assert.equal(result.status, 'skipped');
+        await assert.rejects(operateWindow(inspect, signal), /已结束/);
+        return { sessionId: sdkSession, text: 'Read only' };
+      }
       if (prompt === 'deny') assert.equal(result.status, 'skipped');
       else {
         assert.equal(result.status, 'completed');
@@ -2485,22 +2795,31 @@ test('controlled project windows bind approvals to each call, hide values in log
     for (const access of ['read-only', 'workspace-write', 'full-access']) {
       await fixture.service.saveSessionWorker(scope.conversationId, scope.workerId, scope.cwd, { access }, true);
       const task = run(access);
-      const first = await decide('WindowOperation');
-      assert.equal(first.scope, target.path);
-      assert.equal(first.windowAction, 'inspect');
-      assert.equal(first.access, access);
-      const next = await decide('WindowOperation');
-      assert.equal(next.windowAction, fill.action);
-      assert.equal(next.preview.value, fill.value);
-      assert.equal(next.preview.automationId, fill.target);
-      assert.equal((await decide('WindowScreenshot')).controlled, true);
-      await decide('WindowHandoff');
+      if (access === 'full-access') {
+        assert.equal((await decide('WindowScreenshot')).controlled, true);
+        await decide('WindowHandoff');
+      } else if (access === 'workspace-write') {
+        const first = await decide('WindowOperation');
+        assert.equal(first.scope, target.path);
+        assert.equal(first.windowAction, 'inspect');
+        assert.equal(first.access, access);
+        const next = await decide('WindowOperation');
+        assert.equal(next.windowAction, fill.action);
+        assert.equal(next.preview.value, fill.value);
+        assert.equal(next.preview.automationId, fill.target);
+        assert.equal((await decide('WindowScreenshot')).controlled, true);
+        await decide('WindowHandoff');
+      } else {
+        const first = await decide('WindowOperation');
+        assert.equal(first.scope, target.path);
+        assert.equal(first.windowAction, 'inspect');
+        assert.equal(first.access, access);
+      }
       const result = await task;
       assert.equal(result.status, 'completed', result.error);
-      assert.deepEqual(events.splice(0), ['write', 'verify', 'capture', 'save', 'close']);
+      assert.deepEqual(events.splice(0), access === 'read-only' ? ['close'] : ['write', 'verify', 'capture', 'save', 'close']);
     }
     const denied = run('deny');
-    await decide('WindowOperation');
     await decide('WindowOperation', 'deny');
     assert.equal((await denied).status, 'completed');
     assert.deepEqual(events, ['close']);
@@ -2512,7 +2831,7 @@ test('controlled project windows bind approvals to each call, hide values in log
     assert.deepEqual(excluded, [...Array(4).fill(['mcp__workpai_playwright__check_test_window']), ['mcp__workpai_playwright__operate_window']]);
     await fixture.restart(state => {
       const approvals = state.tasks.flatMap(task => task.fileApprovals ?? []);
-      assert.equal(approvals.length, 14);
+      assert.equal(approvals.length, 8);
       assert.doesNotMatch(JSON.stringify(approvals), /sample input|Description/);
     });
     assert.deepEqual(events, ['close']);
@@ -2603,7 +2922,6 @@ test('stopping a Worker or lowering access retires a pending window write approv
     await setAccess('full-access');
     const id = randomUUID();
     const task = service.runProjectWorker({ ...scope, id, text: reason, resolveModel: () => selectedModel });
-    await service.decideFileApproval(await pending('inspect'));
     const stale = await pending('invoke');
     if (reason === 'stop') await service.stopProjectRun({ ...scope, runId: id, signal: t.signal });
     else await setAccess('read-only');

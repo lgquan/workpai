@@ -25,6 +25,8 @@
     npm run test:list
     npm test
 
+修改[使用指南](docs/guide.md)时，在每个二级或三级标题的下一行保留主题标记，例如 `<!-- help:skills | 技能 | skill -->`。编号保持稳定，关键词用竖线分隔。每节正文最多 2,400 个字符。更新后运行 `npm run build:host`，再用 `node --test src/official/worker/workpai-help.test.mjs plugins/global-router/global-router.test.mjs` 检查本地查询、缺失资料的处理和 Marina 接入。索引由构建生成，无需提交。
+
 `npm run test:list` 会列出当前发现的运行时测试、静态类型用例和 `typed/**/*.ts -> generated/**/*.js` 映射。`npm test` 先核对生成物，再只运行 `.test.mjs` 和 `.test.js`，不会把 [test/types](src/official/test/types/) 传给 Node 测试运行器，也不会重复统计语音测试。宿主 TS 实现在 [typed](src/official/typed/) 下。首次构建后，仅修改这里的实现可用 `npm run build:host` 重建。不提交生成的 JS。类型用例直接引用源码，由 `npm run typecheck` 执行。
 
 后续新增功能和业务模块默认使用严格 TypeScript，源码放在对应工程的维护源码目录。宿主和多数插件使用 `typed/`，语音插件沿用 `plugins/voice/src/`，再由构建生成运行时 JavaScript。新的运行时测试可以继续使用 `.mjs` 或 `.js`，类型契约放在 `test/types/`。只有启动器、构建与发布脚本、稳定兼容入口、外部动态适配器和明确登记的回退实现适合新增 JavaScript。新增 JS 需要在代码评审或架构说明中写明保留原因，不要编辑或提交 `generated/`。

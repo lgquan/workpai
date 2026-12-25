@@ -1,6 +1,6 @@
 import type { UUID } from 'node:crypto';
 import type { AttachmentStore, FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
-import type { SkillDefinition } from '@deepseek-ai/dsh-skill';
+import type { SkillDefinition, SkillSummary } from '@deepseek-ai/dsh-skill';
 import type { WorkerAccess } from './access.js';
 import type { ChatInput } from './chat-input.js';
 import type { WorkerImage } from './claude-inputs.js';
@@ -97,6 +97,7 @@ interface RunHealth {
 interface Evidence { observe(event: RunEvent): void; summary(): string | undefined }
 type BrowserTarget = { lease: string; origin: string };
 export interface TaskRuntime extends Omit<InteractionRuntime, 'health'>, Omit<ExecutionRuntime, 'health'> {
+  skillAuthorization?: AbortController;
   promptId: UUID;
   prompt: string;
   input: ChatInput;
@@ -158,11 +159,10 @@ type Tool<K extends keyof ClaudeWorkerOptions> = NonNullable<ClaudeWorkerOptions
 export type SkillResult = Awaited<ReturnType<ServiceSkills['manageSkills']>>;
 type ProjectScope = { conversationId: string; workerId: string; cwd: string };
 interface SkillBindings extends Pick<ServiceSkills, 'skillEnabled' | 'findWorkerSkills' | 'listSkills' | 'skillDetails' | 'manageSkills'> {
+  listProjectSkills?(scope: ProjectScope, cwd: string, signal: AbortSignal): Promise<readonly SkillSummary[]>;
   readProjectSkill?(scope: ProjectScope, cwd: string, name: string, signal: AbortSignal,
     options?: { model: true }): Promise<SkillDefinition | undefined>;
-  isOfficeSkill(skill: SkillDefinition): boolean;
-  windowsDiagnosisSkill: string;
-  prepareWindowsDiagnosis(skill: SkillDefinition, cwd: string, path: string): Promise<{ target: string; script: string }>;
+  prepareWindowsDiagnosis(skill: SkillSummary, cwd: string, path: string): Promise<{ target: string; script: string }>;
   runWindowsDiagnosis(input: {
     workspace: string; target: string; script: string; dataDirectory: string; signal: AbortSignal;
   }): Promise<unknown>;
@@ -243,13 +243,15 @@ interface DesktopBindings extends Pick<WorkerInteractionDependencies,
     onClose(): void;
     approve(target: WindowTarget, signal: AbortSignal, step: {
       action: string; target?: string; value?: string; direction?: string;
-    }, control?: { role: string; name?: string; automationId?: string }): Promise<boolean>;
+    }, control?: { role: string; name?: string; automationId?: string }): Promise<boolean | {
+      allowed: boolean; decision: 'auto' | 'confirm' | 'handoff' | 'deny';
+    }>;
     handoff(target: WindowTarget, waiting: AbortSignal, uncertain: boolean): Promise<void>;
-    record(target: WindowTarget | undefined, action: string, outcome: string, durationMs: number): void;
+    record(target: WindowTarget | undefined, action: string, outcome: string, durationMs: number, decision?: string): void;
   }): WindowCheck;
   diagnostics?: { write(level: 'info', code: 'app.worker.window', info: {
     category: 'feature'; sessionId: string; workspaceId?: string; operationId: string;
-    stage: string; outcome: string; durationMs: number; artifactId?: string;
+    stage: string; outcome: string; durationMs: number; artifactId?: string; decision?: string;
   }): void };
 }
 
@@ -285,6 +287,7 @@ export interface TaskExecutorDependencies extends OutputBindings, SkillBindings,
     configDir: string; workspace: string; sessionId: string; signal: AbortSignal; recoveryInputId: string;
   }): Promise<readonly TranscriptRow[]>;
   taskRoute(task: ExecutionTask): Promise<TaskRoute>;
+  listTaskModels?: import('./task-assistants.js').ListTaskModels;
   configDir: string;
   dataDirectory: string;
   resolveWorker(state: ServiceState, workerId: string): Worker | undefined;

@@ -1,5 +1,5 @@
 import { createSdkMcpServer, tool, type McpSdkServerConfigWithInstance } from '@anthropic-ai/claude-agent-sdk';
-import type { SkillDefinition } from '@deepseek-ai/dsh-skill';
+import type { SkillDefinition, SkillSummary } from '@deepseek-ai/dsh-skill';
 import { z } from 'zod';
 import { jsonToolResult, toolError, toolSignal } from './claude-tool-result.js';
 import type { HistorySource } from './history-save.js';
@@ -18,13 +18,13 @@ interface NativeSkills {
   aclRepairTimeoutMs: number;
   officeFormatSkills: readonly OfficeFormat[];
   windowsDiagnosisSkill: string;
-  isOfficeSkill(skill: SkillDefinition): boolean;
+  isOfficeSkill(skill: SkillSummary): boolean;
   nativeSkillInstructions(skill: SkillDefinition, python?: string): string;
-  readNativeSkillResource(skill: SkillDefinition, path: string, signal: AbortSignal): Promise<string>;
+  readNativeSkillResource(skill: SkillSummary, path: string, signal: AbortSignal): Promise<string>;
 }
 
 interface NativeSkillOptions {
-  nativeSkills: readonly SkillDefinition[];
+  nativeSkills: readonly SkillSummary[];
   diagnoseWindows?: (path: string, signal: AbortSignal) => Promise<unknown>;
   resolveNativeSkill?: (name: OfficeFormat, signal: AbortSignal, options: { model: true }) =>
     Promise<SkillDefinition | undefined> | undefined;
@@ -52,7 +52,8 @@ const planSkillGuidance = [
 ].join(' ');
 const skillDiscoveryGuidance = [
   '开始处理用户请求时，先弄清用户想达成什么、已有信息是否足够，以及接下来需要做什么。需要补齐关键需求时，把澄清需求作为下一步。',
-  '按用户目标和下一步动作判断当前会话已挂载的技能是否适用。有合适的就调用 Skill。用户明确指定技能时可直接用 use 加载。',
+  '优先使用用户明确指定的个人技能。所有系统技能均已默认加载。未指定其他技能且任务适用系统技能时，直接遵循对应说明，跳过 search、use 和 Skill。仅按需调用工具。写操作须有本轮用户授权且当前模式允许。计划模式只读。',
+  '以下查找规则仅适用于个人技能。按用户目标和下一步动作判断当前会话已挂载的技能是否适用。有合适的就调用 Skill。用户明确指定技能时可直接用 use 加载。',
   '其余情况下，在回答、提问或执行前用 search 搜索一次。query 写用户想做的事、交付物或领域，nextStep 写接下来实际要做的事。',
   '两个字段各写 10～20 个不同的相关词组，用逗号分隔，每个字段都包含中文和英文。用相关同义词补足覆盖，优先采用技能描述中常见的术语。',
   '比较返回的最多 10 个候选，挑与当前任务最相关的技能，用 use 加载并参考。无合适候选就继续处理当前请求。用户明确要看清单或数量时才用不带 query 的 list。同一意图沿用本轮的查找结果。',
@@ -61,6 +62,7 @@ const skillDiscoveryGuidance = [
 function skillInputShape(actions: readonly (AuthorAction | 'search' | 'use')[], projectSkills: boolean, reviewPlan: boolean) {
   return {
     action: z.enum(actions),
+    scope: z.enum(['market', 'library']).optional().describe('market 用于 list 或 install，省略查个人库'),
     id: z.string().optional(), query: z.string().optional().describe(projectSkills
       ? 'list 使用的清单筛选词。search 填 10～20 个逗号分隔的中英文目标、交付物和领域词组，如 产品官网, 落地页, 静态网站, 前端设计, 产品展示, product website, landing page, marketing site, frontend design, product showcase。'
       : 'list 使用的清单筛选词。'),
@@ -68,7 +70,9 @@ function skillInputShape(actions: readonly (AuthorAction | 'search' | 'use')[], 
     offset: z.number().int().min(0).max(100_000).optional(), limit: z.number().int().min(1).max(100).optional(),
     ...(!reviewPlan && {
       description: z.string().optional(), body: z.string().optional(), markdown: z.string().optional(),
-      source: z.string().optional().describe('Public HTTPS URL or local SKILL.md, ZIP file, or skill directory'),
+      ids: z.array(z.string().min(1).max(100)).min(1).max(100).optional().describe('批量安装市场技能，与 id、source 互斥'),
+      source: z.string().optional().describe('install 传公开 HTTPS、本地 SKILL.md、ZIP 或目录。create 传工作区相对草稿目录'),
+      resources: z.array(z.string().min(1).max(4096)).max(127).optional().describe('仅 create，列出相对草稿目录的配套文件，不含 SKILL.md'),
     }),
   };
 }
@@ -80,7 +84,6 @@ interface SkillAuthorOptions {
   skillManager: (input: SkillInput) => unknown;
   projectSkills?: { enabled(id: string): boolean };
   reviewPlan: boolean;
-  skillUsageGuidance?: string;
   useSkill: (id: string | undefined) => unknown;
 }
 
@@ -97,12 +100,12 @@ export function bindSkillTools(
     return [exception, skillDiscoveryGuidance, reviewPlan ? planSkillGuidance : projectSkillGuidance].filter(Boolean).join(' ');
   }
 
-  function createSkillAuthorServer({ skillManager, projectSkills, reviewPlan, skillUsageGuidance, useSkill }: SkillAuthorOptions) {
+  function createSkillAuthorServer({ skillManager, projectSkills, reviewPlan, useSkill }: SkillAuthorOptions) {
     const actions = reviewPlan ? planSkillActions : projectSkills ? [...skillActions, 'search', 'use'] as const : skillActions;
     const shape = skillInputShape(actions, Boolean(projectSkills), reviewPlan);
     return { [skillAuthorServer]: createSdkMcpServer({
       name: skillAuthorServer, alwaysLoad: true,
-      tools: [tool(skillToolName, [skillUsageGuidance, !reviewPlan && skillAuthoringGuide,
+      tools: [tool(skillToolName, [projectSkills && '用 search 查找个人技能，用 use 将已启用的技能加载到当前会话。', !reviewPlan && skillAuthoringGuide,
         'list 返回技能清单、total 与分页信息。'].filter(Boolean).join(' '), shape,
         jsonToolResult<SkillInput>(args => projectSkills && args.action === 'use' ? useSkill(args.id) : skillManager(args)))],
     }) };

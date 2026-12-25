@@ -1,5 +1,25 @@
 # 更新记录
 
+## 0.3.1 for Windows x64
+
+- **See what the Worker already knows.** Open **Skills → System** to read all eight built-in skills. Project conversations and temporary chats load their instructions automatically. Each tool still follows the session permissions.
+- **Reuse a workflow with its files.** Ask the Worker to save a weekly reporting process with a template and reference notes. You can also install several marketplace skills in one request. Check the result for each skill. Reinstalling a disabled skill keeps it disabled.
+- **Get help in context.** Ask Marina or the Worker how to use a feature in this version. The assistant can look up the bundled guide. Ask the Worker about available models or request an independent review for one read-only turn.
+- **Control one window with fewer prompts.** The Windows experiment remains off by default. With `WORKPAI_WORKER_WINDOW_TASKS=1` and full access, the Worker can perform routine local actions after verification. Flagged actions and screenshots still require approval.
+- **Fixes and source builds.** Fixed permanent deletion of some archived conversations and corrected usage counts for cached input. The host and plugins now build from TypeScript. Run `npm ci` after updating the source. Windows installations include the compiled files.
+
+Before switching back to an older release, back up your skills folder. Uninstall multi-file skills created in 0.3.1 using 0.3.1 or later to avoid leaving files behind.
+
+### 简体中文
+
+- **查看 Worker 自带的技能。** 打开「技能 → 系统」，可以逐项阅读 8 个系统技能的说明。项目会话和临时聊天自动加载全部说明，工具仍遵循会话权限。
+- **把模板和工作流程一起保存。** 可以让 Worker 将周报流程、模板和参考资料保存为个人技能。也可以一次安装多个市场技能，逐项查看结果。重新安装已停用的技能会保留停用状态。
+- **在会话里获得帮助。** 询问 Marina 或 Worker 如何使用某项功能，助手可以查阅随软件提供的本版指南。还可以让 Worker 根据会话可用的模型给出建议，或发起仅本轮只读的独立审查。
+- **减少指定窗口操作的确认次数。** Windows 试用功能仍默认关闭。启用 `WORKPAI_WORKER_WINDOW_TASKS=1` 且选择「完全访问」后，Worker 可在核验后自动执行普通本地操作。识别到高风险动作以及截图时仍需确认。
+- **修复与源码构建。** 修复部分归档会话无法永久删除的问题，补齐缓存输入的用量统计。宿主和插件改用 TypeScript 构建。源码更新后请运行 `npm ci`，Windows 安装版已包含编译好的文件。
+
+切回旧版前请备份技能目录。请使用 0.3.1 或更高版本卸载本版创建的多文件技能，以免留下模板等文件。
+
 ## 0.3.0 for Windows x64
 
 - **Review screenshots in the final reply.** Ask the Worker for individual screenshots or a labeled grid of up to nine images from the current turn. The capture steps keep the originals. Delivered PNG, JPEG, WebP and GIF files now have inline previews alongside their download cards.

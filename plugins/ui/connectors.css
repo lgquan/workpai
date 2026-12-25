@@ -56,6 +56,13 @@
   font-weight: 400;
   font-variant-numeric: tabular-nums;
 }
+@container (max-width: 370px) {
+  .workpai-connector-nav:has(> :nth-child(3)) button {
+    min-width: 0;
+    padding-inline: 6px;
+    gap: 4px;
+  }
+}
 .workpai-connector-categories {
   display: flex;
   flex-wrap: wrap;
@@ -126,6 +133,7 @@
   line-height: 24px;
 }
 .workpai-connector-card[data-view=installed] .workpai-connector-title { padding-inline-end: 82px; }
+.workpai-connector-subtitle { display: block; color: var(--wh-muted); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
 .workpai-connector-status {
   display: inline-flex;
   align-items: center;
@@ -189,6 +197,7 @@
 .workpai-connector-plus { background: var(--wh-field); transition: background-color 160ms, box-shadow 160ms; }
 .workpai-connector-plus:hover:not(:disabled) { background: var(--wh-lens); box-shadow: var(--wh-lift); }
 .workpai-connector-connected { color: var(--dsw-alias-state-success-primary); }
+.workpai-connector-connected[data-warning=true] { color: var(--dsw-alias-state-warn-primary); }
 .workpai-connector-empty { margin: 15vh auto 0; text-align: center; font-size: 14px; }
 @container (max-width: 970px) {
   .workpai-connector-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

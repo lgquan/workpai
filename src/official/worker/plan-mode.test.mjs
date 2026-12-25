@@ -36,6 +36,14 @@ for (const protocol of ['openai-completions', 'anthropic-messages']) {
       'requirements clarification', 'design plan',
     ];
     const skillCalls = checkSkills ? [
+      { tool: 'mcp__workpai_help__lookup_workpai_help', input: { query: '知识库授权' }, check(result) {
+        const answer = JSON.parse(result.content[0].text);
+        assert.equal(answer.status, 'matched');
+        assert.ok(answer.version && answer.sections.some(section => section.title.includes('知识库')));
+      } },
+      { tool: skillTool, input: { action: 'list', scope: 'market', query: '代码审查' }, check(result) {
+        assert.ok(JSON.parse(result.content[0].text).skills.some(item => item.id === 'code-review'));
+      } },
       { tool: skillTool, input: { action: 'search', query: '官网 前端 website frontend' }, check(result) {
         assert.equal(result.is_error, true);
         assert.match(JSON.stringify(result.content), /下一步动作（nextStep）/u);
@@ -114,6 +122,13 @@ for (const protocol of ['openai-completions', 'anthropic-messages']) {
       const tryDeniedWrite = !authorized && !deniedWriteId;
       if (checkSkills && tryDeniedWrite) {
         const guidance = JSON.stringify(request.system);
+        for (const id of ['skill-creator', 'skill-installer', 'office', 'diagnose-windows-sandbox-acl',
+          'computer-use', 'workpai-help', 'task-settings', 'independent-review']) {
+          assert.equal(guidance.split(`<skill_content name=\\"${id}\\">`).length - 1, 1, id);
+        }
+        assert.ok(!toolNames.includes('mcp__workpai_native_skills__diagnose_windows_sandbox_acl'));
+        const actions = tools.find(tool => tool.name === skillTool).input_schema.properties.action.enum;
+        assert.deepEqual(actions, ['list', 'search', 'read', 'use']);
         assert.match(guidance, /在回答、提问或执行前用 search 搜索一次/u);
         assert.match(guidance, /query 写用户想做的事、交付物或领域，nextStep 写接下来实际要做的事/u);
         assert.match(guidance, /两个字段各写 10～20 个不同的相关词组/u);
