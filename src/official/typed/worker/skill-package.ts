@@ -6,7 +6,7 @@ import { isMap, isScalar } from 'yaml';
 import { z } from 'zod';
 import { WorkerError } from './errors.js';
 import { maxSkillBytes, maxSkillFiles, maxSkillPackageBytes, maxSkillResourceBytes,
-  parseSkillMarkdown, portableSkillPath, readSkillMarkdown, skillFrontmatter } from './skill-files.js';
+  parseSkillMarkdown, portableSkillPath, readSkillMarkdown, sensitiveSkillResource, skillFrontmatter } from './skill-files.js';
 
 export type SkillPackageFile = [name: string, data: Uint8Array];
 export interface SkillPackage { id: string; files: SkillPackageFile[] }
@@ -88,7 +88,7 @@ export function checkedSkillPackage(files: SkillPackageFile[], expectedId?: stri
   return { id, description, files, warnings };
 }
 
-async function packageFile(root: string, name: string, limit: number) {
+export async function packageFile(root: string, name: string, limit: number) {
   const path = join(root, name);
   try {
     const info = await lstat(path);
@@ -106,8 +106,6 @@ async function packageFile(root: string, name: string, limit: number) {
     throw new WorkerError('请检查文件是否存在、是否为链接或超出大小上限：' + name);
   }
 }
-
-const credentials = /(?:^|\/)(?:id_(?:rsa|dsa|ecdsa|ed25519)|(?:credentials?|secrets?|api[_-]?key|passwords?|tokens?)(?:\.[^/]+)?|[^/]+\.(?:pem|pfx|p12|key|kdbx|env))$/iu;
 
 export async function collectCreatedSkill(
   configDir: string, workspace: string | undefined, id: string, source?: string, resources?: readonly string[], signal?: AbortSignal,
@@ -128,7 +126,7 @@ export async function collectCreatedSkill(
   const names = new Set(['skill.md']);
   for (const name of resources) {
     if (typeof name !== 'string' || name.length > 4096 || !portableSkillPath(name) || names.has(name.toLowerCase())
-        || /(?:^|\/)skill\.md$/iu.test(name) || credentials.test(name)) {
+        || /(?:^|\/)skill\.md$/iu.test(name) || sensitiveSkillResource(name)) {
       throw new WorkerError('请移除重复、不安全或含凭据的资源路径：' + name);
     }
     names.add(name.toLowerCase());

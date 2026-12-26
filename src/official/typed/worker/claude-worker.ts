@@ -17,7 +17,7 @@ import { memoryGuidance, type bindProjectTools, type ProjectToolOptions } from '
 import { canonicalPath, childEnvironment, localEnvironment, nativeClaudeExecutable, windowsClaudeCache } from './claude-runtime.js';
 import { createClaudeProcessGuard, createServiceTool, serviceServer, type LocalServiceScope } from './claude-services.js';
 import type { bindSkillTools } from './claude-skill-tools.js';
-import { bindClaudeSkills, type ProjectSkills, type SkillFiles } from './claude-skills.js';
+import { bindClaudeSkills, type ClaudeSkillsOptions, type ProjectSkills, type SkillFiles } from './claude-skills.js';
 import { createSdkChatTranscript } from './claude-stream.js';
 import { isSystemNativeSkill, systemSkillInstructions } from './system-skills.js';
 import { browserGuidance, browserServerName, createPlanTools, planInstructions, type bindBrowserCheck,
@@ -86,6 +86,7 @@ export interface ClaudeWorkerOptions extends ProjectToolOptions,
   requestUserQuestions?: Questions['request'];
   skills?: readonly string[];
   projectSkills?: ProjectSkills;
+  resolveExternalSkill?: ClaudeSkillsOptions['resolveExternalSkill'];
   nativeSkills?: readonly SkillDefinition[];
   defaultNativeSkills?: NativeSkillOptions['nativeSkills'];
   officePython?: () => Promise<string | undefined>;
@@ -170,8 +171,28 @@ async function readProjectInstructions(workspace: string) {
     : undefined;
 }
 const restrictedToolGuidance = '当前会话和子 Agent 都没有终端权限。其他必须启动程序的操作若受阻，及时说明缺少的权限与未完成项，等待用户决定。';
+const commandApprovalGuidance = '先在沙箱内执行。必要命令因权限受阻，或有迹象表明沙箱隔离导致本机客户端连接失败、临时目录访问被拒时，'
+  + '可用同一终端工具和原命令，加 justification 说明原因，申请在沙箱外执行一次。用户允许后才执行。拒绝或取消后不要重试该操作。';
 const fileApprovalGuidance = '此轮文件权限为只读。需要修改工作区内文件时，可调用 Write、Edit 或 NotebookEdit，WorkPai 会就本次操作向用户请求一次许可。'
   + '操作被拒绝后，说明限制或继续完成只读部分，不要重试同一操作。';
+const queryFileGuidance: Record<WorkerAccess, string> = {
+  'read-only': '只读模式下不得自行创建文件。确实需要时先说明原因和位置，获得许可后再写入。',
+  'workspace-write': '为完成本次查询确实需要新建文件时，仅限在工作区内直接创建，无需另行确认。',
+  'full-access': '为完成本次查询确实需要新建文件时，完全访问下可直接创建，无需另行确认。',
+};
+
+function skillQueryGuidance(access: WorkerAccess, includeExamples: boolean) {
+  const guidance = '用户只要求查询、浏览或核对信息时，直接回复，默认不要创建目录、脚本或结果文件。'
+    + '即使技能示例按轮次保存脚本，也优先用标准输入直接传递。' + queryFileGuidance[access];
+  if (!includeExamples) return guidance;
+  return [
+    guidance,
+    '技能查询需要给命令传脚本且命令支持标准输入时，每轮直接传完整脚本。按实际终端使用对应写法。',
+    process.platform === 'win32' && "PowerShell 使用 UTF-8 单引号 here-string，示例\n@'\n脚本正文\n'@ | 命令",
+    (access === 'full-access' || process.platform !== 'win32') && "Bash 使用带引号的 heredoc，示例\n命令 <<'EOF'\n脚本正文\nEOF",
+    '网页查询先看快照或正文，能直接回答就停止提取。需要按 ID 定位时用 getElementById 或 CSS.escape，避免数字开头的 ID 产生无效选择器。',
+  ].filter(Boolean).join('\n');
+}
 
 export function bindClaudeWorker(bindings: ClaudeWorkerBindings) {
   const { skillFiles, knowledgeGuidance, projectSetupGuidance, createBrowserCheckServer, createProjectTools, createTaskTools,
@@ -190,7 +211,7 @@ export function bindClaudeWorker(bindings: ClaudeWorkerBindings) {
     prompt, promptId, messages, systemPrompt, cwd, model, apiKey, baseUrl, sessionId, contextWindow, previousContextWindow, skills = [],
     access = 'read-only', gatewayMode = false, verbatimPrompt = false, replyGuidance, onToolStart, collectHandoff = false, projectReview = false,
     projectPlanning = false, projectWorker = false, reviewPlan = false, independentReview = false,
-    configDir, signal, images, files, reasoning, manualCompact = false, requestFileApproval, requestUserQuestions, skillManager, onHelpLookup, projectSkills, lookupKnowledge, lookupMemory,
+    configDir, signal, images, files, reasoning, manualCompact = false, requestFileApproval, requestUserQuestions, skillManager, onHelpLookup, projectSkills, resolveExternalSkill, lookupKnowledge, lookupMemory,
     readKnowledge, manageKnowledge, projectKnowledge, proposeProjectInstructions, projectLedger,
     nativeSkills = [], defaultNativeSkills = [], resolveNativeSkill, officePython, diagnoseWindows,
     beginFileChanges, checkBrowser, checkSite, captureTestWindow, checkTestWindow, operateWindow, isWindowRevoked, screenshotAttachments,
@@ -247,7 +268,7 @@ export function bindClaudeWorker(bindings: ClaudeWorkerBindings) {
     const inputSignal = AbortSignal.any([abortController.signal, inputLifetime.signal]);
     let run: Query | undefined;
     const { hasSkill, skillResources, useAnySearch, useAihot, useSkill, mount, close: closeSkills } = createClaudeSkills({
-      configRoot, skills, projectSkills, reviewPlan: restrictedTurn, signal: abortController.signal, reloadSkills: () => run?.reloadSkills(),
+      configRoot, skills, projectSkills, resolveExternalSkill, reviewPlan: restrictedTurn, signal: abortController.signal, reloadSkills: () => run?.reloadSkills(),
     });
     const abort = () => {
       // Send the interrupt while the SDK control channel is still open. EOF alone can
@@ -332,11 +353,14 @@ export function bindClaudeWorker(bindings: ClaudeWorkerBindings) {
         services && '用户明确要求启动并保留本机服务时，用 manage_local_service 的 start 启动前台命令并验证端口，返回 ready 后可汇报地址及停止方式。用 list 查本会话服务，stop 按服务 ID 停止。构建、测试等有限任务用普通工具执行并等到结束。',
         askFileApproval && fileApprovalGuidance, canAskQuestions && userQuestionGuidance, projectWorker && canAskQuestions && projectQuestionGuidance,
         canCheckBrowser && browserGuidance, !fullAccess && (!hasWorkspaceEditor ? restrictedToolGuidance
-          : '当前会话和子 Agent 可用 DSH 工作区终端运行命令，删除文件使用 apply_patch。越界受阻时说明所需权限与未完成项。'),
+          : '当前会话和子 Agent 可用 DSH 工作区终端运行命令，删除文件使用 apply_patch。'
+            + (requestCommandAccess ? commandApprovalGuidance : '越界受阻时说明所需权限与未完成项。')),
         nativeSkills.length && `用户通过斜杠显式选用了技能 ${nativeSkills.map(skill => skill.name).join('、')}。优先按其说明处理这次请求。只有需要额外技能时才搜索。`,
         requestedSkills.size && `用户为本轮明确选用了技能 ${[...requestedSkills].map(id => `${skillNamespace}:${id}`).join('、')}。通过 Skill 工具读取并遵循这些技能的说明。需要其他技能时再搜索。`,
-        nativeTools.hasResources && '读取本轮技能引用的文本资料时，可以用 read_skill_resource，传入技能名和资料相对于技能目录的路径。',
+        nativeTools.hasResources && `read_skill_resource 仅用于本轮已加载的 DSH 原生技能，传入原生技能名和资料的相对路径。${skillNamespace}: 前缀的个人或外部技能用 Read 读取配套资料，文件绝对路径由 Skill 或 use 返回的挂载目录和资料相对路径拼成。`,
         projectSkills && !independentReview && skillGuidance(reviewPlan, history),
+        projectSkills && !restrictedTurn && !manualCompact && !proposeProjectInstructions
+          && skillQueryGuidance(access, requestedSkills.size > 0 && (fullAccess || hasWorkspaceEditor)),
         projectSkills && systemSkillInstructions,
         projectSkills && python && `处理 Office 文件时，除非用户或项目另有指定，使用应用配置的 Python 解释器 ${JSON.stringify(python)}。`,
         history && '用户只想把本会话已有内容原样保存时，直接调用 save_from_history，不要重新输出全文。上一条回复只有一个目标时直接 save。保存整份方案或报告用 kind=body。指定早期版本或有多个候选时用 list 按时间、语言和预览选择，只有仍有歧义才询问。每个文件单独保存，成功且 presented 为 true 就已交付。需要修改再用 Edit。',

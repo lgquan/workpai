@@ -14,6 +14,7 @@ import * as fileTools from '@deepseek-ai/dsh-tool-fs';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { ApplyPatchOptions, RunCommandOptions, WorkspaceTools } from './workspace-mcp.js';
 import { workspacePath } from './workspace-path.js';
+import { workerSearchPath } from './worker-search-path.js';
 
 // Only a single apply_patch outside a model step uses this transient actor.
 // The JS adapter calls the DSH service, whose general batch API expects a complete Agent.
@@ -110,6 +111,7 @@ export function bindWorkspaceTools({ prepareTransientSession, executePatch }: Wo
           }
           runSignal.throwIfAborted();
           const spec = shell.resolve({ command, workdir: cwd, timeoutMs, signal: runSignal, onExpiry: 'kill',
+            ...(process.platform === 'win32' && { env: { PATH: workerSearchPath() } }),
             sandboxPolicy: { mode, workspaceRoot: workspace } });
           const result = await (await shell.execute(spec)).result();
           runSignal.throwIfAborted();

@@ -7,7 +7,7 @@ import { checkedSkillPackage, collectCreatedSkill, validNewSkillId, verifyCreate
 
 export const skillAuthorId = 'builtin-skill-author';
 export const skillAuthoringGuide = '用 list 查看个人技能，scope=market 查市场。read 检查原文。只按本轮明确交办写入，修改保留无关内容。安装用市场 id 或用户指定的 source。目标不清楚先询问，以真实回执报告结果。';
-export const projectSkillGuidance = '询问系统内置技能时直接按已加载的说明回答。个人技能清单用不带 query 的 list 查询，系统内置技能单独列出。total 是清单总数，统计已安装数量按 installed 筛选。若 hasMore 为 true，使用 nextOffset 继续读取。'
+export const projectSkillGuidance = '询问系统内置技能时直接按已加载的说明回答。个人技能和可用外部技能清单用不带 query 的 list 查询，系统内置技能单独列出。total 是清单总数，统计已安装数量按 installed 筛选。若 hasMore 为 true，使用 nextOffset 继续读取。'
   + '按返回的技能目录读取引用资料和模板。用工作区已授权的终端运行必要的配套脚本，用返回的工具名调用 WorkPai 已接入的服务。只检查技能内容时用 read。';
 export const skillActions = ['list', 'read', 'create', 'edit', 'install', 'remove', 'enable', 'disable'] as const;
 export type SkillAction = typeof skillActions[number];

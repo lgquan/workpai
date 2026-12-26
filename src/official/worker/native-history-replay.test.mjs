@@ -9,6 +9,23 @@ const user = { id: 'user:ask', type: 'user', text: 'Check the source', at: at(1)
 const reply = { id: 'assistant:answer:native', type: 'assistant', text: 'Checked', at: at(3) };
 const events = (session, type) => session.snapshotEvents().filter(event => event.type === type);
 
+test('turn duration uses the resumed input clock and stays unknown without a valid interval', () => {
+  const session = createTestSession('history-resume-time');
+  const history = createNativeWorkerHistory({ session, projectQueue: true });
+  const stopped = { ...user, turnOutcome: { status: 'interrupted' } };
+  const resume = { id: 'user:resume', type: 'resume', at: at(60) };
+  history.sync({ entries: [stopped, resume], session: { status: 'running' } });
+  assert.deepEqual(events(session, 'turn/end').map(event => event.data.reason.kind), ['interrupted']);
+  history.sync({
+    entries: [stopped, resume, { ...reply, at: at(70) }, { ...user, id: 'user:old', at: at(90) }],
+    session: { status: 'completed' },
+    turnMetrics: [{ inputIds: ['resume'], settledAt: at(72) }, { inputIds: ['old'], settledAt: at(80) }],
+  });
+  assert.deepEqual(events(session, 'turn/end').map(event => event.data.workPaiTiming), [
+    undefined, { startedAt: 60000, finishedAt: 72000 }, null,
+  ]);
+});
+
 test('a restored project assistant continues turn numbers and records only new usage after its seed', () => {
   const session = createTestSession('history-restored');
   const seed = createNativeWorkerHistory({ session });
@@ -83,6 +100,20 @@ test('replayed interrupted reasoning keeps its aborted finish and cannot become 
   assert.equal(finish.reason.kind, 'aborted');
   assert.equal(history.turnForTask(user.taskId).reply, undefined);
   assert.equal(history.turnForMessage(reply.id), undefined);
+});
+
+test('a tool interruption is final when explicitly reported or when the turn stops without a result', () => {
+  const session = createTestSession('history-tool-stop');
+  const history = createNativeWorkerHistory({ session });
+  const pending = { id: 'tool:pending:native', type: 'tool', tool: 'Bash', state: 'interrupted', at: at(2) };
+  const stopped = { ...pending, id: 'tool:stopped:native', finishedAt: at(3) };
+  const entries = [user, pending, stopped];
+  const outcomes = () => events(session, 'tool/result').map(({ data }) => [data.message.toolCallId, data.error?.code]);
+  history.sync({ entries, task: { status: 'running', attemptCreatedAt: user.at } });
+  assert.deepEqual(outcomes(), [[stopped.id, 'ABORTED']]);
+  history.sync({ entries, task: { status: 'cancelled' } });
+  history.close();
+  assert.deepEqual(outcomes(), [[stopped.id, 'ABORTED'], [pending.id, 'ABORTED']]);
 });
 
 test('project clarification distinguishes user cancellation from interruption during shutdown', () => {

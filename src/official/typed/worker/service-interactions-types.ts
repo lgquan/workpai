@@ -1,5 +1,5 @@
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
-import type { WorkerAccess } from './access.js';
+import type { ProjectPermissions, WorkerAccess } from './access.js';
 import type { ToolPolicy } from './claude-permissions.js';
 import type { createLocalServices } from './claude-services.js';
 import type { ClaudeWorkerBindings } from './claude-worker.js';
@@ -95,7 +95,7 @@ export interface InteractionTask extends Receipts, Pick<WorkerSessionRecord, 'id
 
 interface Worker { id: string; access: WorkerAccess }
 interface Workspace { id: string; path: string }
-export interface InteractionState {
+export interface InteractionState extends ProjectPermissions {
   workers: readonly Worker[];
   members: readonly { conversationId: string; workerId: string }[];
   activeServiceRuns?: readonly string[];
@@ -166,7 +166,7 @@ export interface WorkerInteractionDependencies extends VisualBindings,
   diagnostics?: { write(level: 'warn', code: 'app.worker.service-stop', info: { category: 'feature'; outcome: string }): void };
   registeredWorkspace(path: string): Workspace | undefined;
   usableWorkspace(path: string): Promise<string>;
-  projectAccess(draft: InteractionState, workspace?: Workspace): WorkerAccess;
+  projectAccess(draft: InteractionState, conversationId: string, workspace?: Workspace): WorkerAccess;
   resolveWorker(draft: InteractionState, workerId: string): Worker | undefined;
   sessionWorker(worker: Worker, override?: { access?: WorkerAccess }): Worker;
   workerOverride(draft: InteractionState, conversationId: string, workerId: string): { access?: WorkerAccess } | undefined;

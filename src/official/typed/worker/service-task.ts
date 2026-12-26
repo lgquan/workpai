@@ -1,5 +1,5 @@
 import type { ChatInputMessage } from './chat-input.js';
-import type { WorkerAccess } from './access.js';
+import type { ProjectPermissions, WorkerAccess } from './access.js';
 import type { WorkerHistoryRecord, WorkerTurnMetric } from './worker-history.js';
 import type { WorkerSessionRecord } from './worker-session.js';
 import type { WorkerProgressTask } from './worker-progress.js';
@@ -68,10 +68,9 @@ export interface ProjectStage extends Scope {
 }
 export type Workspace = { id: string; path: string; sessionIds?: string[] };
 export type Registry = { get(id: string): Workspace | undefined; archivedSessionIds?: readonly string[] };
-export interface ServiceState {
+export interface ServiceState extends ProjectPermissions {
   workers: Worker[]; reports: Report[]; members: Member[]; projectExecutions?: ProjectStage[];
   overrides: { workerId: string; conversationId: string; settings: Override }[];
-  projectPermissions: Record<string, WorkerAccess>;
   projectPlans?: Record<string, { id: string; workspace: string }>;
   tasks: { select(scope?: TaskScope): Task[]; get(id: string | undefined): Task | undefined };
 }

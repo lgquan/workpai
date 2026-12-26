@@ -4,6 +4,7 @@ import type { ToolPolicy } from './claude-permissions.js';
 import type { ClaudeProgressEvent } from './claude-progress.js';
 import type { ClaudeToolEvent } from './claude-tool-activity.js';
 import { WorkerError } from './errors.js';
+import { displaySkillReferences } from './external-skills.js';
 import type { HistorySource } from './history-save.js';
 import { interruptedProjectTurn, nativeSessionIds, pendingStatuses, projectWorkerId, trackedTask,
   type WorkerSessionInput, type WorkerSessionRecord, type WorkerTaskStatus } from './worker-session.js';
@@ -13,6 +14,7 @@ type Attachments = { imageAttachments?: readonly ImageAttachmentRef[]; fileAttac
 type InputState = 'queued' | 'accepted' | 'not-delivered' | 'cancelled';
 interface HistoryInput extends WorkerSessionInput, Timestamped, Attachments {
   text: string;
+  externalSkillNames?: Record<string, string>;
   state: InputState;
   admittedAt?: string;
   steered?: boolean;
@@ -28,7 +30,7 @@ type InputReceipt = Timestamped & Attachments & {
   steered?: true;
   turnOutcome?: { status: WorkerTaskStatus; error?: string; errorCode?: string };
 };
-type UserRow = InputReceipt & { type: 'user'; text: string };
+type UserRow = InputReceipt & { type: 'user'; text: string; displayText?: string };
 type ResumeRow = InputReceipt & { type: 'resume' };
 type CommandRow = Timestamped & { type: 'command'; name: 'compact'; status: WorkerTaskStatus; error?: string; finishedAt?: string };
 interface AssistantRow extends Timestamped, Attachments {
@@ -124,6 +126,7 @@ type MessageView = 'memory' | 'source' | 'branch';
 type CompactSample = { at: string; usedTokens: number };
 export interface WorkerHistoryOptions<Cache = unknown> {
   configDir: string;
+  externalSkillName?(id: string): string | undefined;
   workspace: string;
   signal?: AbortSignal;
   live?: WorkerHistoryRecord;
@@ -157,7 +160,7 @@ export function readWorkerEntries<Cache>(records: readonly WorkerHistoryRecord[]
 export function readWorkerEntries<Cache>(records: readonly WorkerHistoryRecord[],
   options: WorkerHistoryOptions<Cache>): Promise<WorkerHistoryRow[]>;
 export async function readWorkerEntries<Cache>(records: readonly WorkerHistoryRecord[], {
-  readTranscript, configDir, workspace, signal, live, runtime, view = 'chat', compactRecovery, transcriptCache,
+  readTranscript, configDir, workspace, signal, live, runtime, view = 'chat', compactRecovery, transcriptCache, externalSkillName,
 }: WorkerHistoryOptions<Cache>) {
   const forMemory = view === 'memory';
   const forSource = view === 'source';
@@ -180,7 +183,7 @@ export async function readWorkerEntries<Cache>(records: readonly WorkerHistoryRe
       rows.set(id, { ...row, id, ...(row.type === 'tool' && { toolUseId: row.id.slice('tool:'.length), sessionId }) });
     }
   }
-  for (const task of records) mergeTask(rows, task, histories.get(task.sessionId ?? '') ?? [], live);
+  for (const task of records) mergeTask(rows, task, histories.get(task.sessionId ?? '') ?? [], live, externalSkillName);
   for (const row of liveEntries) mergeLiveEntry(rows, row, liveSession);
   for (const task of records) {
     for (const metric of task.turnMetrics ?? []) {
@@ -206,7 +209,8 @@ export async function readWorkerEntries<Cache>(records: readonly WorkerHistoryRe
   return [...ordinary, ...progress].sort(byTime);
 }
 
-function mergeTask(rows: HistoryRows, task: WorkerHistoryRecord, history: readonly TranscriptRow[], live?: WorkerHistoryRecord) {
+function mergeTask(rows: HistoryRows, task: WorkerHistoryRecord, history: readonly TranscriptRow[], live?: WorkerHistoryRecord,
+  externalSkillName?: WorkerHistoryOptions['externalSkillName']) {
   if (task.recovery?.attemptId) rows.delete('user:' + task.recovery.attemptId);
   const sessionKey = task.sessionId ?? task.id;
   const inputs = task.chatInputs ?? [];
@@ -242,8 +246,11 @@ function mergeTask(rows: HistoryRows, task: WorkerHistoryRecord, history: readon
     // Replace the SDK's internal resume prompt, including receipts saved by earlier versions.
     const entry = input.resumeFrom ? { type: 'resume' as const }
       : { type: 'user' as const, text: isAssignment ? assignmentText : input.text };
+    const displayText = entry.type === 'user' && input.fromProjectComposer && task.workerId === projectWorkerId
+      ? displaySkillReferences(entry.text, id => input.externalSkillNames?.[id] ?? externalSkillName?.(id)) : undefined;
     // A queued prompt may have been written long before the step that first used it.
     rows.set(id, { id, ...entry, state, at: input.admittedAt ?? input.at, ...(isAssignment && assignment),
+      ...(displayText !== undefined && displayText !== entry.text && { displayText }),
       ...(input.admittedAt && { submittedAt: input.at }),
       ...(input.id === task.attemptInputId && interruptedProjectTurn(task) && {
         turnOutcome: { status: task.status, error: task.error, errorCode: task.errorCode },

@@ -138,7 +138,8 @@ export function rankWorkerSkills(
   const normalized = query.normalize('NFKC').toLowerCase();
   const overlaps = (text: string) => [...skillTerms(text)].filter(term => terms.has(term)).length;
   return skills.flatMap(({ id, name, category: skillCategory, description }) => {
-    const direct = new RegExp(`(?<![a-z0-9_-])${escapeRegExp(id.toLowerCase())}(?![a-z0-9_-])`, 'u').test(normalized);
+    const direct = [id, name].some(value => value && value.length <= 64
+      && new RegExp(`(?<![a-z0-9_-])${escapeRegExp(value.toLowerCase())}(?![a-z0-9_-])`, 'u').test(normalized));
     const title = overlaps(`${id} ${name}`);
     const purpose = overlaps(description);
     if (!direct && !title && purpose < 2) return [];

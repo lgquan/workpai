@@ -6,6 +6,7 @@ import { initProfile, resolveProfileDir } from '@deepseek-ai/dsh-app-boot';
 import { createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment';
 import { PROFILE_TEMPLATES } from '@deepseek-ai/dsh-official-bundles';
 import { WorkerError } from './worker/errors.js';
+import { defaultSkillDirectory } from './worker/external-skills.js';
 import { prepareStartupMarker } from './data-directory.js';
 import { adaptDocumentPreviewClient } from './document-preview.js';
 import { adaptLocaleClient } from './locale.js';
@@ -18,6 +19,7 @@ import { configureCredentialCrypto } from './credentials.js';
 import { createPersonalProfile } from './personal-profile.js';
 import { connectCordisLogger, connectDesktopDiagnostics, createDiagnostics } from './diagnostics.js';
 import { projectWorkerId } from './worker/worker-session.js';
+import { createWorkerCompletions } from './worker-completion.js';
 import { objectRecord } from './worker/gateway-values.js';
 import type { WorkerModelSelection } from './worker/models.js';
 import { errorMessage, type HostOptions, type HostRuntime } from './host-protocol.js';
@@ -57,7 +59,7 @@ async function initializeChatPreferences(ctx: DesktopContext, dataRoot: string) 
 
 export function bindHost({
   runProfile,
-  handleVoiceSettings, prepareBailianTranscription, webMessageRequestAllowed,
+  handleVoiceSettings, prepareBailianTranscription, webMessageRequestAllowed, parseSpeechTags,
   workspaceMemoryPlugin,
   projectTasksPlugin,
   createArchiveDeletion,
@@ -103,7 +105,7 @@ export function bindHost({
   workspaceWriteWaitProjection,
 }: HostBindings) {
   return async function createHost({
-    dataRoot, desktopPath, systemPaths, notifyProject, watchIdle, credentialCrypto, checkBrowser, controlBrowser, captureTestWindow,
+    dataRoot, desktopPath, systemPaths, notifyProject, notifyCompletion, watchIdle, credentialCrypto, checkBrowser, controlBrowser, captureTestWindow,
   }: HostOptions): Promise<HostRuntime & { readonly memory: unknown }> {
     if (typeof dataRoot !== 'string' || !isAbsolute(dataRoot)) {
       throw new Error('Harness data directory must be absolute.');
@@ -227,9 +229,10 @@ export function bindHost({
       return true;
     }
 
-    const initializeProjectChat = async (id: string, directory?: string, registeredWorkspaceId?: string) => {
+    const initializeProjectChat = async (id: string, directory?: string, registeredWorkspaceId?: string, reuseBlank = false) => {
       const initialized = await enableProjectChat(ctx, workers, id, directory);
       if (initialized) {
+        await workers.initializeProjectPermission(id, reuseBlank);
         const resolved = await ctx.sessionController.resolveAgent(id);
         const cwd = 'error' in resolved ? undefined : resolved.agent.session.header.cwd;
         const workspace = ctx.workspaceRegistry.list().find(item => item.sessionIds.includes(id)
@@ -323,6 +326,7 @@ export function bindHost({
       workers = await createWorkerService({
         dataRoot, onReceipt: dailyUsage?.record, credentials: ctx.get('credentials'), workspaceRegistry: ctx.get('workspaceRegistry'), models: workerModels,
         openConnectors: (...args) => ctx.get('workPaiConnectors')?.openWorker(...args),
+        externalSkillDirectory: defaultSkillDirectory(),
         workerOnly: true, worktrees: projectWorktrees, dispatchProjectWork, resolveProjectModel: resolveModel, diagnostics,
         listProjectSkills: async (...args) => nativeWorkers?.listProjectSkills(...args) ?? [],
         readProjectSkill: (...args) => nativeWorkers?.readProjectSkill(...args),
@@ -376,6 +380,9 @@ export function bindHost({
         isStandalone: (id: string) => workspaceProjects.isStandalone(ctx.workspaceRegistry.get(id)),
       });
       // The sidebar lists the registered session, while Claude runs in a separate view.
+      const completions = notifyCompletion && createWorkerCompletions(ctx, notifyCompletion, {
+        projectRun: workers.projectRun, parseSpeechTags,
+      });
       ctx.on('api-session/added', summary => { reconcileSessionSummary(summary); }, { prepend: true });
       ctx.effect(() => workers.onWorkerChanged((sessionId, workerId, event) => {
         if (workerId !== projectWorkerId) return;
@@ -387,6 +394,7 @@ export function bindHost({
           ctx.emit('api-session/status', sessionId, running);
         }
         unattended?.changed(sessionId, running, event);
+        return completions?.changed(sessionId, running, event);
       }));
       const { readForAssistant: readLedger, sessionTasks } = ctx.get('workPaiProjectTasks');
       projectRouter = createProjectRouter(ctx, workers, resolveModel, {
@@ -438,7 +446,9 @@ export function bindHost({
                 const outcome = await wechat.sendFollowup(target, summary || fallback, key, valid, signal);
                 return !summary && outcome === 'retry' ? 'retry-fallback' : outcome;
               }
-              try { notifyProject?.(summary === undefined ? fallback : 'Worker · ' + status + '\nMarina 正在整理。'); } catch {}
+              if (!completions?.handled(item.runId)) {
+                try { notifyProject?.(summary === undefined ? fallback : 'Worker · ' + status + '\nMarina 正在整理。'); } catch {}
+              }
               return 'sent';
             },
           } });
@@ -667,7 +677,12 @@ export function bindHost({
             return Response.json({ error: '暂时无法处理工作树改动，请检查项目文件和 Git 状态。' }, { status: 500 });
           }
         }
-        // This route is used by Electron IPC and is outside the renderer protocol's forwarded paths.
+        // These routes are used by Electron IPC and are outside the renderer protocol's forwarded paths.
+        if (pathname === '/desktop/skill-file' && request.method === 'GET') {
+          const id = searchParams.get('id');
+          const path = id && await workers.desktopSkillFile(id, searchParams.get('revision') ?? undefined);
+          return path ? Response.json(path) : new Response(null, { status: 404 });
+        }
         if (pathname === '/desktop/workspace-directory' && request.method === 'GET') {
           const id = searchParams.get('id');
           const path = id && ctx.workspaceRegistry.get(id)?.path;
@@ -751,7 +766,7 @@ export function bindHost({
             const id = result?.ok && objectRecord(result.value)?.sessionId;
             // DSH's startup restore names its recorded preset when reopening a saved blank session.
             const restored = typeof create?.agentPreset === 'string' && id === create.sessionId;
-            if (typeof id === 'string' && !restored) await initializeProjectChat(id);
+            if (typeof id === 'string' && !restored) await initializeProjectChat(id, undefined, workspace?.id, id === create?.sessionId);
             return response;
           }
         }

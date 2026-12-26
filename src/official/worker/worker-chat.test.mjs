@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { parseSpeechTags } from 'voice/call-text';
 
 import { createTestSession } from '../test/session-fixture.mjs';
+import { createWorkerCompletions } from '../generated/worker-completion.js';
 import { handleWorkerRequest } from './api.mjs';
+import { bindClaudeSkills } from '../generated/worker/claude-skills.js';
+import * as skillFiles from './skill-files.mjs';
 import { ClaudeContextWindowError } from './claude.mjs';
 import { createNativeWorkerHistory } from './native-history.mjs';
 import { createWorkerService, projectWorkerId } from './service.mjs';
@@ -40,7 +44,7 @@ async function workerFixture(t, run, { resolveModel = () => selectedModel, ...de
     ['other', { id: 'other', path: otherWorkspace, sessionIds: ['session-other'] }],
   ]);
   const options = {
-    dataRoot: join(root, 'data'), run,
+    dataRoot: join(root, 'data'), externalSkillDirectory: join(root, 'shared'), run,
     workspaceRegistry: { list: () => [...workspaces.values()], get: id => workspaces.get(id), archivedSessionIds: [] },
     models: { list: async () => [selectedModel], select: async selection => selection, resolve: async selection => selection },
     async readTranscript({ workspace: observedWorkspace, sessionId }) {
@@ -123,14 +127,23 @@ test('desktop reminders receive one commit per Worker turn and never enroll a Ma
       started.resolve();
       await release.promise;
     }
-    await onEvent({ type: 'chat-turn', inputIds: [promptId], assistantId: prompt, status: 'completed', output: 'Ready' });
-    return { text: 'Ready', sessionId: sdkSession };
+    await onEvent({ type: 'chat-reasoning', id: promptId, text: '内部推理', partial: true });
+    await onEvent({ type: 'chat-text', id: promptId, text: '中间进度', partial: true });
+    const output = prompt === 'first' ? '[excited]**核对完成**。\r\n\r\n见[报表](file:///private.xlsx)。\n更多细节' : '更新完成。';
+    await onEvent({ type: 'chat-turn', inputIds: [promptId], assistantId: prompt, status: 'completed', output });
+    return { text: output, sessionId: sdkSession };
   }, { workerOnly: true });
   t.after(release.resolve);
   const { service, workspace } = fixture;
   const receipts = [];
+  const notices = [];
+  const completions = createWorkerCompletions({
+    sessions: { get: () => ({ snapshotEvents: () => [{ type: 'session/title', data: { title: '核对月报' } }] }) },
+    workspaceRegistry: { list: () => [...fixture.workspaces.values()], archivedSessionIds: fixture.archivedSessionIds },
+  }, notice => notices.push(notice), { projectRun: service.projectRun, parseSpeechTags });
   const scope = { workerId: projectWorkerId, conversationId: 'session-main', cwd: workspace, resolveModel: () => selectedModel };
   const stop = service.onWorkerChanged((conversationId, worker, event) => {
+    if (worker === projectWorkerId) completions.changed(conversationId, service.projectWorkerRunning(conversationId), event);
     if (event && worker === projectWorkerId) receipts.push({ ...event, running: service.projectWorkerRunning(conversationId) });
   });
   t.after(stop);
@@ -157,6 +170,10 @@ test('desktop reminders receive one commit per Worker turn and never enroll a Ma
     { type: 'completed', runId: last.id, running: false, messageId: 'assistant:last:' + sdkSession },
     { type: 'submitted', runId: assigned.id, running: true, desktop: false, directory: workspace },
     { type: 'completed', runId: assigned.id, running: false, messageId: 'assistant:assigned:' + sdkSession },
+  ]);
+  assert.deepEqual(notices, [
+    { conversationId: 'session-main', title: '核对月报', preview: '核对完成。\n见报表。' },
+    { conversationId: 'session-main', title: '核对月报', preview: '更新完成。' },
   ]);
 });
 
@@ -418,43 +435,142 @@ test('project continuation retains the request and accepted steering when the SD
   assert.match(calls[2].prompt, /Update the page.*Keep the title.*先核对/su);
 });
 
-test('project permissions follow the last selection across chats and restarts, isolated by workspace', async t => {
+async function newProjectChat(fixture, workspaceId, id = 'session-' + randomUUID()) {
+  const workspace = fixture.workspaces.get(workspaceId);
+  workspace.sessionIds.push(id);
+  await fixture.service.initializeProjectPermission(id);
+  return (await fixture.service.snapshot(id, workspace.path)).projectWorker.access;
+}
+
+test('project permissions remember the last explicit choice globally and keep existing chats independent', async t => {
   const fixture = await workerFixture(t, undefined, { workerOnly: true });
   const access = async id => (await responseJson(await fixture.request('?conversationId=' + id))).projectWorker.access;
   const change = async (id, value) => responseJson(await fixture.request('/conversations/' + id + '/' + projectWorkerId, 'PATCH', { access: value }));
   assert.equal(await access('session-main'), 'workspace-write');
   assert.deepEqual(await change('session-main', 'full-access'), { override: { access: 'full-access' } });
-  assert.equal(await access('session-unused'), 'full-access');
+  assert.equal(await access('session-unused'), 'workspace-write');
   assert.equal(await access('session-other'), 'workspace-write');
-  await fixture.restart();
-  assert.equal((await fixture.service.snapshot('session-new', fixture.workspace)).projectWorker.access, 'full-access');
+  assert.equal(await newProjectChat(fixture, 'other', 'session-new'), 'full-access');
   await change('session-unused', 'read-only');
-  assert.equal(await access('session-main'), 'read-only');
-  await change('session-other', 'full-access');
+  await fixture.service.initializeProjectPermission('session-new');
+  assert.equal((await fixture.service.snapshot('session-new', fixture.workspaces.get('other').path)).projectWorker.access, 'full-access');
+  await fixture.service.initializeProjectPermission('session-new', true);
+  assert.equal((await fixture.service.snapshot('session-new', fixture.workspaces.get('other').path)).projectWorker.access, 'read-only');
+  assert.equal(await access('session-main'), 'full-access');
+  await fixture.service.saveSessionWorker('session-main', projectWorkerId, fixture.workspace, { model: selectedModel }, true);
   await fixture.restart();
-  assert.equal(await access('session-main'), 'read-only');
-  assert.equal(await access('session-other'), 'full-access');
-  const workspace = fixture.workspaces.get('work');
-  fixture.workspaces.delete('work');
-  await fixture.service.pruneProjectPermissions();
-  fixture.workspaces.set('work', workspace);
-  assert.equal(await access('session-main'), 'workspace-write');
-  assert.equal(await access('session-other'), 'full-access');
+  assert.equal(await newProjectChat(fixture, 'work'), 'read-only');
+  assert.equal(await newProjectChat(fixture, 'other'), 'read-only');
+  assert.equal(await access('session-main'), 'full-access');
+  await change('session-main', 'full-access');
+  await fixture.restart();
+  assert.equal(await newProjectChat(fixture, 'other'), 'full-access');
+  await change('session-other', 'workspace-write');
+  assert.equal(await newProjectChat(fixture, 'work'), 'workspace-write');
+  assert.equal(await access('session-unused'), 'read-only');
 });
 
-test('legacy project permissions migrate in save order without moving model settings', async t => {
+test('project permission writes and new chat creation are ordered, and failed saves cannot change the default', async t => {
+  const calls = [];
+  let rejectSave = false;
+  const fixture = await workerFixture(t, async input => {
+    calls.push(input.access);
+    return { text: 'Done', sessionId: randomUUID() };
+  }, { workerOnly: true, defaultProjectPermission: () => 'read-only',
+    beforeSave() { if (rejectSave) throw new Error('test write failed'); } });
+  const change = access => fixture.service.saveSessionWorker('session-main', projectWorkerId, fixture.workspace, { access }, true);
+  assert.equal(await newProjectChat(fixture, 'work'), 'read-only');
+  rejectSave = true;
+  await assert.rejects(change('full-access'), /test write failed/u);
+  rejectSave = false;
+  assert.equal((await fixture.service.snapshot('session-main', fixture.workspace)).projectWorker.access, 'read-only');
+  assert.equal(await newProjectChat(fixture, 'other'), 'read-only');
+  const [, access] = await Promise.all([change('full-access'), newProjectChat(fixture, 'other', 'session-new')]);
+  assert.equal(access, 'full-access');
+  await change('workspace-write');
+  const cwd = fixture.workspaces.get('other').path;
+  await fixture.service.runProjectWorker({ conversationId: 'session-new', cwd, id: randomUUID(), text: 'Run', resolveModel: () => selectedModel });
+  assert.deepEqual(calls, ['full-access']);
+  await fixture.service.initializeProjectPermission('session-new', true);
+  assert.equal((await fixture.service.snapshot('session-new', cwd)).projectWorker.access, 'full-access');
+  assert.equal(await newProjectChat(fixture, 'work'), 'workspace-write');
+});
+
+test('project permissions survive archive, drop deleted chats, and keep the global choice after project removal', async t => {
+  const fixture = await workerFixture(t, undefined, { workerOnly: true });
+  await fixture.service.saveSessionWorker('session-main', projectWorkerId, fixture.workspace, { access: 'full-access' }, true);
+  fixture.archivedSessionIds.push('session-main');
+  await fixture.service.pruneProjectPermissions();
+  fixture.archivedSessionIds.pop();
+  assert.equal((await fixture.service.snapshot('session-main', fixture.workspace)).projectWorker.access, 'full-access');
+  await fixture.service.deleteConversation('session-unused');
+  fixture.workspaces.get('work').sessionIds.pop();
+  await fixture.restart(state => assert.equal(Object.hasOwn(state.conversationPermissions, 'session-unused'), false));
+  fixture.workspaces.delete('work');
+  await fixture.service.pruneProjectPermissions();
+  await fixture.restart(state => assert.equal(Object.hasOwn(state.conversationPermissions, 'session-main'), false));
+  assert.equal(await newProjectChat(fixture, 'other'), 'full-access');
+});
+
+test('project permissions migrate each project and seed new chats from the last active conversation only once', async t => {
   const fixture = await workerFixture(t, undefined, { workerOnly: true });
   await fixture.restart(state => {
+    delete state.conversationPermissions;
+    delete state.lastProjectPermission;
+    state.projectPermissions = { work: 'full-access', other: 'read-only' };
+    const task = (conversationId, workspace, at, status) => ({ id: randomUUID(), workerId: projectWorkerId, conversationId,
+      workspace, origin: 'direct', status: 'completed', chatInputs: [{ at, state: status }] });
+    state.tasks.push(task('session-main', fixture.workspace, '2026-12-25T01:01:00Z', 'accepted'),
+      task('session-other', fixture.workspaces.get('other').path, '2026-12-25T01:00:00Z', 'accepted'),
+      task('session-other', fixture.workspaces.get('other').path, '2026-12-25T01:02:00Z', 'cancelled'));
+  });
+  assert.equal((await fixture.service.snapshot('session-unused', fixture.workspace)).projectWorker.access, 'full-access');
+  assert.equal(await newProjectChat(fixture, 'other'), 'full-access');
+  await fixture.service.saveSessionWorker('session-unused', projectWorkerId, fixture.workspace, { access: 'workspace-write' }, true);
+  await fixture.restart(state => {
+    assert.equal(state.projectPermissions, undefined);
+    assert.equal(state.conversationPermissions['session-other'], 'read-only');
+    assert.equal(state.conversationPermissions['session-main'], 'full-access');
+  });
+  assert.equal(await newProjectChat(fixture, 'work'), 'workspace-write');
+});
+
+test('project permission migration skips untouched and archived chats when inferring the last selection', async t => {
+  const fixture = await workerFixture(t, undefined, { workerOnly: true });
+  fixture.workspaces.set('untouched', { id: 'untouched', path: fixture.dataRoot, sessionIds: ['session-default'] });
+  fixture.archivedSessionIds.push('session-other');
+  await fixture.restart(state => {
+    delete state.conversationPermissions;
+    delete state.lastProjectPermission;
+    state.projectPermissions = { other: 'read-only', work: 'full-access' };
+    for (const [i, workspace] of [...fixture.workspaces.values()].entries()) {
+      state.tasks.push({ id: randomUUID(), workerId: projectWorkerId, conversationId: workspace.sessionIds[0],
+        workspace: workspace.path, origin: 'direct', status: 'completed',
+        chatInputs: [{ at: new Date(1700000000000 + i * 1000).toISOString(), state: 'accepted' }] });
+    }
+  });
+  assert.equal(await newProjectChat(fixture, 'other'), 'full-access');
+  await fixture.restart(state => {
+    assert.equal(state.conversationPermissions['session-default'], 'workspace-write');
+    assert.equal(state.conversationPermissions['session-other'], 'read-only');
+  });
+});
+
+test('legacy project permissions retain session choices and model settings without inferring full access from an idle project', async t => {
+  const fixture = await workerFixture(t, undefined, { workerOnly: true });
+  await fixture.restart(state => {
+    delete state.conversationPermissions;
+    delete state.lastProjectPermission;
     delete state.projectPermissions;
     state.overrides = [
       { conversationId: 'session-unused', workerId: projectWorkerId, settings: { access: 'read-only', model: selectedModel } },
-      { conversationId: 'session-other', workerId: projectWorkerId, settings: { access: 'read-only' } },
       { conversationId: 'session-main', workerId: projectWorkerId, settings: { access: 'full-access' } },
     ];
   });
-  assert.equal((await fixture.service.snapshot('session-unused', fixture.workspace)).projectWorker.access, 'full-access');
+  assert.equal((await fixture.service.snapshot('session-unused', fixture.workspace)).projectWorker.access, 'read-only');
+  assert.equal((await fixture.service.snapshot('session-main', fixture.workspace)).projectWorker.access, 'full-access');
+  assert.equal(await newProjectChat(fixture, 'other'), 'workspace-write');
   await fixture.restart(state => {
-    assert.deepEqual(state.projectPermissions, { work: 'full-access', other: 'read-only' });
     assert.deepEqual(state.overrides, [{ conversationId: 'session-unused', workerId: projectWorkerId, settings: { model: selectedModel } }]);
   });
 });
@@ -479,7 +595,7 @@ test('project permission increases apply to future turns and parallel work keeps
   const first = await submit('First');
   const signal = await started.promise;
   const queued = await submit('Already queued');
-  await fixture.service.saveSessionWorker('session-unused', projectWorkerId, fixture.workspace, { access: 'full-access' }, true);
+  await fixture.service.saveSessionWorker('session-main', projectWorkerId, fixture.workspace, { access: 'full-access' }, true);
   assert.equal(signal.aborted, false);
   finish.resolve();
   await workerStatus(fixture.request, first, 'completed');
@@ -489,7 +605,7 @@ test('project permission increases apply to future turns and parallel work keeps
   assert.deepEqual(calls, ['workspace-write', 'workspace-write', 'workspace-write', 'full-access']);
 });
 
-test('project permission revocation stops active writes in another chat', { timeout: 10000 }, async t => {
+test('project permission revocation stops active writes only in the selected chat', { timeout: 10000 }, async t => {
   const started = Promise.withResolvers();
   const fixture = await workerFixture(t, async ({ signal, access }) => {
     started.resolve({ signal, access });
@@ -502,6 +618,8 @@ test('project permission revocation stops active writes in another chat', { time
   const active = await started.promise;
   assert.equal(active.access, 'workspace-write');
   await fixture.service.saveSessionWorker('session-unused', projectWorkerId, fixture.workspace, { access: 'read-only' }, true);
+  assert.equal(active.signal.aborted, false);
+  await fixture.service.saveSessionWorker('session-main', projectWorkerId, fixture.workspace, { access: 'read-only' }, true);
   assert.equal(active.signal.aborted, true);
   await workerStatus(fixture.request, sessionPath(scope.conversationId, projectWorkerId) + '/' + id, 'cancelled');
 });
@@ -932,6 +1050,7 @@ test('WorkPai Worker exposes knowledge tools for arbitrary follow-ups and requir
   await send('给发布材料单开一套。', Array(4).fill('允许一次'));
   await send('读取刚建的发布资料');
   await fixture.restart();
+  await fixture.service.initializeProjectPermission('session-unused', true);
   await send('读取刚建的发布资料', [], 'session-unused');
   const selectedProjects = () => fixture.service.knowledgeProjects(published.libraryId).filter(row => row.selected).map(row => row.id);
   assert.deepEqual(selectedProjects(), ['work']);
@@ -1868,6 +1987,326 @@ test('market lookup, explicit batch authorization and personal discovery stay in
   assert.equal((await fixture.service.marketSkills()).filter(row => row.installed).length, 0);
   await run('从市场安装 代码审查 和 tdd');
   assert.deepEqual((await fixture.service.marketSkills()).filter(row => row.installed).map(row => row.id).sort(), ['code-review', 'tdd']);
+});
+
+test('external skills are discovered read-only on the installed page without enabling them', async t => {
+  const f = await workerFixture(t);
+  const shared = join(dirname(f.dataRoot), 'shared');
+  const folder = join(shared, 'sample');
+  await mkdir(folder, { recursive: true });
+  const markdown = '---\nname: sample\ndescription: Video transcript editing\n---\nOnly on request';
+  await writeFile(join(folder, 'SKILL.md'), markdown);
+  const result = await (await f.request('/skill-market')).json();
+  assert.equal(result.externalSources?.defaultDirectory, shared);
+  const ext = result.skills.find(row => row.external);
+  assert.equal(ext.name, 'sample');
+  assert.equal(ext.enabled, false);
+  assert.equal(ext.external.path, folder);
+  assert.equal(ext.marketplace, false);
+  assert.equal(ext.installed, true);
+  assert.ok(!JSON.stringify(result.skills).includes('Only on request'));
+  assert.equal((await (await f.request('/skill-market/details?id=' + ext.id)).json()).markdown, markdown);
+  await assert.rejects(readFile(join(f.dataRoot, 'workers', 'claude', 'skills', 'sample', 'SKILL.md')), { code: 'ENOENT' });
+});
+
+test('desktop skill files resolve disabled external skills by reviewed revision and keep personal files separate', async t => {
+  const f = await workerFixture(t);
+  const root = dirname(f.dataRoot);
+  const entry = join(root, 'shared', 'latest');
+  const personal = join(f.dataRoot, 'workers', 'claude', 'skills', 'sample');
+  const first = join(root, 'external 1');
+  const second = join(root, 'external 2');
+  const markdown = '---\nname: sample\ndescription: Example\n---\nFull instructions';
+  for (const dir of [first, second, personal]) {
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'SKILL.md'), markdown);
+  }
+  await mkdir(dirname(entry));
+  await symlink(first, entry, 'junction');
+  const row = async () => (await f.service.marketSkills()).find(skill => skill.external);
+  const { id, enabled, external } = await row();
+  const file = f.service.desktopSkillFile;
+  assert.equal(enabled, false);
+  assert.equal(await file('sample'), join(personal, 'SKILL.md'));
+  assert.equal(await file('../sample'), undefined);
+  assert.equal(await file(first, external.revision), undefined);
+  assert.equal(await file(id), undefined);
+  assert.equal(await file(id, external.revision), join(first, 'SKILL.md'));
+  assert.deepEqual(await f.service.findWorkerSkills('sample').then(items => items.map(item => item.id)), ['sample']);
+  await unlink(entry);
+  await symlink(second, entry, 'junction');
+  assert.equal(await file(id, external.revision), undefined);
+  const { revision } = (await row()).external;
+  assert.equal(await file(id, revision), join(second, 'SKILL.md'));
+  await writeFile(join(second, 'SKILL.md'), markdown + ' revised');
+  assert.equal(await file(id, revision), undefined);
+  const updated = (await row()).external.revision;
+  await f.service.removeMarketSkill(id);
+  assert.equal(await file(id, updated), undefined);
+  assert.equal(await readFile(join(second, 'SKILL.md'), 'utf8'), markdown + ' revised');
+});
+
+test('external skills allow opt-in without a declared MCP server and never allow Worker mutations', async t => {
+  const f = await workerFixture(t);
+  const folder = join(dirname(f.dataRoot), 'shared', 'draft');
+  await mkdir(join(folder, 'agents'), { recursive: true });
+  const file = join(folder, 'SKILL.md');
+  const markdown = '---\nname: captions\ndescription: Edit captions\n---\nInstructions';
+  await writeFile(file, markdown);
+  await writeFile(join(folder, 'agents', 'openai.yaml'), 'dependencies:\n  tools:\n    - type: mcp\n      value: caption-server\n');
+  const row = async () => (await responseJson(await f.request('/skill-market'))).skills.find(skill => skill.external);
+  const { id, external, enabled } = await row();
+  assert.equal(enabled, false);
+  assert.equal(external.status, 'ready');
+  assert.ok(!('dependencies' in external) && !('missing' in external));
+  assert.equal(await f.service.desktopSkillFile(id, external.revision), file);
+  const toggle = enabled => f.request('/skill-market?id=' + id, 'PUT', { enabled });
+  assert.deepEqual(await f.service.findWorkerSkills('captions'), []);
+  const read = () => f.service.manageSkills({ id, action: 'read' }, { request: '查看技能', signal: new AbortController().signal });
+  await assert.rejects(read(), { status: 404 });
+  await responseJson(await toggle(true));
+  await f.restart();
+  assert.equal((await row()).enabled, true);
+  assert.deepEqual((await f.service.findWorkerSkills('captions')).map(skill => skill.id), [id]);
+  assert.equal((await read()).markdown, markdown);
+  for (const [action, request] of [['remove', '删除技能'], ['disable', '停用技能'], ['enable', '启用技能']]) {
+    await assert.rejects(f.service.manageSkills({ action, id }, { request, signal: new AbortController().signal }), { status: 403 });
+  }
+  await responseJson(await toggle(false));
+  assert.deepEqual(await f.service.findWorkerSkills('captions'), []);
+  await assert.rejects(read(), { status: 404 });
+  await f.restart();
+  assert.equal((await row()).enabled, false);
+  await responseJson(await toggle(true));
+  await writeFile(file, markdown + ' changed');
+  assert.equal((await row()).enabled, false);
+  assert.deepEqual(await f.service.findWorkerSkills('captions'), []);
+  await assert.rejects(read(), { status: 404 });
+  await responseJson(await toggle(true));
+  assert.equal((await read()).markdown, markdown + ' changed');
+  await rm(file);
+  const unavailable = (await row()).external;
+  assert.equal(unavailable.status, 'unavailable');
+  assert.ok(!('dependencies' in unavailable) && !('missing' in unavailable));
+  await responseJson(await toggle(false));
+  assert.equal(await row(), undefined);
+});
+
+test('external skill messages retain original names after disabling while execution receives the exact selected ID', async t => {
+  const runs = [];
+  const f = await workerFixture(t, async input => {
+    runs.push({ prompt: input.prompt, requested: input.projectSkills.requested });
+    await input.onEvent({ type: 'started', sessionId: sdkSession });
+    return { sessionId: sdkSession, text: 'Done' };
+  }, { workerOnly: true });
+  const name = 'CaseSensitive-' + 'a'.repeat(39);
+  for (const folder of ['first', 'second']) {
+    const dir = join(dirname(f.dataRoot), 'shared', folder);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: Fixture\n---\n${folder}`);
+  }
+  const [first, second] = (await f.service.marketSkills()).filter(row => row.external);
+  assert.notEqual(first.id, second.id);
+  await f.service.setMarketSkill(true, second.id);
+  const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: f.workspace };
+  const id = randomUUID();
+  const text = '@技能:' + second.id + '  查询';
+  await f.service.createWorkerSession({ ...scope, id, text, fromProjectComposer: true, resolveModel: () => selectedModel });
+  await workerStatus(f.request, sessionPath(scope.conversationId, scope.workerId) + '/' + id, 'completed');
+  assert.deepEqual(runs, [{ prompt: text, requested: [second.id] }]);
+  await f.service.setMarketSkill(false, second.id);
+  await f.restart();
+  const { entries, task } = await f.service.readWorkerSession(scope);
+  const row = entries.find(item => item.type === 'user');
+  assert.equal(row.text, text);
+  assert.equal(row.displayText, '@技能:' + name + '  查询');
+  assert.ok(task.title.startsWith('@技能:CaseSensitive-'));
+});
+
+test('external skills from the default directory isolate namesakes and restore detached references disabled', async t => {
+  const f = await workerFixture(t);
+  const root = dirname(f.dataRoot);
+  const shared = join(root, 'shared');
+  const personal = join(f.dataRoot, 'workers', 'claude', 'skills', 'office');
+  const markdown = '---\nname: office\ndescription: Office workflow\n---\n';
+  const directories = [join(shared, 'alias'), join(shared, 'other'), personal];
+  for (const dir of directories) {
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'SKILL.md'), markdown + dir);
+  }
+  const sources = (input, status) => f.request('/skill-market/sources', 'POST', input).then(response => responseJson(response, status));
+  const catalog = await responseJson(await f.request('/skill-market'));
+  assert.equal(catalog.skills.filter(skill => skill.name === 'office' && skill.installed).length, 3);
+  const [first, second] = catalog.skills.filter(row => row.external);
+  assert.notEqual(first.id, second.id);
+  assert.equal(first.external.source, shared);
+  assert.equal(second.external.source, shared);
+  const id = second.id;
+  await f.service.setMarketSkill(true, id);
+  const detached = await responseJson(await f.request('/skill-market?id=' + id, 'DELETE'));
+  assert.ok(!detached.skills.some(skill => skill.id === id));
+  assert.deepEqual(detached.externalSources.detached, [{ id, name: 'office', path: join(shared, 'other') }]);
+  await f.restart();
+  assert.ok(!(await f.service.marketSkills()).some(skill => skill.id === id));
+  await sources({ action: 'restore', id, path: shared }, 400);
+  const restored = await sources({ action: 'restore', id });
+  assert.equal(restored.skills.find(skill => skill.id === id).enabled, false);
+  assert.deepEqual(restored.externalSources.detached, []);
+  await sources({ action: 'restore', id }, 404);
+  assert.deepEqual((await f.service.findWorkerSkills('office')).map(item => item.id), ['office']);
+  for (const dir of directories) {
+    assert.equal(await readFile(join(dir, 'SKILL.md'), 'utf8'), markdown + dir);
+  }
+});
+
+test('external skills ignore previous extra directories, grants and unlinked records without erasing them', async t => {
+  const f = await workerFixture(t);
+  const root = dirname(f.dataRoot);
+  const shared = join(root, 'shared');
+  const extra = join(root, 'other-skills');
+  for (const [dir, name] of [[shared, 'current'], [extra, 'legacy'], [extra, 'hidden'], [extra, 'unused']]) {
+    const folder = join(dir, name);
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, 'SKILL.md'), `---\nname: ${name}\ndescription: Sample skill\n---\nOnly on request`);
+  }
+  // Generate valid historical grants with a second profile so their paths and revisions match real files.
+  const old = await workerFixture(t, undefined, { externalSkillDirectory: extra });
+  const rows = (await old.service.marketSkills()).filter(row => row.external);
+  const legacy = rows.find(row => row.name === 'legacy');
+  const hidden = rows.find(row => row.name === 'hidden');
+  await old.service.setMarketSkill(true, legacy.id);
+  await old.service.removeMarketSkill(hidden.id);
+  let previous;
+  await old.restart(state => { previous = state.externalSkills; });
+  const current = (await f.service.marketSkills()).find(row => row.external);
+  await f.service.setMarketSkill(true, current.id);
+  await f.restart(state => {
+    state.externalSkills.directories = [extra];
+    Object.assign(state.externalSkills.enabled, previous.enabled);
+    state.externalSkills.detached.push(...previous.detached);
+  });
+  const catalog = await responseJson(await f.request('/skill-market'));
+  assert.deepEqual(catalog.skills.filter(row => row.external).map(row => [row.id, row.enabled]), [[current.id, true]]);
+  assert.deepEqual(catalog.externalSources, { defaultDirectory: shared, detached: [] });
+  assert.deepEqual(await f.service.findWorkerSkills('legacy'), []);
+  assert.equal(await f.service.desktopSkillFile(legacy.id, legacy.external.revision), undefined);
+  await assert.rejects(f.service.manageSkills({ action: 'read', id: legacy.id },
+    { request: '查看技能', signal: new AbortController().signal }), { status: 404 });
+  for (const action of ['add', 'remove']) {
+    await responseJson(await f.request('/skill-market/sources', 'POST', { action, path: extra }), 400);
+  }
+  await responseJson(await f.request('/skill-market/sources', 'POST', { action: 'restore', id: hidden.id }), 404);
+  for (const enabled of [true, false]) {
+    await responseJson(await f.request('/skill-market?id=' + legacy.id, 'PUT', { enabled }), 404);
+  }
+  await responseJson(await f.request('/skill-market?id=' + legacy.id, 'DELETE'), 404);
+  await f.service.setMarketSkill(false, current.id);
+  await f.restart(state => {
+    assert.deepEqual(state.externalSkills, { ...previous, directories: [extra] });
+  });
+});
+
+test('external skills mount for the requested turn even when listed tools are absent, with isolated resources', async t => {
+  let id;
+  let previousPath;
+  const calls = [];
+  const f = await workerFixture(t, async input => {
+    const skills = bindClaudeSkills(skillFiles).createClaudeSkills({
+      configRoot: input.configDir, skills: input.skills, projectSkills: input.projectSkills,
+      resolveExternalSkill: input.resolveExternalSkill, signal: input.signal, reloadSkills: () => undefined,
+    });
+    try {
+      const session = await skills.mount();
+      calls.push(input.skills);
+      assert.deepEqual(session.mountedCatalog, []);
+      const result = await input.skillManager({
+        action: 'search', query: 'subtitles, 字幕, 断句, 编辑, 播放器, 字幕轴, caption, transcript, timeline, translation',
+        nextStep: '翻译, 时间轴, 验证, 校对, 修复, translate, inspect, check, proofread, export',
+      });
+      const inventory = await input.skillManager({ action: 'list' });
+      if (input.prompt === '启用后使用') {
+        assert.deepEqual(result.skills.map(row => [row.id, row.name]), [[id, 'subtitles']]);
+        assert.equal(result.skills[0].path, undefined);
+        assert.equal(inventory.skills.find(row => row.id === id).enabled, true);
+        assert.equal(inventory.skills.find(row => row.id === id).external, true);
+        assert.match((await input.skillManager({ action: 'read', id })).markdown, /External instructions/u);
+        const mounted = await skills.useSkill(id);
+        previousPath = mounted.directory;
+        assert.equal(skills.hasSkill(id), true);
+        assert.deepEqual(mounted.files, ['references/example.md']);
+        assert.deepEqual(mounted.tools, []);
+        assert.equal(await readFile(join(previousPath, 'references', 'example.md'), 'utf8'), 'Examples');
+        assert.ok((await readFile(join(previousPath, 'SKILL.md'), 'utf8')).includes('name: ' + id));
+      } else if (input.prompt === '已停用') {
+        assert.deepEqual(result.skills, []);
+        assert.ok(!inventory.skills.some(row => row.id === id));
+        await assert.rejects(input.skillManager({ action: 'read', id }));
+        await assert.rejects(skills.useSkill(id));
+      }
+    } finally { await skills.close(); }
+    return { text: '已核对', sessionId: sdkSession };
+  }, { workerOnly: true });
+  const dir = join(dirname(f.dataRoot), 'shared', 'alias');
+  await mkdir(join(dir, 'references'), { recursive: true });
+  await writeFile(join(dir, 'SKILL.md'), [
+    '---', 'name: subtitles', 'description: Check subtitles', 'requires: {bins: [missing-subtitle-cli]}', '---',
+    'External instructions', 'Run `missing-subtitle-helper check`.', 'If that fails, review the text manually.',
+  ].join('\n'));
+  await writeFile(join(dir, 'references', 'example.md'), 'Examples');
+  await writeFile(join(dir, 'references', 'credentials.json'), 'sensitive fixture');
+  await writeFile(join(dir, 'references', 'test.pem'), 'sensitive fixture');
+  await symlink(f.workspace, join(dir, 'references', 'other-project'), 'junction');
+  await writeFile(join(f.workspace, 'notes.txt'), 'outside the skill');
+  await writeFile(join(dir, 'private.txt'), 'unrelated');
+  id = (await f.service.marketSkills()).find(skill => skill.external).id;
+  const run = async text => {
+    const result = await f.service.runProjectWorker({ id: randomUUID(), text, conversationId: 'session-main',
+      cwd: f.workspace, resolveModel: () => selectedModel });
+    assert.equal(result.text, '已核对', JSON.stringify(result));
+  };
+  await f.service.setMarketSkill(true, id);
+  await run('启用后使用');
+  assert.ok(previousPath);
+  await assert.rejects(readFile(join(previousPath, 'SKILL.md')), { code: 'ENOENT' });
+  await f.restart();
+  await run('普通下一轮');
+  await f.service.setMarketSkill(false, id);
+  await run('已停用');
+  assert.deepEqual(calls, [[], [], []]);
+});
+
+test('external skill grants pin the reviewed version across junction and metadata changes', async t => {
+  const f = await workerFixture(t);
+  const root = dirname(f.dataRoot);
+  const entry = join(root, 'shared', 'latest');
+  const first = join(root, 'v1');
+  const second = join(root, 'v2');
+  await mkdir(dirname(entry));
+  for (const dir of [first, second]) {
+    await mkdir(join(dir, 'agents'), { recursive: true });
+    await writeFile(join(dir, 'SKILL.md'), '---\nname: sketch\ndescription: Drawing\n---\nSketch');
+  }
+  await symlink(first, entry, 'junction');
+  const row = async () => (await f.service.marketSkills()).find(skill => skill.external);
+  const { id, external } = await row();
+  assert.match(external.revision, /^[a-f0-9]{64}$/u);
+  const enable = (revision, status) => f.request('/skill-market?id=' + id, 'PUT', { enabled: true, revision })
+    .then(response => responseJson(response, status));
+  await enable(external.revision);
+  await unlink(entry);
+  await symlink(second, entry, 'junction');
+  assert.equal((await row()).id, id);
+  assert.equal((await row()).external.changed, true);
+  assert.equal((await row()).enabled, false);
+  assert.deepEqual(await f.service.findWorkerSkills('sketch'), []);
+  await enable(external.revision, 409);
+  await enable((await row()).external.revision);
+  await writeFile(join(second, 'agents', 'openai.yaml'), 'dependencies: {tools: [{type: mcp, value: sketch}]}');
+  assert.equal((await row()).external.changed, true);
+  assert.equal((await row()).enabled, false);
+  assert.deepEqual(await f.service.findWorkerSkills('sketch'), []);
+  await enable((await row()).external.revision);
+  assert.deepEqual((await f.service.findWorkerSkills('sketch')).map(skill => skill.id), [id]);
 });
 
 test('the system skills tab is read-only and independent of personal skills, including namesakes', async t => {
@@ -2972,6 +3411,84 @@ test('Worker can request a fresh Playwright approval after a failed check',
     assert.equal((await run).status, 'completed');
     assert.deepEqual(outcomes, ['failed', 'completed', 'skipped']);
   });
+
+test('project command approval shows the exact request and executes only once after consent', { timeout: 10_000 }, async t => {
+  const command = 'local-client inspect --target "project preview"';
+  const justification = 'The sandbox could not connect to the local client.';
+  const executed = [];
+  const fixture = await workerFixture(t, async ({ prompt, cwd, onEvent, promptId, signal, requestCommandAccess }) => {
+    await onEvent({ type: 'started', sessionId: sdkSession });
+    await onEvent({ type: 'chat-input', id: promptId });
+    assert.equal(typeof requestCommandAccess, 'function');
+    const ask = () => requestCommandAccess({ command, cwd, justification, signal }, async approvedSignal => {
+      approvedSignal.throwIfAborted();
+      executed.push(prompt);
+      return { content: [] };
+    });
+    if (prompt === 'allow') await ask();
+    else await assert.rejects(ask(), /未获单次授权/u);
+    signal.throwIfAborted();
+    await assert.rejects(ask(), /已申请过/u);
+    return { sessionId: sdkSession, text: 'Done' };
+  }, { workerOnly: true, workspaceTools: {} });
+  const { service, workspace } = fixture;
+  const scope = { conversationId: 'session-main', cwd: workspace };
+  const current = async () => (await service.snapshot(scope.conversationId, workspace)).workerApprovals?.[projectWorkerId]?.[0];
+  for (const text of ['deny', 'allow', 'downgrade']) {
+    const task = service.runProjectWorker({ ...scope, text, id: randomUUID(), fromProjectComposer: true, resolveModel: () => selectedModel });
+    let card;
+    while (!(card = await current())) {
+      await Promise.race([delay(10, undefined, { signal: t.signal }), task.then(result => assert.fail(result.error || 'Expected approval'))]);
+    }
+    assert.equal(card.tool, 'WorkspaceCommand');
+    assert.equal(card.command, command);
+    assert.equal(card.path, workspace);
+    assert.equal(card.justification, justification);
+    assert.deepEqual(executed, text === 'downgrade' ? ['allow'] : []);
+    const decision = { ...scope, id: card.id, decision: text === 'deny' ? 'deny' : 'allow' };
+    if (text === 'downgrade') await service.saveSessionWorker(scope.conversationId, projectWorkerId, workspace, { access: 'read-only' }, true);
+    else await service.decideFileApproval(decision);
+    await assert.rejects(service.decideFileApproval(decision), { status: 409 });
+    const result = await task;
+    assert.equal(result.status, text === 'downgrade' ? 'failed' : 'completed', result.error);
+    assert.deepEqual(executed, text === 'deny' ? [] : ['allow']);
+    assert.equal(await current(), undefined);
+  }
+});
+
+test('project command approval is unavailable outside ordinary workspace-write turns', async t => {
+  const runs = [];
+  const { service, workspace, request } = await workerFixture(t, async input => {
+    runs.push(input);
+    await input.onEvent({ type: 'started', sessionId: sdkSession });
+    return { sessionId: sdkSession, text: 'Done' };
+  }, { workerOnly: true, workspaceTools: {} });
+  const scope = { conversationId: 'session-main', cwd: workspace };
+  async function send(text) {
+    const result = await service.runProjectWorker({ ...scope, text, id: randomUUID(), fromProjectComposer: true, resolveModel: () => selectedModel });
+    assert.equal(result.status, 'completed', result.error);
+    const input = runs.pop();
+    assert.equal(input.requestCommandAccess, undefined, text);
+    return input;
+  }
+  for (const access of ['read-only', 'full-access']) {
+    await service.saveSessionWorker(scope.conversationId, projectWorkerId, workspace, { access }, true);
+    assert.equal((await send(access)).access, access);
+  }
+  const id = randomUUID();
+  await service.createWorkerSession({ ...scope, workerId: projectWorkerId, id, accessLimit: 'workspace-write',
+    text: 'Automatically delegated worktree task', resolveModel: () => selectedModel });
+  await workerStatus(request, sessionPath(scope.conversationId, projectWorkerId) + '/' + id, 'completed');
+  const assigned = runs.pop();
+  assert.equal(assigned.access, 'workspace-write');
+  assert.equal(assigned.requestCommandAccess, undefined, 'parallel work keeps its own ceiling');
+  await service.saveSessionWorker(scope.conversationId, projectWorkerId, workspace, { access: 'workspace-write' }, true);
+  assert.equal(typeof (await send('/init-project')).proposeProjectInstructions, 'function');
+  assert.equal((await send('/compact')).manualCompact, true);
+  assert.equal((await send('请独立审查这份交付文档')).independentReview, true);
+  await service.changeProjectPlan({ ...scope, action: 'enter' });
+  assert.equal((await send('Review the plan')).reviewPlan, true);
+});
 
 test('worker command approval is one-shot and revocation cancels an active command', { timeout: 10_000 }, async t => {
   const executing = Promise.withResolvers();
@@ -4109,7 +4626,7 @@ test('Marina delegates once and commits project access only with an admitted mes
     return { text: '已处理', sessionId: randomUUID() };
   }, { workerOnly: true });
   const { service, workspace: cwd } = fixture;
-  const access = async () => (await service.snapshot('session-unused', cwd)).projectWorker.access;
+  const access = async () => (await service.snapshot('session-main', cwd)).projectWorker.access;
   const input = { id: randomUUID(), workspaceId: 'work', conversationId: 'session-main', cwd, access: 'full-access', text: '  核对首页  ' };
   await assert.rejects(service.delegateProjectMessage(input), /模型/u);
   assert.equal(await access(), 'workspace-write');
@@ -4117,6 +4634,8 @@ test('Marina delegates once and commits project access only with an admitted mes
   const replies = await Promise.all([submit(), submit()]);
   assert.deepEqual(replies.map(item => item.duplicate), [false, true]);
   assert.equal(await access(), 'full-access');
+  assert.equal((await service.snapshot('session-unused', cwd)).projectWorker.access, 'workspace-write');
+  assert.equal(await newProjectChat(fixture, 'work'), 'workspace-write');
   for (let i = 0; i < 100 && !prompts.length; i++) await delay(10);
   assert.deepEqual(prompts, [input.text]);
   await assert.rejects(service.delegateProjectMessage({ ...input, id: randomUUID(), model: selectedModel, workspaceId: 'other' }), /项目范围/u);

@@ -1,5 +1,23 @@
 # 更新记录
 
+## 0.3.2 for Windows x64
+
+- **Get the result while you work in another app.** When a project conversation or temporary chat finishes successfully in the background, Windows shows the title and up to two lines of the final reply. Click the notification to return to that conversation. The taskbar badge counts conversations with unseen results.
+- **Use skills you already have.** Open **Skills → Installed → External skills** to review skills in `~/.agents/skills`. Enable the ones you trust. WorkPai reads them in place and shows their names as soon as you send a message. Unlinking a skill keeps the source files.
+- **Choose a default for new conversations.** Your last manual permission choice carries over to new project conversations and temporary chats, even after a restart. Existing conversations retain their own settings. With **Workspace write**, you can review a command, its working directory and the reason before allowing it to run once outside the sandbox.
+- **Follow tool calls and review past work.** Fixed spurious `Interrupted: ABORTED` messages, inaccurate elapsed times and missing terminal commands. Restored chat avatars. Windows source builds now retry brief file locks and use the WorkPai icon for the taskbar and notifications.
+
+After upgrading, check the new conversation default. It may be **Full access**. If you return to 0.3.1 or earlier, check each project’s permissions before sending tasks. Windows Notification Center may retain conversation titles and reply previews.
+
+### 简体中文
+
+- **切到其他应用也能看到结果。** 项目会话或临时聊天在后台成功完成时，Windows 通知显示会话标题和最终回复的前两条非空行。点击通知回到原会话，任务栏角标显示还有几个会话的结果待查看。
+- **直接使用本机已有的技能。** 打开「技能 → 已安装 → 外部技能」，核对 `~/.agents/skills` 中的技能，按需启用。WorkPai 直接读取原文件，消息发出时立即显示技能原名。解除引用会保留源文件。
+- **为新会话选择默认权限。** 手动选择的权限会用于所有项目的新会话和新建临时聊天，重启后仍生效。已有会话保留各自的权限。在「工作区内修改」下，可以先核对命令、工作目录和理由，再允许该命令在沙箱外执行一次。
+- **更准确地查看工具调用和历史记录。** 修复工具执行期间误报 `Interrupted: ABORTED`、历史用时不准和终端命令缺失的问题，恢复会话头像。Windows 源码启动遇到短暂文件占用会重试，任务栏和通知中心也会显示海獭图标。
+
+升级后请核对新会话的默认权限，它可能是「完全访问」。若切回 0.3.1 或更早版本，请先逐项目检查权限，再发送任务。Windows 通知中心可能保留会话标题和回复预览。
+
 ## 0.3.1 for Windows x64
 
 - **See what the Worker already knows.** Open **Skills → System** to read all eight built-in skills. Project conversations and temporary chats load their instructions automatically. Each tool still follows the session permissions.

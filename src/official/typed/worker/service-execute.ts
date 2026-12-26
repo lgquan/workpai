@@ -23,6 +23,7 @@ import type { ExecutionTask, Knowledge, KnowledgeChange, KnowledgeScope, Project
 import { boundedText, executionMessage } from './service-values.js';
 import { hasInstallCommand, marketInstallTargets, marketNames, maxSkillSearchFieldLength, requestedSkillActions, skillAuthorId } from './skill-authoring.js';
 import { skillFile } from './skill-files.js';
+import { isExternalSkillId, projectSkillReferences } from './external-skills.js';
 import { skillTurnReceipts } from './skill-receipts.js';
 import { isOfficeSkill, isSystemNativeSkill, windowsDiagnosisSkill } from './system-skills.js';
 import { requestsIndependentReview, requestsTaskSettings, taskSettingsContext } from './task-assistants.js';
@@ -53,7 +54,7 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
     localServices, workspaceTools, beginFileChanges, officeKit, presentFiles, officePython, openConnectors,
     openProjectLedger, lookupMemory, profilePrompt, projectKnowledgeGuidance, knowledge, knowledgeAdministratorId,
     projectKnowledgeIds, prepareKnowledgeOperation, managePersonalKnowledge, readPersonalKnowledge,
-    skillEnabled, findWorkerSkills,
+    skillEnabled, findWorkerSkills, resolveExternalSkill,
     listSkills, skillDetails, manageSkills, listProjectSkills, readProjectSkill, slashSkillNames,
     windowsDiagnosisApproval, prepareWindowsDiagnosis, runWindowsDiagnosis,
     initializeProjectInstructions, prepareProjectInstructions, temporaryWorkerPrompt, analysisScope,
@@ -175,8 +176,7 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
         throw error;
       }
     }
-    const skillReferences = projectChat && runtime.fromProjectComposer
-      ? /(^|\s)@技能:([a-z0-9][a-z0-9_-]{0,63})(?=\s|$)/gu : undefined;
+    const skillReferences = projectChat && runtime.fromProjectComposer ? projectSkillReferences() : undefined;
     const requestedSkills = skillReferences
       ? [...new Set(Array.from(runtime.prompt.matchAll(skillReferences), match => match[2]))] : [];
     const skillRequest = projectChat ? (skillReferences ? runtime.prompt.replace(skillReferences, '$1') : runtime.prompt)
@@ -478,15 +478,17 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
       const rememberedSkills = (draft = getState()) => Object.hasOwn(draft.projectSkills ?? {}, task.conversationId)
         ? draft.projectSkills?.[task.conversationId] ?? [] : [];
       const availableSkills = projectChat && !manualCompact ? (await Promise.all(rememberedSkills().map(async id =>
-        skillEnabled(id) && await skillFile(configDir, id) ? id : undefined))).filter(id => id !== undefined) : [];
+        !isExternalSkillId(id) && skillEnabled(id) && await skillFile(configDir, id) ? id : undefined))).filter(id => id !== undefined) : [];
       const mountProjectSkill: ProjectSkills['mount'] = async (id, prepare) => {
         signal.throwIfAborted();
-        if (!id || !skillEnabled(id) || !await skillFile(configDir, id)) throw new WorkerError('该技能未启用或尚未安装。', 404);
+        if (!id || !skillEnabled(id) || (!isExternalSkillId(id) && !await skillFile(configDir, id))) {
+          throw new WorkerError('该技能未启用或尚未安装。', 404);
+        }
         const mounted = await prepare(id);
         requireUnarchived(task.conversationId);
         signal.throwIfAborted();
         if (!skillEnabled(id)) throw new WorkerError('该技能已停用。', 409);
-        if (rememberedSkills().includes(id)) return mounted;
+        if (isExternalSkillId(id) || rememberedSkills().includes(id)) return mounted;
         await transaction(async draft => {
           requireOpen();
           requireUnarchived(task.conversationId);
@@ -503,7 +505,7 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
         ? await openProjectLedger?.(task.conversationId, signal) : undefined;
       const writeLedger = !restrictedTurn && ledger?.write && ledger.write.bind(ledger);
       const invokeWorker = (sessionId: string | undefined, prompt: string, images: WorkerImage[]) => run({
-        reviewPlan, independentReview,
+        reviewPlan, independentReview, resolveExternalSkill,
         connectors: projectChat && !restrictedTurn && !analysisOnly && !projectPlanning && !manualCompact && !initializeInstructions
           ? openConnectors?.(registeredWorkspace(workspace)?.id, task.conversationId, signal, route.acceptsImages === true) : undefined,
         ...(ledger && { projectLedger: { read: ledger.read,
@@ -750,7 +752,8 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
         ...(access === 'read-only' && !restrictedTurn && !initializeInstructions && !analysisOnly && !task.projectExecutionId && !task.projectPlanning && !manualCompact && {
           requestFileApproval: request => requestFileApproval(task, runtime, interactionLifetime.signal, request),
         }),
-        ...(workspaceTools && !restrictedTurn && access === 'workspace-write' && !manualCompact && !initializeInstructions && commandApprovalPolicy(getState(), currentTask) && {
+        ...(workspaceTools && !restrictedTurn && access === 'workspace-write' && !manualCompact && !initializeInstructions
+          && (!projectChat || runtime.fromProjectComposer) && commandApprovalPolicy(getState(), currentTask) && {
           requestCommandAccess: (input, execute) => requestCommandApproval(task, runtime, interactionLifetime.signal, input, execute),
         }),
         replyGuidance: runtime.replyGuidance, images, files, beginFileChanges: restrictedTurn ? undefined : beginFileChanges,

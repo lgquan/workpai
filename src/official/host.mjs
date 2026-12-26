@@ -1,5 +1,6 @@
 import { runProfile } from '@deepseek-ai/dsh/profile-boot';
 import { handleVoiceSettings, prepareBailianTranscription, webMessageRequestAllowed } from 'voice';
+import { parseSpeechTags } from 'voice/call-text';
 import * as workspaceMemoryPlugin from '../../plugins/memory/cordis.mjs';
 import * as projectTasksPlugin from '../../plugins/project-tasks/cordis.mjs';
 import { createArchiveDeletion } from '../../plugins/session-archive/delete.mjs';
@@ -49,7 +50,7 @@ import { bindHost } from './generated/host.js';
 // checkout can typecheck and build the host before compiling the plugins.
 export const createHost = bindHost({
   runProfile,
-  handleVoiceSettings, prepareBailianTranscription, webMessageRequestAllowed,
+  handleVoiceSettings, prepareBailianTranscription, webMessageRequestAllowed, parseSpeechTags,
   workspaceMemoryPlugin,
   projectTasksPlugin,
   createArchiveDeletion,

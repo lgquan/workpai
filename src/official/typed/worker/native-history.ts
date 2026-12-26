@@ -227,6 +227,7 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
   const replyTurns = new Map<string, Reply & { turn: number }>();
   let turn = initialTurn;
   let current: Turn | undefined;
+  let previousTurnEnd: number | undefined;
   let attempt: Attempt | undefined;
   let revision = 0;
   let recordedUsage = tokenSample(initialUsage);
@@ -429,8 +430,18 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
     if (files?.length) session.append('deliverables/presented', {
       turn: current.turn, callId: ToolCallId(`workpai:${current.turn}`), files,
     });
+    // Replay appends both events now. Keep the Worker interval separate from
+    // the reply footer clock, which can precede settlement.
+    const reason = turnEnd(current.turnOutcome ?? task);
+    // An independently queued prompt can predate the preceding reply.
+    const startedAt = Math.max(Date.parse(current.at), previousTurnEnd ?? -Infinity);
+    const settledAt = Date.parse(metric?.settledAt ?? '');
+    const finishedAt = settledAt >= startedAt ? settledAt : current.replyTime;
+    const workPaiTiming = finishedAt !== undefined && finishedAt >= startedAt ? { startedAt, finishedAt } : null;
+    previousTurnEnd = workPaiTiming?.finishedAt;
     session.append('turn/end', {
-      turn: current.turn, reason: turnEnd(current.turnOutcome ?? task),
+      turn: current.turn, reason,
+      ...(reason.kind === 'completed' && { workPaiTiming }),
       ...(Number.isFinite(current.replyTime) && { workPaiReplyTime: current.replyTime }),
     });
     current = undefined;
@@ -462,7 +473,8 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
     seen.add(row.id);
     // Resume owns a step and its usage, but has no user message or bubble.
     if (row.type === 'resume') return;
-    const event = session.append('user/message', userMessage(row), appendSurface);
+    // Queue edits use the original references. Only the sent message and its copy action use display names.
+    const event = session.append('user/message', userMessage(row.displayText ? { ...row, text: row.displayText } : row), appendSurface);
     const anchor = { turn: current.turn, seq: event.seq, messageId: event.data.id };
     inputTurns.set(row.id, anchor);
     if (row.taskId) taskTurns.set(row.taskId, anchor);
@@ -562,9 +574,9 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
   }
 
   function updateTool(row: Tool, live: boolean, parent?: Parent) {
-    // AskUserQuestion has no live activity hook. The transcript marks a call
-    // without its result as interrupted even while Claude is still waiting.
-    if (live && row.tool === 'AskUserQuestion' && row.state === 'interrupted' && !row.finishedAt) {
+    // The SDK can log a call before its activity hook runs. An unmatched call
+    // is only a provisional interruption until the tool or turn actually ends.
+    if (live && row.state === 'interrupted' && !row.finishedAt) {
       row = { ...row, state: 'running' };
     }
     let tool = pendingTools.get(row.id);

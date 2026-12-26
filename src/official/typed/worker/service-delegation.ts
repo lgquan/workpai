@@ -56,7 +56,7 @@ export interface DelegationRequest {
   skillTarget?: string;
 }
 
-type SkillSettings = Pick<ServiceSkillState, 'anySearchEnabled' | 'disabledSkills'>;
+type SkillSettings = Pick<ServiceSkillState, 'anySearchEnabled' | 'disabledSkills' | 'externalSkills'>;
 export interface WorkerDelegationDependencies extends Pick<ServiceSkills, 'skillEnabled' | 'findWorkerSkills'> {
   defaultProjectPermission(): WorkerAccess;
   projectWorker: Pick<Worker, 'access'>;
@@ -272,10 +272,10 @@ export function createWorkerDelegation({
         fileAttachments?.some(current => current.attachmentId === file.attachmentId && current.name === file.name));
   }
 
-  function projectAccess(draft: Pick<ServiceState, 'projectPermissions'>, workspace?: Workspace) {
+  function projectAccess(draft: Pick<ServiceState, 'conversationPermissions'>, conversationId: string, workspace?: Workspace) {
     if (!workspace) return 'read-only';
     const fallback = defaultProjectPermission() === 'read-only' ? 'read-only' : 'workspace-write';
-    return limitWorkerAccess(draft.projectPermissions[workspace.id] ?? fallback, projectWorker.access);
+    return limitWorkerAccess(draft.conversationPermissions[conversationId] ?? fallback, projectWorker.access);
   }
 
   function matchingWorkers(draft: ServiceState & SkillSettings, conversationId: string, workspace: string, access?: WorkerAccess,
@@ -323,7 +323,7 @@ export function createWorkerDelegation({
   function workerAccess(draft: ServiceState, task: Task, worker: Worker, conversationId = task.conversationId, legacy = false) {
     const ceiling = legacy ? task.initialAccess : task.workerInitialAccess ?? task.initialAccess ?? task.config.access;
     if (worker.id === projectWorkerId) {
-      return limitWorkerAccess(projectAccess(draft, registeredWorkspace(task.workspace)), task.delegatedAccess, ceiling);
+      return limitWorkerAccess(projectAccess(draft, task.conversationId, registeredWorkspace(task.workspace)), task.delegatedAccess, ceiling);
     }
     const origin = sessionWorker(worker, workerOverride(draft, task.conversationId, worker.id));
     const current = sessionWorker(worker, workerOverride(draft, conversationId, worker.id));

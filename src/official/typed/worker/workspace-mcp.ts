@@ -139,7 +139,8 @@ export function createWorkspaceServer({
       `Run a foreground ${terminalName === 'pwsh' ? 'PowerShell' : 'Bash'} command in the DSH workspace-write sandbox. `
         + 'Use it to run project tests, builds and Git commands. Use apply_patch to delete individual files. '
         + 'Use a workspace-relative workdir for subdirectories. ' + (requestCommandAccess
-          ? 'If strictly necessary after a sandbox denial, provide justification to show the user this exact command for one-time unrestricted approval.'
+          ? 'Run in the sandbox first. If a necessary command appears blocked by isolation, including a local client connection or temporary directory access, '
+            + 'resubmit that exact command with justification to request one-time execution outside the sandbox. Do not retry after refusal or cancellation.'
           : 'If the sandbox denies an operation, report the blocked command and the missing permission.'),
       (requestCommandAccess ? commandApprovalInput : commandInput).shape,
       handle<CommandInput>((args, operation) => tools.runCommand({ ...args, ...operation }),

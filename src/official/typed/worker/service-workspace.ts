@@ -1,7 +1,7 @@
 import { realpath, stat } from 'node:fs/promises';
 import { basename, isAbsolute, relative } from 'node:path';
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
-import type { WorkerAccess } from './access.js';
+import type { ProjectPermissions } from './access.js';
 import type { WorkerImage } from './claude-inputs.js';
 import { WorkerError } from './errors.js';
 import type { createWorkerModels, ResolvedWorkerModel, WorkerModelBinding } from './models.js';
@@ -13,13 +13,13 @@ const legacyCredentialRef = 'DSH_EXPERT_ANTHROPIC_API_KEY';
 
 type LegacyRoute = { protocol: 'anthropic-messages'; apiKey: string; acceptsImages?: undefined };
 type BrowserTarget = { lease: string; origin: string };
-type Project = { id: string; path: string; title: string };
+type Project = { id: string; path: string; title: string; sessionIds?: readonly string[] };
 type WorkspaceRegistry = { list(): readonly Project[]; get(id: string): { id: string } | undefined };
 type KnowledgeGrants = { projectKnowledge?: Record<string, string[]> };
 type Conversation = { conversationId: string };
 type LegacyTask = WorkerSessionRecord & Conversation;
-type State = KnowledgeGrants & {
-  tasks: { select(): LegacyTask[] };
+type State = KnowledgeGrants & ProjectPermissions & {
+  tasks: { select(scope?: { conversationId: string }): LegacyTask[] };
   workers: { id: string }[];
   members: Conversation[];
   reports: Conversation[];
@@ -29,7 +29,6 @@ type State = KnowledgeGrants & {
   projectDrafts?: Conversation[];
   projectSkills?: Record<string, string[]>;
   projectPlans?: Record<string, { id: string; workspace: string }>;
-  projectPermissions: Record<string, WorkerAccess>;
 };
 type Draft = State & { tasks: { remove(id: string): void } };
 
@@ -215,10 +214,20 @@ export function createWorkerWorkspace(deps: WorkerWorkspaceDependencies) {
         return { projectIds: selected };
       });
     },
+    initializeProjectPermission(conversationId: string, reuseBlank = false) {
+      return transaction(draft => {
+        // Explicit New may reuse a blank ID. A retry or a restored conversation
+        // must never replace the permission on a conversation with messages.
+        if (Object.hasOwn(draft.conversationPermissions, conversationId)
+            && (!reuseBlank || draft.tasks.select({ conversationId }).length)) return;
+        draft.conversationPermissions[conversationId] = draft.lastProjectPermission;
+      });
+    },
     pruneProjectPermissions() {
       return transaction(draft => {
-        for (const id of Object.keys(draft.projectPermissions)) {
-          if (!workspaceRegistry.get(id)) delete draft.projectPermissions[id];
+        const registered = new Set(workspaceRegistry.list().flatMap(workspace => workspace.sessionIds ?? []));
+        for (const id of Object.keys(draft.conversationPermissions)) {
+          if (!registered.has(id)) delete draft.conversationPermissions[id];
         }
       }, stopRevokedAccess);
     },

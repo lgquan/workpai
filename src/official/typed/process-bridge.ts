@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { watchHost, type MonitorOptions } from './host-health.js';
-import { toDesktop, type CredentialCrypto, type DesktopMessage, type HostMessage, type Frame, type SystemPaths } from './host-protocol.js';
+import { toDesktop, type CredentialCrypto, type DesktopMessage, type DesktopNotifications, type HostMessage, type Frame, type SystemPaths } from './host-protocol.js';
 
 type CheckBrowser = (request: unknown, signal: AbortSignal, confirm: (details: unknown) => Promise<boolean>) => unknown;
 type IdleWatch = (power: MonitorOptions['powerMonitor'], report: (id: string, idle: boolean) => void) => {
@@ -31,7 +31,7 @@ export type DesktopStream = ReturnType<HostProcess['openStream']>;
 export function startHostProcess(
   createDesktopIdleWatch: IdleWatch, dataRoot: string, credentialCrypto: CredentialCrypto,
   execPath = process.env.WORKPAI_NODE_PATH || 'node', checkBrowser?: CheckBrowser,
-  notifyProject?: (text: string) => void, systemPaths?: SystemPaths, health?: MonitorOptions,
+  notices?: Partial<DesktopNotifications>, systemPaths?: SystemPaths, health?: MonitorOptions,
 ) {
   const child = fork(fileURLToPath(new URL('../host-process.mjs', import.meta.url)), [dataRoot, JSON.stringify(systemPaths ?? {})], {
     execPath,
@@ -42,12 +42,12 @@ export function startHostProcess(
     stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
     windowsHide: true,
   });
-  return connectHostProcess(child, createDesktopIdleWatch, credentialCrypto, checkBrowser, notifyProject, health);
+  return connectHostProcess(child, createDesktopIdleWatch, credentialCrypto, checkBrowser, notices, health);
 }
 
 export function connectHostProcess(
   child: import('node:child_process').ChildProcess, createDesktopIdleWatch: IdleWatch, credentialCrypto: CredentialCrypto,
-  checkBrowser?: CheckBrowser, notifyProject?: (text: string) => void, health?: MonitorOptions,
+  checkBrowser?: CheckBrowser, notices?: Partial<DesktopNotifications>, health?: MonitorOptions,
 ) {
   const operations = new Map<string, Operation>();
   const browserChecks = new Map<string, PendingCheck>();
@@ -84,7 +84,11 @@ export function connectHostProcess(
       return;
     }
     if (message.type === 'project-followup') {
-      notifyProject?.(message.text);
+      notices?.notifyProject?.(message.text);
+      return;
+    }
+    if (message.type === 'worker-completed') {
+      if (!closing && !failure) notices?.notifyCompletion?.(message.notice);
       return;
     }
     if (message.type === 'crypto-request') {

@@ -155,10 +155,14 @@ export function createProjectActivity<View extends ProjectActivityView>({
       const first = entries.find(isPrompt);
       let fallback: TitleEvent | undefined;
       let prompt: string | undefined;
-      if (first && !session.snapshotEvents().some(event => event.type === 'session/title')) {
-        const initial = initialConversationTitle(first);
+      const titles = session.snapshotEvents().filter(event => event.type === 'session/title');
+      // Only repair a single old automatic excerpt. Any later event, even a rename to the same text, wins.
+      const repair = first?.displayText && titles.length === 1 && titles[0].data.title.includes('@技能:ext_')
+        && titles[0].data.title === initialConversationTitle(first).title;
+      if (first && (!titles.length || repair)) {
+        const initial = initialConversationTitle(first.displayText ? { ...first, text: first.displayText } : first);
         fallback = appendConversationTitle(session, initial.title);
-        if (view.awaitingFirstPrompt) prompt = initial.prompt;
+        if (!titles.length && view.awaitingFirstPrompt) prompt = initial.prompt;
       }
       if (!await ctx.sessions.flush(session)) throw new Error('项目会话标题尚未保存。');
       if (isArchived() || view.disposed) return;

@@ -45,6 +45,8 @@ export function runHostProcess(createHost: (options: HostOptions) => Promise<Hos
     dataRoot: process.argv[2],
     systemPaths: systemPaths(process.argv[3]),
     notifyProject: text => send({ type: 'project-followup', text }),
+    notifyCompletion: ({ conversationId, title, preview }) =>
+      send({ type: 'worker-completed', notice: { conversationId, title, preview } }),
     watchIdle: (id, enabled) => reply({ id, type: 'desktop-idle-watch', enabled }),
     checkBrowser,
     controlBrowser: (control, signal, requestApproval) => checkBrowser({ control }, signal, requestApproval),

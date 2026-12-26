@@ -17,6 +17,7 @@ export interface CatalogProps<T> {
   error?: ReactNode;
   onRetry?(): void;
   headerAction?: ReactNode;
+  footer?: ReactNode;
 }
 interface SwitchProps {
   item: { name: string; enabled: boolean };
@@ -26,10 +27,12 @@ interface SwitchProps {
 export interface CardProps extends SwitchProps {
   view: string;
   mark: ReactNode;
-  subtitle?: string;
+  subtitle?: ReactNode;
   description?: string;
   status?: string;
   available: boolean;
+  toggleDisabled?: boolean;
+  removeLabel?: string;
   pending?: boolean;
   pendingLabel?: string;
   marketStatus?: string;
@@ -62,7 +65,7 @@ window.__ModuleLoader__.load({
     }
 
     function Catalog<T>({ id, label, description, view, market, installed, system, categories, categoryOf, searchFields,
-      renderCard, ready, error, onRetry, headerAction }: CatalogProps<T>) {
+      renderCard, ready, error, onRetry, headerAction, footer }: CatalogProps<T>) {
       const { tab, category, search, selectTab, setCategory, setSearch } = view;
       const tabs = [
         { id: 'market', label: uiText('市场', 'Marketplace'), count: market.length },
@@ -119,10 +122,12 @@ window.__ModuleLoader__.load({
               : term ? uiText('没有匹配的{0}。', 'No matches found.', label)
               : activeCategory !== allCategory.id ? uiText('此分类暂无{0}。', 'This category is empty.', label)
                 : tab === 'installed' ? uiText('暂无已安装的{0}。', 'Nothing installed yet.', label)
-                  : uiText('市场暂无{0}。', 'Nothing available in the marketplace yet.', label))));
+                  : uiText('市场暂无{0}。', 'Nothing available in the marketplace yet.', label)), footer));
     }
 
-    function CatalogMenu({ name, canTry, disabled, onSelect }: { name: string; canTry: boolean; disabled?: boolean; onSelect(id: string): void }) {
+    function CatalogMenu({ name, canTry, disabled, removeLabel, onSelect }: {
+      name: string; canTry: boolean; disabled?: boolean; removeLabel?: string; onSelect(id: string): void;
+    }) {
       const [open, setOpen] = useState(false);
       useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
       return h(Menu, {
@@ -130,7 +135,7 @@ window.__ModuleLoader__.load({
         onClose: () => setOpen(false), onSelect: action => { setOpen(false); onSelect(action); },
         items: [
           { id: 'try', label: uiText('试用', 'Try'), icon: h(IconNewChatOutlineRegular, { size: 16 }), disabled: !canTry },
-          { id: 'delete', label: uiText('删除', 'Delete'), icon: h(IconTrashOutlineRegular, { size: 16 }), danger: true },
+          { id: 'delete', label: removeLabel ?? uiText('删除', 'Delete'), icon: h(IconTrashOutlineRegular, { size: 16 }), danger: true },
         ],
         anchor: h('button', { type: 'button', className: 'workpai-connector-more', title: uiText('更多操作', 'More actions'),
           'aria-label': name + uiText(' 更多操作', ' actions'), 'aria-haspopup': 'menu', 'aria-expanded': open,
@@ -144,7 +149,7 @@ window.__ModuleLoader__.load({
     }
 
     function CatalogCard({ item, view, mark, subtitle, description, status, available, pending, pendingLabel = status, disabled, marketStatus, marketWarning, marketAction,
-      onOpen, onMarketAction, onToggle, onMenu }: CardProps) {
+      onOpen, onMarketAction, onToggle, onMenu, toggleDisabled, removeLabel }: CardProps) {
       return h('article', { className: 'workpai-connector-card', 'data-view': view },
         h('button', { type: 'button', className: 'workpai-connector-main', onClick: onOpen },
           mark,
@@ -155,8 +160,8 @@ window.__ModuleLoader__.load({
             description && h('small', { title: description }, description))),
         view !== 'system' && h('span', { className: 'workpai-connector-card-action' },
           view === 'installed' ? [
-            h(CatalogMenu, { key: 'menu', name: item.name, canTry: available, disabled: disabled || pending, onSelect: onMenu }),
-            h(CatalogSwitch, { key: 'switch', item, disabled: disabled || pending, onToggle }),
+            h(CatalogMenu, { key: 'menu', name: item.name, canTry: available, disabled: disabled || pending, removeLabel, onSelect: onMenu }),
+            h(CatalogSwitch, { key: 'switch', item, disabled: disabled || pending || toggleDisabled, onToggle }),
           ] : pending ? h('span', { className: 'workpai-connector-connected', role: 'status', 'aria-label': pendingLabel }, '…')
             : marketStatus ? h('span', { className: 'workpai-connector-connected', 'data-warning': marketWarning || undefined,
               title: marketStatus, role: 'img', 'aria-label': marketStatus },

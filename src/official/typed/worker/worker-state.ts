@@ -384,6 +384,20 @@ export async function openWorkerState(directory: string, readLegacy: (path: stri
 
     return {
       settings: parseRecord(savedSettings),
+      // The old settings had no change timestamps. For the one-time migration use
+      // input times, without loading transcripts or staging tasks in the edit set.
+      latestInputConversation(workerId: string, conversations: ReadonlyMap<string, string>) {
+        const rows = db.prepare(`SELECT t.conversation_id, t.workspace, MAX(julianday(i.value ->> '$.at')) AS activity
+          FROM worker_tasks t, json_each(t.payload, '$.task.chatInputs') i
+          WHERE t.worker_id = ? AND t.payload ->> '$.task.origin' = 'direct'
+            AND i.value ->> '$.state' IS NOT 'cancelled'
+          GROUP BY t.conversation_id, t.workspace HAVING activity IS NOT NULL
+          ORDER BY activity DESC, MAX(t.position) DESC`);
+        for (const row of rows.iterate(workerId)) {
+          const id = row.conversation_id;
+          if (typeof id === 'string' && conversations.has(id) && workspaceKey(conversations.get(id)) === row.workspace) return id;
+        }
+      },
       usageHistory(after: number) {
         const rows = db.prepare(`SELECT position, json_extract(payload, '$.task.turnMetrics') AS metrics
           FROM worker_tasks WHERE position > ? ORDER BY position LIMIT 16`).all(after);

@@ -59,9 +59,18 @@ if (process.isMainFrame) {
       },
     });
     const commands = {
+      ...(process.platform === 'win32' && {
+        conversationView(id: string | null, removed: readonly string[] = []) {
+          // A whole workspace can disappear in one list update.
+          for (let start = 0; start === 0 || start < removed.length; start += 512) {
+            ipcRenderer.send('official:conversation-view', id, removed.slice(start, start + 512));
+          }
+        },
+      }),
       openWorkspaceFolder: (workspaceId: string) => ipcRenderer.invoke('official:open-workspace-folder', workspaceId),
       openKnowledgeFolder: (library: string, kind: string, id: string | null) => ipcRenderer.invoke('official:open-knowledge-folder', library, kind, id),
-      skillFile: (id: string, action: 'open' | 'reveal') => ipcRenderer.invoke('official:skill-file', id, action),
+      skillFile: (id: string, action: 'open' | 'reveal', revision?: string) =>
+        ipcRenderer.invoke('official:skill-file', id, action, revision),
       settings: (action: string, arg?: unknown, value?: unknown) => ipcRenderer.invoke('official:desktop-settings', action, arg, value),
       openVoice: (sessionId: string, source?: VoiceOrigin) => ipcRenderer.invoke('official:voice-open', sessionId, source),
       browserControlResult: (id: string, result: unknown) => ipcRenderer.send('official:browser-control-result', id, result),
@@ -70,6 +79,23 @@ if (process.isMainFrame) {
       const receive = () => listener();
       ipcRenderer.on('official:host-restarted', receive);
       return () => ipcRenderer.removeListener('official:host-restarted', receive);
+    };
+    // The user can click a notification before the workspace list is ready.
+    let openConversation: ((id: string) => void) | undefined;
+    let pendingConversation: string | undefined;
+    ipcRenderer.on('official:open-conversation', (_event, id: unknown) => {
+      if (typeof id !== 'string' || !id) return;
+      if (openConversation) openConversation(id);
+      else pendingConversation = id;
+    });
+    const onOpenConversation = (listener: (id: string) => void) => {
+      openConversation = listener;
+      if (pendingConversation) {
+        const id = pendingConversation;
+        pendingConversation = undefined;
+        listener(id);
+      }
+      return () => { if (openConversation === listener) openConversation = undefined; };
     };
     ipcRenderer.on('official:update-available', () => {
       window.dispatchEvent(new Event('workpai-update-changed'));
@@ -105,7 +131,7 @@ if (process.isMainFrame) {
       };
     };
     Object.assign(desktop, preview, commands, historyBridge, {
-      onHostRestarted, onMarinaVoice, onBrowserControl, onVoiceSession,
+      onHostRestarted, onOpenConversation, onMarinaVoice, onBrowserControl, onVoiceSession,
     }) satisfies RendererBridge;
   }
   contextBridge.exposeInMainWorld('officialDesktop', desktop);

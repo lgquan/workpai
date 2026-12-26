@@ -126,7 +126,7 @@ function interruptTasks(state, { onStartup, archived } = {}) {
 
 export async function createWorkerService({ dataRoot, credentials, workspaceRegistry, models, attachments, beginFileChanges, checkBrowser, controlBrowser, captureTestWindow, workspaceTools, officeKit, presentFiles, openConnectors, listProjectSkills, readProjectSkill, officePython,
   windowDriver = () => import('../window-session.mjs'), windowTasks = false, isStandalone,
-  profilePrompt = () => '',
+  profilePrompt = () => '', externalSkillDirectory,
   knowledge, lookupMemory, openProjectLedger, resolveProjectModel, workerOnly = false,
   defaultProjectPermission = () => 'workspace-write',
   worktrees, dispatchProjectWork, onProjectReply, onReceipt, run = runClaudeWorker, startGateway = startWorkerGateway,
@@ -169,20 +169,34 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     }
     const clearBuiltinOverrides = state.overrides.some(override => builtinWorkerIds.has(override.workerId));
     if (clearBuiltinOverrides) state.overrides = state.overrides.filter(override => !builtinWorkerIds.has(override.workerId));
-    if (workspaceRegistry && !state.projectPermissions) {
-      // Legacy overrides were appended on save, so the last saved permission in each project wins.
-      const projects = new Map();
-      for (const workspace of workspaceRegistry.list()) {
-        for (const id of workspace.sessionIds ?? []) projects.set(id, workspace.id);
+    if (workspaceRegistry && !state.conversationPermissions) {
+      const fallback = defaultProjectPermission() === 'read-only' ? 'read-only' : 'workspace-write';
+      // Before workspace-wide permissions, each conversation had its own override.
+      const legacy = new Map();
+      if (!state.projectPermissions) {
+        state.overrides = state.overrides.filter(({ conversationId, workerId, settings }) => {
+          if (workerId !== projectWorkerId || !Object.hasOwn(settings, 'access')) return true;
+          legacy.set(conversationId, settings.access);
+          delete settings.access;
+          return Object.keys(settings).length > 0;
+        });
       }
-      state.projectPermissions = {};
-      state.overrides = state.overrides.filter(({ conversationId, workerId, settings }) => {
-        if (workerId !== projectWorkerId || !Object.hasOwn(settings, 'access')) return true;
-        const id = projects.get(conversationId);
-        if (id && workerAccessModes.includes(settings.access)) state.projectPermissions[id] = settings.access;
-        delete settings.access;
-        return Object.keys(settings).length > 0;
-      });
+      // Pin the old effective level on every existing chat. Only a saved choice
+      // can seed the new default, so an untouched chat cannot erase a selection.
+      const candidates = new Map();
+      const archived = new Set(workspaceRegistry.archivedSessionIds);
+      state.conversationPermissions = {};
+      for (const workspace of workspaceRegistry.list()) {
+        for (const id of workspace.sessionIds ?? []) {
+          const access = state.projectPermissions?.[workspace.id] ?? legacy.get(id);
+          const selected = workerAccessModes.includes(access);
+          state.conversationPermissions[id] = selected ? access : fallback;
+          if (selected && !archived.has(id)) candidates.set(id, workspace.path);
+        }
+      }
+      const latest = candidates.size && store.latestInputConversation(projectWorkerId, candidates);
+      state.lastProjectPermission = latest ? state.conversationPermissions[latest] : fallback;
+      delete state.projectPermissions;
     }
     if (workspaceRegistry && knowledge && state.projectKnowledge) {
       // Recover an interrupted project removal or an ID reserved before a crash.
@@ -306,7 +320,8 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
   const {
     skillEnabled, skillCatalog, findWorkerSkills, marketSkills, listSkills, skillDetails, manageSkills,
     marketSkillDetails, repairMarketSkill, removeMarketSkill, setMarketSkill,
-  } = createServiceSkills({ configDir, getState: () => state, requireOpen, usableWorkspace, transaction, listClaudeWorkerSkills });
+    externalSources, restoreExternalSkill, resolveExternalSkill, desktopSkillFile,
+  } = createServiceSkills({ configDir, externalSkillDirectory, getState: () => state, requireOpen, usableWorkspace, transaction, listClaudeWorkerSkills });
 
   const { projectAccess, workerAccess, createDelegatedTask } = createWorkerDelegation({
     defaultProjectPermission, projectWorker, registeredWorkspace, builtinWorkerIds, skillEnabled,
@@ -355,7 +370,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     localServices, workspaceTools, beginFileChanges, officeKit, presentFiles, officePython, openConnectors,
     openProjectLedger, lookupMemory, profilePrompt, projectKnowledgeGuidance, knowledge, knowledgeAdministratorId,
     projectKnowledgeIds, prepareKnowledgeOperation, managePersonalKnowledge, readPersonalKnowledge,
-    skillEnabled, findWorkerSkills,
+    skillEnabled, findWorkerSkills, resolveExternalSkill,
     listSkills, skillDetails, manageSkills, listProjectSkills, readProjectSkill, slashSkillNames,
     windowsDiagnosisApproval, prepareWindowsDiagnosis, runWindowsDiagnosis,
     initializeProjectInstructions, prepareProjectInstructions, temporaryWorkerPrompt, analysisScope,
@@ -413,7 +428,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
             || workspace?.path !== task.workspace || !workspace.sessionIds?.includes(task.conversationId)
             || workspaceRegistry.archivedSessionIds?.includes(task.conversationId)
             || cwd !== recovery.directory || !sameModel(model, current.model)
-            || projectAccess(draft, workspace) !== recovery.access
+            || projectAccess(draft, task.conversationId, workspace) !== recovery.access
             || planState(draft, task.conversationId)?.id !== runtime.planModeId
             || draft.tasks.select({ conversationId: task.conversationId, statuses: [...pendingStatuses] })
               .some(row => row.id !== task.id)) return;
@@ -579,7 +594,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
 
   return {
     ...workspaceMethods,
-    marketSkills: () => marketSkills(),
+    marketSkills: () => marketSkills(), externalSources, restoreExternalSkill, desktopSkillFile,
     hasWorkerWorkspace: cwd => Boolean(workspaceForRoster(cwd)),
     findWorkerSkills,
     ...views,

@@ -56,6 +56,7 @@ type Diagnostics = ReturnType<typeof createDiagnostics>;
 type Journals = Parameters<NonNullable<ReturnType<typeof openDailyUsage>>['start']>;
 interface WorkerService extends Close {
   usageHistory: Journals[0]['usageHistory'];
+  desktopSkillFile(id: string, revision?: string): Promise<string | undefined>;
   beginShutdown(): void;
   hasPendingTasks(): boolean;
   projectWorkerRunning(id: string): boolean;
@@ -70,10 +71,11 @@ interface WorkerService extends Close {
   readProjectMemoryHistory: unknown;
   listTasks: unknown;
   projectActivity: unknown;
-  projectRun: unknown;
+  projectRun(directory: string, conversationId: string, runId: string): { status: string; reply?: string } | undefined;
   pendingProjectRuns: unknown;
   projectActivityAt(id: string, cwd: string): number | undefined;
   onWorkerChanged(callback: (sessionId: string, workerId: string, event: unknown) => void): () => void;
+  initializeProjectPermission(id: string, reuseBlank?: boolean): Promise<void>;
   pruneProjectPermissions(): Promise<void>;
   pruneKnowledgeProjects(): Promise<void>;
   recoverFollowUps(): void;
@@ -233,7 +235,7 @@ interface Followups {
   accepts(target: unknown): boolean;
   sendFile: Wechat['sendFileFollowup'];
   send(target: unknown, text: string, key: string, valid: () => boolean,
-    item: {origin: string; conversationId: string; fallbackEvent?: string},
+    item: {origin: string; conversationId: string; runId: string; fallbackEvent?: string},
     options: {signal: AbortSignal; status: string; fallback: string}): Promise<string>;
 }
 interface RouterOptions {
@@ -320,6 +322,7 @@ export interface HostBindings {
     onUnattendedRead(id: string, messageId: string): void; onUnattendedReset(): void; prepareTranscription(): unknown;
   }): Promise<Wechat>;
   prepareBailianTranscription(ctx: DesktopContext): unknown;
+  parseSpeechTags(input: string): { text: string };
   createUnattendedReminders(ctx: DesktopContext, options: {
     workers: WorkerService; projects: Memory; wechat: Wechat; watchIdle: HostOptions['watchIdle'];
   }): Unattended;

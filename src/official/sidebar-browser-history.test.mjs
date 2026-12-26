@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store';
 import { createSidebarBrowserHistory, registerBrowserHistory } from './sidebar-browser-history.mjs';
+import { preload } from './test/desktop-preload.mjs';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'workpai-browser-history-'));
@@ -85,20 +86,6 @@ test('queued visits and removals preserve order, deduplicate URLs and survive re
   assert.deepEqual(await createSidebarBrowserHistory(path).list(), saved);
   assert.deepEqual(await readdir(join(path, '..')), ['history.json']);
 });
-
-async function preload(invoke, { isMainFrame = true, hash = '' } = {}) {
-  const window = { location: { hash } };
-  const contextBridge = { exposeInMainWorld(key, methods) { window[key] = methods; } };
-  const source = await readFile(new URL('./generated/preload.cjs', import.meta.url), 'utf8');
-  runInNewContext(source, {
-    window, exports: {}, process: { isMainFrame }, URLSearchParams,
-    require(name) {
-      assert.equal(name, 'electron');
-      return { contextBridge, ipcRenderer: { invoke, on() {} } };
-    },
-  });
-  return window.officialDesktop;
-}
 
 test('only the main desktop preload exposes the two browser history operations', async () => {
   const calls = [];

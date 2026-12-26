@@ -1,13 +1,18 @@
 // Runs in a fork with the production JSON transport and a deterministic runtime.
 import { runHostProcess } from '../generated/host-process.js';
 
-runHostProcess(async ({ systemPaths, checkBrowser, notifyProject, credentialCrypto }) => {
+runHostProcess(async ({ systemPaths, checkBrowser, notifyProject, notifyCompletion, credentialCrypto }) => {
   let cancelled = 0;
   return {
     boot: () => [{ kind: 'global', name: 'example', value: systemPaths.desktop }],
     async fetch(request) {
       const path = new URL(request.url).pathname;
       if (path === '/empty') return new Response(null, { status: 204 });
+      if (path === '/completed') {
+        notifyCompletion({ conversationId: 'session-chat', title: '核对报价', preview: '已核对。\n数据一致。',
+          prompt: 'private', answer: 'private' });
+        return new Response(null, { status: 204 });
+      }
       if (path === '/crypto') {
         return new Response(await credentialCrypto.decrypt(await credentialCrypto.encrypt('test-value')));
       }

@@ -3,7 +3,11 @@ import type { UiText } from './contracts.js';
 interface Turn {
   status: string;
   start?: { time: number };
-  end?: { data: { reason: { kind: string }; workPaiReplyTime?: number } };
+  end?: { time: number; data: {
+    reason: { kind: string };
+    workPaiReplyTime?: number;
+    workPaiTiming?: { startedAt: number; finishedAt: number } | null;
+  } };
   data: Map<string, { closing?: { finalNode: { messageId: string; seq: number } } }>;
 }
 interface ChatNode {
@@ -27,6 +31,16 @@ interface Step { status: string; finalNode?: { seq: number }; blocks: { kind: st
 // original clocks local to the rendered nodes so live timers still use DSH time.
 export function withWorkerMessageTime(node: ChatNode) {
   const { data } = node;
+  if (node.kind === 'turn-process') {
+    const turn = node.location.turn;
+    const timing = turn?.end?.data.workPaiTiming;
+    if (timing === undefined || turn?.status !== 'closed' || turn.end?.data.reason.kind !== 'completed') return node;
+    // A null timing marks a Worker turn without a reliable interval. DSH omits
+    // the duration when the start is absent, while keeping the completion label.
+    const start = timing ? { ...turn.start, time: timing.startedAt } : undefined;
+    const end = timing ? { ...turn.end, time: timing.finishedAt } : turn.end;
+    return { ...node, location: { ...node.location, turn: { ...turn, start, end } } };
+  }
   if (node.kind === 'turn-tail') {
     const time = node.location.turn?.end?.data.workPaiReplyTime;
     if (!data.closing || !Number.isFinite(time)) return node;

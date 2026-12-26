@@ -2,6 +2,7 @@ import { extname } from 'node:path';
 import { objectRecord } from './gateway-values.js';
 import { WorkerError } from './errors.js';
 import { systemSkills } from './system-skills.js';
+import { isExternalSkillId } from './external-skills.js';
 import { projectWorkerId } from './worker-session.js';
 
 const apiRoot = '/api/worker';
@@ -43,8 +44,10 @@ export interface WorkerRequestService {
   knowledge?: KnowledgeApi;
   pruneKnowledgeProjects?(libraryId: string): unknown;
   marketSkills(): Promise<unknown>;
+  externalSources?(): unknown;
+  restoreExternalSkill?(id: string): Promise<unknown>;
   removeMarketSkill(id?: string): Promise<unknown>;
-  setMarketSkill(enabled: boolean, id?: string): Promise<unknown>;
+  setMarketSkill(enabled: boolean, id?: string, revision?: string): Promise<unknown>;
   marketSkillDetails(id?: string): Promise<unknown>;
   repairMarketSkill(): Promise<unknown>;
   snapshot(conversationId?: string, cwd?: string): Promise<{ projectWorker?: { id: string; access: string } } & JsonObject>;
@@ -205,21 +208,34 @@ export function bindWorkerApi(isDirectProjectChat: ProjectChatPredicate, maxKnow
       if (workers.knowledge && (pathname === apiRoot + '/knowledge' || pathname.startsWith(apiRoot + '/knowledge/'))) {
         return await knowledgeRequest(workers, request, pathname, searchParams, maxKnowledgeText);
       }
+      const skillResponse = (skills: unknown) => reply({ skills, externalSources: workers.externalSources?.() });
+      if (pathname === apiRoot + '/skill-market/sources' && method === 'POST' && workers.restoreExternalSkill) {
+        const input = await readJson(request);
+        const { action, id } = input;
+        if (Object.keys(input).length === 2 && action === 'restore' && typeof id === 'string' && isExternalSkillId(id)) {
+          return skillResponse(await workers.restoreExternalSkill(id));
+        }
+        throw new WorkerError('请选择要恢复引用的外部技能。');
+      }
       if (pathname === apiRoot + '/skill-market') {
         const id = searchParams.get('id') ?? undefined;
-        if (method === 'GET') return reply({ skills: await workers.marketSkills(), systemSkills });
-        if (method === 'DELETE') return reply({ skills: await workers.removeMarketSkill(id) });
+        if (method === 'GET') return reply({ skills: await workers.marketSkills(), systemSkills, externalSources: workers.externalSources?.() });
+        if (method === 'DELETE') return skillResponse(await workers.removeMarketSkill(id));
         if (method === 'PUT') {
           const input = await readJson(request);
+          if (id && isExternalSkillId(id) && input.enabled === true && Object.keys(input).length === 2
+            && typeof input.revision === 'string' && /^[a-f0-9]{64}$/u.test(input.revision)) {
+            return skillResponse(await workers.setMarketSkill(true, id, input.revision));
+          }
           if (Object.keys(input).length !== 1 || typeof input.enabled !== 'boolean') throw new WorkerError('请选择技能的启用状态。');
-          return reply({ skills: await workers.setMarketSkill(input.enabled, id) });
+          return skillResponse(await workers.setMarketSkill(input.enabled, id));
         }
       }
       if (pathname === apiRoot + '/skill-market/details' && method === 'GET') {
         return reply(await workers.marketSkillDetails(searchParams.get('id') ?? undefined));
       }
       if (pathname === apiRoot + '/skill-market/repair' && method === 'POST') {
-        return reply({ skills: await workers.repairMarketSkill() });
+        return skillResponse(await workers.repairMarketSkill());
       }
       if (pathname === apiRoot && method === 'GET') {
         const conversationId = searchParams.get('conversationId') || undefined;

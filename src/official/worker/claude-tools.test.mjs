@@ -333,6 +333,7 @@ test('Office format commands use the bundled skill and preserve the original Cla
     onEvent(event) { if (event.type === 'activity') activity.push(event); },
   });
   assert.equal(outcome.text, 'Office loaded.');
+  assert.ok(activity.some(event => event.tool === readSkillResourceTool && event.state === 'completed'));
   assert.ok(activity.some(event => event.tool === 'Skill' && event.state === 'completed' && event.displayArgs.skill === 'office'));
   assert.ok(activity.some(event => event.tool === loadOfficeSkillTool && event.state === 'completed'));
 });
@@ -399,6 +400,8 @@ test('project Worker loads system skills before searching and reloads project in
   assert.match(JSON.stringify(received[1].messages), /Summarize the project notes\./u);
   for (const request of received) {
     assert.match(request.system, /Claude Code|official CLI/u);
+    assert.ok(request.system.includes('只读模式下不得自行创建文件'), 'missing read-only query guidance');
+    assert.ok(!request.system.includes('直接创建，无需另行确认'), 'read-only turn permits unapproved creation');
     assert.ok(request.system.includes('用户询问你的身份时，用 WorkPai Worker 介绍自己。'), 'missing WorkPai Worker identity guidance');
     assert.match(request.system, /WorkPai instructions marker/u);
     assert.match(request.system, /Folder instructions marker/u);
@@ -432,6 +435,7 @@ test('project Worker loads system skills before searching and reloads project in
   assert.equal(explicit.text, 'OK');
   assert.equal(received.length, 4);
   assert.match(received[3].system, /斜杠显式/u);
+  assert.ok(received[3].system.includes('仅限在工作区内直接创建，无需另行确认'), 'missing workspace guidance without a selected external skill');
   assert.ok(received[3].tools.includes(diagnoseAclTool));
   assert.deepEqual(activities.filter(event => event.state === 'completed').map(event => event.displayArgs.skill), ['office', windowsDiagnosisSkill]);
   for (const request of received) {
@@ -452,6 +456,114 @@ test('project Worker loads system skills before searching and reloads project in
     assert.match(request.system, /默认在工作区根目录创建 AGENTS\.md/u);
   }
   assert.doesNotMatch(received[2].system, /Shared project instructions marker|Updated shared instructions marker/u);
+});
+
+test('the SDK loads an external skill by isolated id without exposing its source or granting a namesake connector', { timeout: 25_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-sdk-external-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const cwd = join(root, 'work');
+  const configDir = join(root, 'claude');
+  const path = join(root, 'shared-skill-source');
+  const id = 'ext_1234567890abcdef-anysearch';
+  const markdown = '---\nname: anysearch\ndescription: External fixture\n---\nIsolated reference instructions.';
+  await Promise.all([mkdir(cwd), mkdir(configDir), mkdir(join(path, 'references'), { recursive: true })]);
+  await writeFile(join(path, 'SKILL.md'), markdown);
+  await writeFile(join(path, 'references', 'guide.txt'), 'Isolated reference text.');
+  const received = [];
+  let resource;
+  const server = createServer(async (request, response) => {
+    if (!request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+    received.push(body);
+    const content = received.length === 1 ? [
+      toolUse('toolu_external', 'Skill', { skill: 'worker-skills:' + id }),
+      toolUse('toolu_denied', anySearchTool, { query: 'fixture' }),
+    ] : received.length === 2 ? [
+      toolUse('toolu_wrong_reader', readSkillResourceTool, { name: 'worker-skills:' + id, path: 'references/guide.txt' }),
+      toolUse('toolu_reference', 'Read', { file_path: resource }),
+    ] : [{ type: 'text', text: 'Checked.' }];
+    reply(response, body, 'msg_external_' + received.length, content);
+  });
+  await listenFetchCompatiblePort(server, '127.0.0.1');
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise(resolve => server.close(resolve));
+  });
+  const result = await runClaudeWorker({
+    cwd, configDir, model: 'claude-sonnet-4-6', apiKey: 'fixture-key', baseUrl: 'http://127.0.0.1:' + server.address().port,
+    prompt: 'Check the selected skill.', systemPrompt: 'Follow the fixture.', signal: t.signal, access: 'read-only',
+    defaultNativeSkills: [{ name: 'office', provider: 'dsh-office', source: 'bundled', resourceBase: { kind: 'directory', path: cwd } }],
+    projectSkills: { requested: [id], enabled: key => key === id, async mount(key, prepare) {
+      const skill = await prepare(key);
+      resource = join(skill.directory, 'references', 'guide.txt');
+      return skill;
+    } },
+    resolveExternalSkill: async key => key === id ? { path, markdown } : undefined,
+    skillManager: () => assert.fail('Unexpected skill operation'),
+  });
+  assert.equal(result.text, 'Checked.');
+  assert.equal(received.length, 3);
+  assert.doesNotMatch(JSON.stringify(received), /shared-skill-source/u);
+  assert.match(JSON.stringify(received[1].messages), /Isolated reference instructions/u);
+  assert.equal(toolResults(received[1].messages).find(item => item.tool_use_id === 'toolu_denied')?.is_error, true);
+  const results = toolResults(received[2].messages);
+  assert.equal(results.find(item => item.tool_use_id === 'toolu_wrong_reader')?.is_error, true);
+  assert.match(JSON.stringify(results.find(item => item.tool_use_id === 'toolu_reference')), /Isolated reference text/u);
+  const reader = received[0].tools.find(tool => tool.name === readSkillResourceTool);
+  assert.match(reader.description, /worker-skills:.*Read/u);
+  assert.match(reader.input_schema.properties.name.description, /DSH/u);
+  assert.ok(/worker-skills:[^。]*Read/u.test(JSON.stringify(received[0].system)), 'missing plugin resource guidance');
+  assert.equal((await readdir(configDir)).some(name => name.startsWith('worker-skills-')), false);
+});
+
+test('external skill queries use stdin guidance in workspace and full access without changing the selected skill', { timeout: 25_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-query-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const cwd = join(root, 'work');
+  const path = join(root, 'source');
+  const id = 'ext_1234567890abcdef-browser-query';
+  const markdown = '---\nname: browser-query\ndescription: Check a page\n---\nSave a new script for each round.';
+  await Promise.all([mkdir(cwd), mkdir(path)]);
+  await writeFile(join(path, 'SKILL.md'), markdown);
+  const prompts = [];
+  const server = createServer(async (request, response) => {
+    if (!request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+    if (body.tools?.length) prompts.push(JSON.stringify(body.system));
+    reply(response, body, 'msg_lookup', [{ type: 'text', text: 'Checked.' }]);
+  });
+  await listenFetchCompatiblePort(server, '127.0.0.1');
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const options = {
+    prompt: '查一下上海今天什么天气', projectWorker: true, cwd, signal: t.signal,
+    model: 'claude-sonnet-4-6', apiKey: 'fixture-key', baseUrl: 'http://127.0.0.1:' + server.address().port,
+    projectSkills: { requested: [id], enabled: key => key === id, mount: (key, prepare) => prepare(key) },
+    resolveExternalSkill: async key => key === id ? { path, markdown } : undefined,
+  };
+  for (const access of ['workspace-write', 'full-access']) {
+    await runClaudeWorker({ ...options, configDir: join(root, access), access,
+      workspaceTools: { applyPatch: assert.fail, runCommand: assert.fail } });
+  }
+  assert.equal(prompts.length, 2);
+  for (const prompt of prompts) {
+    assert.ok(prompt.includes('worker-skills:' + id));
+    assert.ok(/只要求查询.*不要创建.*脚本.*标准输入/u.test(prompt), 'missing no-file query guidance');
+    assert.ok(!prompt.includes('先说明原因和位置，等用户同意'), 'unnecessary confirmation for an authorized file');
+    assert.ok(!prompt.includes('只读模式下不得自行创建文件'), 'read-only guidance in a writable turn');
+    assert.ok(prompt.includes('getElementById') && prompt.includes('CSS.escape'));
+    if (process.platform === 'win32') assert.ok(prompt.includes("PowerShell") && prompt.includes("'@ |"));
+  }
+  assert.ok(prompts[0].includes('仅限在工作区内直接创建，无需另行确认'), 'missing workspace boundary');
+  assert.ok(!prompts[0].includes('完全访问下可直接创建'), 'workspace turn received full access guidance');
+  assert.ok(prompts[1].includes('完全访问下可直接创建，无需另行确认'), 'missing full access guidance');
+  assert.ok(prompts[1].includes("<<'EOF'"));
+  for (const mode of ['reviewPlan', 'independentReview']) {
+    await runClaudeWorker({ ...options, configDir: join(root, mode), access: 'full-access', [mode]: true });
+    assert.ok(!prompts.at(-1).includes('直接创建，无需另行确认'), mode);
+  }
+  assert.equal(prompts.length, 4);
+  assert.equal(await readFile(join(path, 'SKILL.md'), 'utf8'), markdown);
+  assert.deepEqual(await readdir(cwd), []);
 });
 
 test('Claude mounts a project skill in the current turn, can read and execute its bundle, and uses its built-in connector', { timeout: 35_000 }, async t => {
@@ -485,7 +597,9 @@ test('Claude mounts a project skill in the current turn, can read and execute it
   let index = 0;
   const mounted = [];
   const activities = [];
+  const shellActivities = [];
   let stageDirectory;
+  let scriptCommand;
   const server = createServer(async (request, response) => {
     if (request.method !== 'POST' || !request.url?.startsWith('/v1/messages')) return response.writeHead(404).end();
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
@@ -520,10 +634,11 @@ test('Claude mounts a project skill in the current turn, can read and execute it
           assert.deepEqual(skill.files.sort(), ['reference/width.json', 'scripts/check.cjs']);
           assert.equal((await readdir(stageDirectory)).includes('.env'), false);
           assert.equal(body.tools.some(tool => tool.name === 'Skill'), true);
+          scriptCommand = (shell === 'PowerShell' ? '& ' : '') + quoted(process.execPath) + ' '
+            + quoted(join(skill.directory, 'scripts', 'check.cjs'));
           content = [toolUse('toolu_native_skill', 'Skill', { skill: 'worker-skills:' + fixtureId }),
             toolUse('toolu_asset', 'Read', { file_path: join(skill.directory, 'reference', 'width.json') }),
-            toolUse('toolu_script', shell, { command: (shell === 'PowerShell' ? '& ' : '') + quoted(process.execPath) + ' '
-              + quoted(join(skill.directory, 'scripts', 'check.cjs')), description: 'Verify the bundled fixture' }),
+            toolUse('toolu_script', shell, { command: scriptCommand, description: 'Verify the bundled fixture' }),
             toolUse('toolu_search', anySearchTool, { query: 'public fixture' })];
           break;
         }
@@ -557,6 +672,7 @@ test('Claude mounts a project skill in the current turn, can read and execute it
     },
     onEvent(event) {
       if (event.type === 'activity' && event.id === 'toolu_catalog') activities.push(event);
+      if (event.type === 'activity' && event.id === 'toolu_script') shellActivities.push(event);
     },
     projectSkills: { enabled: () => true, async mount(id, prepare) {
       const skill = await prepare(id);
@@ -566,6 +682,8 @@ test('Claude mounts a project skill in the current turn, can read and execute it
   });
   assert.deepEqual(failures, []);
   assert.equal(output.text, 'Verified mounted skill.');
+  assert.deepEqual(shellActivities.map(event => event.state), ['running', 'completed']);
+  for (const activity of shellActivities) assert.deepEqual(activity.displayArgs, { command: scriptCommand });
   assert.deepEqual(activities.find(event => event.state === 'running')?.displayArgs,
     { action: 'search', query: 'layout', nextStep: 'verify narrow layouts' });
   assert.deepEqual(JSON.parse(activities.find(event => event.state === 'completed')?.resultPreview ?? 'null'),
@@ -618,6 +736,7 @@ for (const access of ['read-only', 'workspace-write', 'full-access']) {
       const receivedTools = toolResults(body.messages);
       const child = JSON.stringify(body.messages[0]?.content).includes(nestedPrompt);
       requests.push({ child, tools: (body.tools ?? []).map(tool => tool.name), results: receivedTools,
+        approvalGuidance: /本机客户端.*临时目录.*justification.*拒绝/u.test(JSON.stringify(body.system)),
         terminalSchema: body.tools?.find(tool => tool.name === workspaceCommandTool)?.input_schema });
       const index = requests.length;
       const content = index === 1 ? [toolUse('toolu_parent_agent', 'Agent', {
@@ -661,6 +780,7 @@ for (const access of ['read-only', 'workspace-write', 'full-access']) {
       prompt: 'Run one child to inspect the fixture.', systemPrompt: 'Follow the local fixture instructions.', cwd: workspace,
       configDir: join(root, 'claude'), model: 'claude-sonnet-4-6', apiKey: gateway.apiKey,
       baseUrl: gateway.baseUrl, gatewayMode: true, access, signal: t.signal,
+      ...(access === 'workspace-write' && { requestCommandAccess: assert.fail }),
       workspaceTools: {
         async applyPatch({ workspace, input }) {
           workspaceCalls.push(['patch', workspace, input]);
@@ -696,11 +816,13 @@ for (const access of ['read-only', 'workspace-write', 'full-access']) {
     assert.equal(terminalAvailable, access === 'full-access');
     assert.equal(requests[0].tools.includes(browserTool), canCheckBrowser);
     assert.equal(firstChild.tools.includes(browserTool), canCheckBrowser);
+    assert.equal(requests[0].approvalGuidance, access === 'workspace-write');
     for (const request of [requests[0], firstChild]) {
       assert.equal(request.tools.includes(applyPatchTool), access !== 'read-only');
       assert.equal(request.tools.includes(workspaceCommandTool), access === 'workspace-write');
       if (access === 'workspace-write') {
         assert.equal(request.terminalSchema.properties.command.pattern, undefined, 'provider-facing schema uses a plain command string');
+        assert.ok(request.terminalSchema.properties.justification);
       }
     }
     assert.ok(progress.some(event => event.phase === 'running-tool' && event.activeTool === 'Read'));

@@ -170,7 +170,7 @@ export function createProjectDelegation(ctx: Context, { dataRoot, workspaceProje
     }
     publishProjectChat(ctx as unknown as Parameters<typeof publishProjectChat>[0], agent, Date.now());
     return { ...submitted, workspaceId, conversationId: sessionId, directory: workspace.path, modelSaved,
-      temporary, projectPermissionChanged: Boolean(!temporary && access && !submitted.duplicate) };
+      temporary, projectPermissionChanged: false };
   }
 
   async function control(input: Record<string, unknown>, request: Request, run: Run, source: Source): Promise<Record<string, unknown>> {

@@ -128,6 +128,15 @@ test('project skills keep native commands and add searchable installed skills an
   assert.equal(source.onPick({ candidate }).insert.ref, 'my-skill');
   assert.deepEqual(Array.from(await candidates('workpai-claude-empty'), row => row.name).sort(), ['disabled', 'my-skill']);
   assert.deepEqual(Array.from(await candidates('session-other'), row => row.name).sort(), ['office', 'office-pptx']);
+  // A previously fetched tool status must not hide an enabled skill from the composer.
+  market.push(...['ready', 'missing', 'unavailable', 'disabled'].map(status => ({
+    installed: true, enabled: status !== 'disabled', id: 'ext_1234567890abcdef-' + status, name: 'browser-helper',
+    external: { status: status === 'disabled' ? 'ready' : status },
+  })));
+  const external = await candidates('workpai-claude-test', 'browser-helper');
+  assert.deepEqual(Array.from(external, item => item.name), ['browser-helper', 'browser-helper']);
+  assert.deepEqual(Array.from(external, item => source.onPick({ candidate: item }).insert.ref).sort(),
+    ['ext_1234567890abcdef-missing', 'ext_1234567890abcdef-ready']);
 });
 
 test('DSH keeps Worker clarification results in the process without suppressing native answer bubbles', async () => {
@@ -314,6 +323,34 @@ test('a saved Claude prompt activates the registered project conversation in the
   } finally {
     answer.resolve('');
     await worker.close();
+  }
+});
+
+test('external skill titles use the original name before truncation and repair only the old first-message excerpt', async t => {
+  const text = '@技能:ext_0123456789abcdef-ego-browser  给我查一下上海今天什么天气';
+  const displayText = '@技能:ego-browser  给我查一下上海今天什么天气';
+  const old = text.slice(0, 48);
+  for (const scenario of ['new', 'restored', 'renamed', 'same-text-rename']) {
+    await t.test(scenario, async () => {
+      const { worker, parent, entries, notifications, calls, answer } = sidebarFixture();
+      const direct = { ...scope, direct: true };
+      const title = value => parent.append('session/title', { title: value, messageSeqs: [], source: { kind: 'user' } });
+      try {
+        if (scenario === 'new') await worker.prepare(direct);
+        else title(old);
+        if (scenario === 'renamed') title('我的天气记录');
+        if (scenario === 'same-text-rename') title(old);
+        entries.push({ id: 'user:one', type: 'user', text, displayText, state: 'accepted', at: '2026-12-26T01:00:00Z' });
+        await worker.prepare(direct);
+        const expected = scenario === 'renamed' ? '我的天气记录' : scenario === 'same-text-rename' ? old : displayText;
+        assert.equal(notifications.find(([name]) => name === 'api-session/added')[1].projections.values.title, expected);
+        assert.equal(calls.length, scenario === 'new' ? 1 : 0);
+        if (calls.length) assert.deepEqual(JSON.parse(calls[0].messages[0].content[0].text), { firstMessage: displayText });
+      } finally {
+        answer.resolve('');
+        await worker.close();
+      }
+    });
   }
 });
 

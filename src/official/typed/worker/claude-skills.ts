@@ -5,12 +5,13 @@ import { aihotServer, aihotTool } from './aihot.js';
 import { anySearchServer, anySearchTool } from './anysearch.js';
 import { skillNamespace } from './claude-tool-access.js';
 import { ClaudeWorkerError } from './errors.js';
+import { isExternalSkillId } from './external-skills.js';
 
 export interface SkillFiles {
   skillFile(configDir: string, name: string): Promise<string | undefined>;
   readSkillMarkdown(path: string): Promise<string>;
   parseSkillMarkdown(markdown: string): { description?: string; body: string };
-  stageSkillResources(source: string, target: string, signal: AbortSignal): Promise<string[]>;
+  stageSkillResources(source: string, target: string, signal: AbortSignal, external?: boolean): Promise<string[]>;
 }
 
 export interface MountedSkill {
@@ -29,6 +30,7 @@ export interface ProjectSkills {
 
 export interface ClaudeSkillsOptions {
   configRoot: string;
+  resolveExternalSkill?(id: string): Promise<{ path: string; markdown: string } | undefined>;
   skills: readonly string[];
   projectSkills?: ProjectSkills;
   reviewPlan?: boolean;
@@ -52,10 +54,15 @@ export function bindClaudeSkills({ skillFile, readSkillMarkdown, parseSkillMarkd
     return checked.filter((name): name is string => Boolean(name)).sort();
   }
 
-  async function copySkill(configDir: string, plugin: string, name: string, signal: AbortSignal): Promise<MountedSkill> {
-    const path = await skillFile(configDir, name);
-    if (!path) throw new ClaudeWorkerError('所选技能不可用，请检查技能安装和启用状态。');
-    const markdown = (await readSkillMarkdown(path)).replace(/^\uFEFF/, '');
+  async function copySkill(configDir: string, plugin: string, name: string, signal: AbortSignal,
+    resolveExternalSkill: ClaudeSkillsOptions['resolveExternalSkill']): Promise<MountedSkill> {
+    const external = isExternalSkillId(name);
+    const reference = external ? await resolveExternalSkill?.(name) : undefined;
+    const file = external ? undefined : await skillFile(configDir, name);
+    const source = reference?.path ?? (file && dirname(file));
+    const text = reference?.markdown ?? (file && await readSkillMarkdown(file));
+    if (!source || text === undefined) throw new ClaudeWorkerError('所选技能不可用，请检查技能来源和启用状态。');
+    const markdown = text.replace(/^\uFEFF/, '');
 
     // Retain only the skill name and description in the runtime frontmatter.
     const { description: declaredDescription, body } = parseSkillMarkdown(markdown);
@@ -63,7 +70,7 @@ export function bindClaudeSkills({ skillFile, readSkillMarkdown, parseSkillMarkd
     const directory = join(plugin, 'skills', name);
     const staging = await mkdtemp(join(plugin, '.skill-'));
     try {
-      const files = await stageSkillResources(dirname(path), staging, signal);
+      const files = await stageSkillResources(source, staging, signal, external);
       await writeFile(join(staging, 'SKILL.md'), `---\nname: ${name}\ndescription: ${JSON.stringify(description)}\n---\n${body}`);
       signal.throwIfAborted();
       await rename(staging, directory);
@@ -73,7 +80,7 @@ export function bindClaudeSkills({ skillFile, readSkillMarkdown, parseSkillMarkd
     }
   }
 
-  function createClaudeSkills({ configRoot, skills, projectSkills, reviewPlan, signal, reloadSkills }: ClaudeSkillsOptions) {
+  function createClaudeSkills({ configRoot, skills, projectSkills, resolveExternalSkill, reviewPlan, signal, reloadSkills }: ClaudeSkillsOptions) {
     const selectedSkills = new Set<string>();
     const skillResources = new Map<string, string>();
     const skillLoads = new Map<string, Promise<MountedSkill>>();
@@ -86,7 +93,7 @@ export function bindClaudeSkills({ skillFile, readSkillMarkdown, parseSkillMarkd
       if (!plugin) throw new ClaudeWorkerError('所选技能不可用，请检查技能安装和启用状态。');
       let load = skillLoads.get(id);
       if (!load) {
-        load = copySkill(configRoot, plugin, id, signal).then(skill => {
+        load = copySkill(configRoot, plugin, id, signal, resolveExternalSkill).then(skill => {
           for (const file of ['SKILL.md', ...skill.files]) skillResources.set(join(skill.directory, file), id);
           return skill;
         }).catch(error => {

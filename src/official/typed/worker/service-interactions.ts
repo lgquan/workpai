@@ -73,7 +73,7 @@ export function createWorkerInteractions(deps: WorkerInteractionDependencies) {
   function interactionPolicy(draft: InteractionState, task: InteractionTask) {
     const workspace = registeredWorkspace(task.workspace);
     if (task.status !== 'running' || !workspace) return;
-    if (task.workerId === projectWorkerId) return JSON.stringify([workspace.id, projectAccess(draft, workspace)]);
+    if (task.workerId === projectWorkerId) return JSON.stringify([workspace.id, projectAccess(draft, task.conversationId, workspace)]);
     if (!draft.members.some(member => member.conversationId === task.conversationId && member.workerId === task.workerId)) return;
     const worker = resolveWorker(draft, task.workerId);
     if (!worker) return;
@@ -220,9 +220,9 @@ export function createWorkerInteractions(deps: WorkerInteractionDependencies) {
   }
 
   function commandApprovalPolicy(draft: InteractionState, task: InteractionTask) {
-    const worker = draft.workers.find(item => item.id === task.workerId);
-    if (task.projectExecutionId || worker?.access !== 'full-access') return;
-    return interactionPolicy(draft, task);
+    // The desktop project Worker is virtual and has no row in draft.workers.
+    if (resolveWorker(draft, task.workerId)?.access !== 'full-access') return;
+    return fileApprovalPolicy(draft, task);
   }
 
   async function requestCommandApproval(
@@ -371,7 +371,7 @@ export function createWorkerInteractions(deps: WorkerInteractionDependencies) {
     const state = getState();
     for (const owner of state.activeServiceRuns ?? []) {
       const task = state.tasks.get(owner);
-      if (!task || projectAccess(state, registeredWorkspace(task.workspace)) === 'full-access') continue;
+      if (!task || projectAccess(state, task.conversationId, registeredWorkspace(task.workspace)) === 'full-access') continue;
       void localServices.stop(task.conversationId, owner).catch((error: Error) => {
         void diagnostics?.write('warn', 'app.worker.service-stop', { category: 'feature', outcome: error.name });
       });

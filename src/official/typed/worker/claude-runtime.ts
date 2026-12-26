@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, parse, relative } from 'node:path';
 import type { Options, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { ClaudeWorkerError } from './errors.js';
+import { workerSearchPath } from './worker-search-path.js';
 
 const require = createRequire(import.meta.url);
 const childEnvKeys = new Set([
@@ -12,7 +13,13 @@ const childEnvKeys = new Set([
 ]);
 
 export function localEnvironment(): SpawnOptions['env'] {
-  return Object.fromEntries(Object.entries(process.env).filter(([key]) => childEnvKeys.has(key.toLowerCase())));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => childEnvKeys.has(key.toLowerCase())));
+  if (process.platform === 'win32') {
+    // Node forwards just the first case-insensitive match when spawning on Windows.
+    for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key];
+    env.PATH = workerSearchPath();
+  }
+  return env;
 }
 
 export function childEnvironment(

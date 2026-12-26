@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { access, glob, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, glob, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { Script } from 'node:vm';
+import { buildGenerated } from './build-generated.mjs';
 import { stageWorkPaiHelp, verifyWorkPaiHelp } from './build-workpai-help.mjs';
 
 const compiler = createRequire(import.meta.url).resolve('typescript/bin/tsc');
@@ -40,11 +41,7 @@ export async function verifyStagedModules(root, directory) {
 
 async function buildProject(root, project) {
   const source = join(root, project);
-  const staging = await mkdtemp(join(source, '.build-'));
-  const output = join(source, 'generated');
-  const next = join(staging, 'next');
-  const previous = join(staging, 'previous');
-  try {
+  await buildGenerated(source, async next => {
     execFileSync(process.execPath, [compiler, '-p', source, '--outDir', next], { stdio: 'inherit' });
     // DSH factories and the Electron bootstrap run as classic scripts. NodeNext
     // emits an empty module marker even for files with only type imports.
@@ -56,19 +53,7 @@ async function buildProject(root, project) {
     }
     if (project === projects.get('host')) await stageWorkPaiHelp(root, next);
     await verifyOutput(source, next);
-    // Replace the whole tree so deleted or renamed modules never survive a successful build.
-    await rename(output, previous).catch(error => {
-      if (error.code !== 'ENOENT') throw error;
-    });
-    try {
-      await rename(next, output);
-    } catch (error) {
-      await rename(previous, output).catch(() => {});
-      throw error;
-    }
-  } finally {
-    await rm(staging, { recursive: true, force: true });
-  }
+  });
 }
 
 if (import.meta.main) {

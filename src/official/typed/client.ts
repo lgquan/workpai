@@ -24,6 +24,8 @@ export interface RendererBridge {
   settings?(action: 'locale', language: string): Promise<unknown>;
   openVoice(sessionId: string, source?: VoiceOrigin): Promise<unknown>;
   onVoiceSession(listener: (sessionId: string | null) => void): () => void;
+  onOpenConversation?(listener: (conversationId: string) => void): () => void;
+  conversationView?(id: string | null, removed?: readonly string[]): void;
 }
 
 // Electron's Chromium supports the Uint8Array base64 methods beyond the ES2022 lib.

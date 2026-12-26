@@ -18,6 +18,12 @@ test('workspace command approval is advertised and accepted only with the host c
     const client = await connectMcp(t, server);
     const definition = (await client.listTools()).tools.find(tool => tool.name === command);
     assert.equal('justification' in definition.inputSchema.properties, Boolean(requestCommandAccess));
+    assert.equal(definition.description.includes('justification'), Boolean(requestCommandAccess));
+    if (requestCommandAccess) {
+      assert.match(definition.description, /local client/i);
+      assert.match(definition.description, /temp(?:orary)? director/i);
+      assert.match(definition.description, /do not retry/i);
+    }
     assert.deepEqual(workspaceToolInput(workspaceCommandTool, args, 'workspace-write', tools, requestCommandAccess),
       requestCommandAccess ? { command: 'check', justification: 'sandbox denied' } : undefined);
   }

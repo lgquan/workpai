@@ -139,8 +139,9 @@ const adaptations = {
           const response = await fetch('/api/worker/skill-market', {signal, cache: 'no-store'});
           if (!response.ok) throw new Error('WorkPai skill catalog unavailable');
           const { skills: installed } = await response.json();
-          rows.push(...installed.filter(skill => skill.installed).map(skill => ({
-            name: skill.id, label: skill.name, value: skill.id, disabled: !skill.enabled,
+          rows.push(...installed.filter(skill => skill.installed && (!skill.external ||
+            (skill.enabled && skill.external.status !== 'unavailable'))).map(skill => ({
+            name: skill.external ? skill.name : skill.id, label: skill.name, value: skill.id, disabled: !skill.enabled,
             description: skill.enabled ? skill.description : [document.documentElement.lang.startsWith('zh') ? '未启用' : 'Disabled', skill.description].filter(Boolean).join(' · '),
           })));
         } catch (error) {

@@ -70,7 +70,7 @@ type Worker = ExecutionTask['config'] & {
   knowledgeLibraryIds?: string[];
 };
 type Workspace = NonNullable<ReturnType<WorkerAdmissionDependencies['registeredWorkspace']>>;
-interface ServiceState extends InteractionState, Pick<ServiceSkillState, 'anySearchEnabled' | 'disabledSkills'> {
+interface ServiceState extends InteractionState, Pick<ServiceSkillState, 'anySearchEnabled' | 'disabledSkills' | 'externalSkills'> {
   workers: readonly Worker[];
   tasks: { get(id: string): ExecutionTask | undefined; select(scope: TaskScope): ExecutionTask[] };
   projectKnowledge?: Record<string, string[]>;
@@ -158,7 +158,7 @@ interface OutputBindings {
 type Tool<K extends keyof ClaudeWorkerOptions> = NonNullable<ClaudeWorkerOptions[K]>;
 export type SkillResult = Awaited<ReturnType<ServiceSkills['manageSkills']>>;
 type ProjectScope = { conversationId: string; workerId: string; cwd: string };
-interface SkillBindings extends Pick<ServiceSkills, 'skillEnabled' | 'findWorkerSkills' | 'listSkills' | 'skillDetails' | 'manageSkills'> {
+interface SkillBindings extends Pick<ServiceSkills, 'skillEnabled' | 'findWorkerSkills' | 'listSkills' | 'skillDetails' | 'manageSkills' | 'resolveExternalSkill'> {
   listProjectSkills?(scope: ProjectScope, cwd: string, signal: AbortSignal): Promise<readonly SkillSummary[]>;
   readProjectSkill?(scope: ProjectScope, cwd: string, name: string, signal: AbortSignal,
     options?: { model: true }): Promise<SkillDefinition | undefined>;

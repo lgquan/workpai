@@ -9,7 +9,7 @@ import { connectHostProcess } from './generated/process-bridge.js';
 
 const input = path => new Request('http://127.0.0.1' + path);
 const options = { timeout: 15000 };
-function launch(t, { notify, onChange } = {}) {
+function launch(t, { notify, onChange, notifyCompletion } = {}) {
   const child = fork(new URL('./test/host-channel.mjs', import.meta.url), [
     process.cwd(), JSON.stringify({ desktop: '测试目录' }),
   ], {
@@ -25,10 +25,18 @@ function launch(t, { notify, onChange } = {}) {
     assert.deepEqual(request, { sample: true });
     signal.throwIfAborted();
     return [await confirm({ token: 'unrelated' }), await confirm({ token: 'match' })];
-  }, notify, onChange && { onChange });
+  }, { notifyProject: notify, notifyCompletion }, onChange && { onChange });
   t.after(() => bridge.close());
   return { child, bridge };
 }
+
+test('a desktop completion sends the title and preview without the raw prompt or full answer', options, async t => {
+  const notices = [];
+  const { bridge } = launch(t, { notifyCompletion: notice => notices.push(notice) });
+  const response = await bridge.fetch(input('/completed'));
+  assert.equal(response.status, 204);
+  assert.deepEqual(notices, [{ conversationId: 'session-chat', title: '核对报价', preview: '已核对。\n数据一致。' }]);
+});
 
 test('invalid IPC shapes cannot impersonate health probes, browser decisions or binary frames', () => {
   assert.equal(toHost.safeParse({ type: 'host-ping', id: '3' }).success, false);

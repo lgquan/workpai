@@ -262,7 +262,9 @@ export function createWorkerViews(deps: WorkerViewDependencies) {
   function workerEntries(records: readonly ViewTask[], workspace: string, signal?: AbortSignal, options?: EntryOptions) {
     const live = records.find(record => pendingStatuses.has(record.status) && running.has(record.id));
     const runtime = live && running.get(live.id);
-    return readWorkerEntries(records, { readTranscript, configDir, workspace, signal, live, runtime, ...options });
+    const external = getState().externalSkills;
+    return readWorkerEntries(records, { readTranscript, configDir, workspace, signal, live, runtime, ...options,
+      externalSkillName: id => external?.enabled[id]?.name ?? external?.detached.find(item => item.id === id)?.name });
   }
 
   function activeWorkerProgress(conversationId: string, workspace: string, members: readonly { id: string }[]) {
@@ -426,6 +428,7 @@ export function createWorkerViews(deps: WorkerViewDependencies) {
         if (draft.projectDrafts) draft.projectDrafts = draft.projectDrafts.filter(record => !belongs(record));
         if (draft.projectSkills) delete draft.projectSkills[conversationId];
         if (draft.projectPlans) delete draft.projectPlans[conversationId];
+        delete draft.conversationPermissions[conversationId];
       });
     },
     sessionWorkers: (conversationId: string, cwd: string, tasks?: readonly { workerId: string }[]) => sessionWorkerRoster(conversationId, cwd, tasks).workers,
@@ -583,7 +586,7 @@ export function createWorkerViews(deps: WorkerViewDependencies) {
           ...(projectScope && plan && relative(plan.workspace, projectScope.path) === '' && { projectPlan: { review: planReview(projectWorkerRecords, plan),
             busy: Boolean(activeProjectWorker) } }),
           ...(!projectScope && workspaceRegistry?.archivedSessionIds?.includes(conversationId) && { projectWorkerId }),
-          ...(projectScope && { projectWorker: { id: projectWorkerId, access: projectAccess(getState(), projectScope),
+          ...(projectScope && { projectWorker: { id: projectWorkerId, access: projectAccess(getState(), conversationId, projectScope),
             ...(activeProjectWorker && { activeTask: routerTaskView(activeProjectWorker) }) } }),
           ...(!workerOnly && { projectExecution: projectExecutionSnapshot(getState(), conversationId, workspaceForRoster(cwd)),
             workerGroups: workerGroupRoster(workspaceForRoster(cwd), members) }),
@@ -720,8 +723,8 @@ export function createWorkerViews(deps: WorkerViewDependencies) {
         if (workerId === projectWorkerId && settings.access !== undefined) {
           const workspace = projectWorkerWorkspace(cwd);
           if (!workspace) throw new WorkerError('当前项目已不可用。', 404);
-          if (settings.access === 'inherit') delete draft.projectPermissions[workspace.id];
-          else draft.projectPermissions[workspace.id] = settings.access;
+          if (settings.access !== 'inherit') draft.lastProjectPermission = settings.access;
+          draft.conversationPermissions[conversationId] = draft.lastProjectPermission;
           delete stored.access;
         }
         if (Object.keys(stored).length > 0) draft.overrides.push({ conversationId, workerId, settings: stored });

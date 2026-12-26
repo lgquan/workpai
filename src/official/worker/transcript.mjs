@@ -13,6 +13,7 @@ const sessionIdPattern = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu;
 const messageIdPattern = /^[\w.:-]{1,160}$/u;
 const workPaiMcpTool = /^mcp__(?:workpai|we_?hive)(?:_[a-z][a-z0-9_]*)?__[a-z][a-z0-9_]*$/u;
 const fileTools = new Set(['Read', 'Write', 'Edit', 'Glob', 'Grep']);
+const shellTools = new Set(['Bash', 'PowerShell', 'mcp__workpai_workspace__bash', 'mcp__workpai_workspace__pwsh']);
 const traceTools = new Set(['Agent', 'Task', 'Skill', 'MultiEdit', 'NotebookEdit', 'AskUserQuestion', 'TodoWrite',
   'TaskCreate', 'TaskUpdate', 'WebFetch', 'WebSearch', clockToolName, anySearchTool, aihotTool]);
 const maxBranchTranscriptBytes = 32 * 1024 * 1024;
@@ -121,6 +122,8 @@ function isTraceTool(name, input) {
 
 export function displayToolArguments(name, input) {
   name = displayToolName(name);
+  // Preserve the exact command, including multiline scripts, outside the short field previews.
+  if (shellTools.has(name)) return typeof input?.command === 'string' && input.command ? { command: input.command } : undefined;
   if (!Object.hasOwn(traceArgumentKeys, name) || !input || typeof input !== 'object') return undefined;
   const selected = {};
   for (const key of traceArgumentKeys[name]) {

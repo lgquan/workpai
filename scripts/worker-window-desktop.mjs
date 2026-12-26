@@ -4,13 +4,12 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import electron from 'electron';
+import { developmentExecutable } from './desktop.mjs';
 import { _electron } from 'playwright-core';
 import { desktopUnlocked, listWindows } from '../src/official/windows-target.mjs';
 import { startWindowModel } from '../src/official/worker/window-model-fixture.mjs';
@@ -18,8 +17,7 @@ import { operateWindowTool, windowCheckTool, windowScreenshotTool, presentScreen
 
 assert.ok(process.platform === 'win32' && process.arch === 'x64' && desktopUnlocked(), 'Use an unlocked Windows x64 test desktop.');
 const root = fileURLToPath(new URL('../', import.meta.url));
-const version = (await readFile(join(dirname(electron), 'version'), 'utf8')).trim();
-const cached = join(process.env.LOCALAPPDATA, 'workpai/dev-electron', process.arch + '-' + version, basename(electron));
+const executablePath = await developmentExecutable();
 const temp = await realpath(await mkdtemp(join(tmpdir(), 'workpai-window-desktop-')));
 const workspace = join(temp, 'project');
 const title = 'WorkPaiProbe-' + randomUUID();
@@ -33,7 +31,7 @@ let app, page, form, model, workspaceId, run, problem;
 
 async function start(enabled) {
   app = await _electron.launch({
-    executablePath: existsSync(cached) ? cached : electron, cwd: root, args: ['.'],
+    executablePath, cwd: root, args: ['.'],
     env: { ...env, ...(enabled && { WORKPAI_WORKER_WINDOW_TASKS: '1' }) }, timeout: 45_000,
   });
   page = await app.firstWindow({ timeout: 45_000 });

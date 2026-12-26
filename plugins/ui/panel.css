@@ -460,6 +460,17 @@
 .workpai-skill-dialog-summary p { margin-top: 8px; font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; }
 .workpai-skill-dialog-summary h2 span,
 .workpai-skill-dialog-summary p { color: var(--dsw-alias-label-secondary); }
+.workpai-skill-metadata {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 14px;
+  margin: 12px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.workpai-skill-metadata dt { color: var(--dsw-alias-label-secondary); }
+.workpai-skill-metadata dd { margin: 0; overflow-wrap: anywhere; }
+.workpai-skill-markdown > pre { margin: 0; white-space: pre-wrap; font: inherit; overflow-wrap: anywhere; }
 .workpai-skill-markdown {
   min-height: 0;
   overflow: auto;
@@ -477,6 +488,11 @@
 .workpai-skill-markdown :is(h1, h2, h3, p, ul, ol) { margin-block: 0 10px; }
 .workpai-skill-markdown :is(h2, h3):not(:first-child) { margin-top: 16px; }
 .workpai-skill-message { margin: 0; }
+.workpai-unlinked-skills { margin-top: 20px; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.workpai-unlinked-skills summary { cursor: pointer; color: var(--wh-muted); }
+.workpai-unlinked-skills > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; }
+.workpai-unlinked-skills p { margin: 0; font-size: 13px; color: var(--wh-muted); }
+.workpai-unlinked-skills button { flex: none; white-space: nowrap; }
 .workpai-skill-dialog .workpai-skill-uninstall:not([role='menuitem']) {
   color: var(--dsw-alias-state-error-primary);
   background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 14%, transparent);

@@ -62,7 +62,7 @@ monitor.acknowledge(3);
 monitor.acknowledge('3');
 const service = superviseHost({
   start: onChange => startHostProcess(desktop.createDesktopIdleWatch, options.dataRoot, crypto, 'node',
-    undefined, options.notifyProject, options.systemPaths, { onChange }),
+    undefined, { notifyProject: options.notifyProject, notifyCompletion: options.notifyCompletion }, options.systemPaths, { onChange }),
   onChange() {}, canRestart: () => true, onRestart() {},
 });
 service.openStream('updates', {}, false, output);

@@ -16,6 +16,26 @@ const assistant = { id: 'assistant:msg-a:claude-a', type: 'assistant', text: 'It
 const model = { provider: 'fixture', model: 'test-model' };
 const entriesFor = session => session.snapshotEvents().filter(event => event.type !== 'session/end-seed');
 
+test('external skill names replace IDs in sent bubbles and replay but keep editable queue references', async () => {
+  const text = '@技能:ext_0123456789abcdef-ego-browser  查天气 @技能:anysearch\n保留 @技能:ext_example';
+  const expected = '@技能:ego-browser  查天气 @技能:anysearch\n保留 @技能:ext_example';
+  const input = { id: sourceId, at: user.at, text, fromProjectComposer: true };
+  const project = state => readWorkerEntries([{ workerId: 'workpai-project-worker', origin: 'direct', prompt: text,
+    chatInputs: [{ ...input, state }] }], {});
+  for (const live of [true, false]) {
+    const session = createTestSession('external-reference-' + live);
+    const history = createNativeWorkerHistory({ session, model, projectQueue: true });
+    if (live) {
+      history.sync({ entries: await project('queued'), session: { status: 'queued' } });
+      const queue = entriesFor(session).find(event => event.type === 'agent/inbox/spliced');
+      assert.equal(queue.data.inserted[0].content[0].text, text);
+    }
+    history.sync({ entries: await project('accepted'), session: { status: 'completed' } });
+    const messages = entriesFor(session).filter(event => event.type === 'user/message');
+    assert.deepEqual(messages.map(event => event.data.content[0].text), [expected]);
+  }
+});
+
 test('voice markers disappear from both project chat streams and replay without changing the original text', () => {
   const text = '[laughs]你好[laughing]！`[sad]` [giggles](link) 「[laughs]」';
   const expected = '你好！`[sad]` [giggles](link) 「[laughs]」';
@@ -403,6 +423,9 @@ test('steering separates tool steps and preserves submission times within one tu
     assert.deepEqual(events.filter(event => event.type === 'user/message').map(event => event.data.source.workPaiTime),
       [user, ...chatInputs, next].map(row => Date.parse(row.at)));
     assert.equal(events.at(-1).data.workPaiReplyTime, Date.parse(finishedAt));
+    assert.deepEqual(events.at(-1).data.workPaiTiming, {
+      startedAt: Date.parse(user.at), finishedAt: Date.parse('2026-12-01T10:00:35.000Z'),
+    });
     assert.equal(history.turnForMessage(user.id).reply.messageId, assistant.id);
   }
 });
@@ -521,6 +544,12 @@ test('keeps three independently queued SDK turns ordered by their verified repli
     if (event.type === 'assistant/message') return [event.data.message.id];
     return [];
   }), [user.id, assistant.id, second.id, secondReply.id, third.id, thirdReply.id]);
+  // Each queued turn starts after its predecessor. These older records only have reply times.
+  assert.deepEqual(entriesFor(session).filter(event => event.type === 'turn/end').map(event => event.data.workPaiTiming), [
+    { startedAt: Date.parse(user.at), finishedAt: Date.parse(assistant.at) },
+    { startedAt: Date.parse(assistant.at), finishedAt: Date.parse(secondReply.at) },
+    { startedAt: Date.parse(secondReply.at), finishedAt: Date.parse(thirdReply.at) },
+  ]);
 });
 
 test('projects one DSH process row per Claude agent and settles the original row with its result', () => {

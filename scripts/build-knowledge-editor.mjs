@@ -1,10 +1,11 @@
 import { build } from 'esbuild';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { buildGenerated } from './build-generated.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const plugin = new URL('../plugins/ui/', import.meta.url);
@@ -72,23 +73,4 @@ async function buildClient(output) {
   await writeFile(new URL('client.js', output), rewritten);
 }
 
-const staging = await mkdtemp(new URL('.build-', plugin));
-const output = new URL('generated/', plugin);
-const next = pathToFileURL(resolve(staging, 'next') + '/');
-const previous = resolve(staging, 'previous');
-try {
-  await buildClient(next);
-  await rename(output, previous).catch(error => {
-    if (error.code !== 'ENOENT') throw error;
-  });
-  try {
-    await rename(next, output);
-  } catch (error) {
-    await rename(previous, output).catch(restore => {
-      if (restore.code !== 'ENOENT') throw restore;
-    });
-    throw error;
-  }
-} finally {
-  await rm(staging, { recursive: true, force: true });
-}
+await buildGenerated(fileURLToPath(plugin), next => buildClient(pathToFileURL(next + '/')));

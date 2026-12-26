@@ -140,7 +140,8 @@
   white-space: pre-wrap;
 }
 
-:is([data-workpai-main-chat], [data-workpai-direct-chat]) > [data-conversation-scroll] div:has(> [data-chat-flow] > [data-slot='conversation.chat.flow']) {
+/* The conversation frame may wrap the scroll area in a display:contents slot. */
+:is([data-workpai-main-chat], [data-workpai-direct-chat]) [data-conversation-scroll] div:not([data-native-worker-session] *):has(> [data-chat-flow] > [data-slot='conversation.chat.flow']) {
   padding-inline: var(--dsh-composer-side-clearance);
 }
 
@@ -164,7 +165,7 @@ body[data-ds-dark-theme] :is([data-workpai-main-chat], .workpai-session-coordina
   --workpai-full-size-chat-logo: url('/workpai-logo.png') center / contain no-repeat;
 }
 
-:is([data-workpai-main-chat], [data-workpai-direct-chat]) > [data-conversation-scroll] [data-chat-flow]:not([data-native-worker-session] *) {
+:is([data-workpai-main-chat], [data-workpai-direct-chat]) [data-conversation-scroll] [data-chat-flow]:not([data-native-worker-session] *) {
   max-width: var(--dsh-composer-card-max-width);
   --workpai-avatar-size: 32px;
   --workpai-chat-indent: calc(var(--workpai-avatar-size) + 10px);
@@ -172,20 +173,20 @@ body[data-ds-dark-theme] :is([data-workpai-main-chat], .workpai-session-coordina
   --workpai-chat-avatar-color: var(--dsw-alias-state-business-primary);
 }
 
-:is([data-workpai-main-chat], [data-workpai-direct-chat]) > [data-conversation-scroll] :not([data-native-worker-session] *) {
-  & :is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) > [data-slot='conversation.chat.node']
+:is([data-workpai-main-chat], [data-workpai-direct-chat]) [data-conversation-scroll] :not([data-native-worker-session] *) {
+  &:is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) > [data-slot='conversation.chat.node']
     > div:has([data-message-bubble], [data-message-attachments]),
   &:is([data-submission-echo], [data-pending-steering]):has([data-message-bubble], [data-message-attachments]) {
     position: relative;
     padding-inline: var(--workpai-chat-indent);
 
     /* Give long user messages the full width between the avatar columns. */
-    & > div:has(> [data-message-bubble], > [data-message-attachments]) {
+    & div:has(> [data-message-bubble], > [data-message-attachments]) {
       max-width: 100%;
     }
   }
 
-  & :is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) > [data-slot='conversation.chat.node']
+  &:is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) > [data-slot='conversation.chat.node']
     > div:has([data-message-bubble], [data-message-attachments])::after,
   &:is([data-submission-echo], [data-pending-steering]):has([data-message-bubble], [data-message-attachments])::after {
     content: var(--workpai-user-avatar-text, '我');
@@ -196,13 +197,13 @@ body[data-ds-dark-theme] :is([data-workpai-main-chat], .workpai-session-coordina
     --workpai-chat-avatar-color: var(--dsw-alias-state-success-primary);
   }
 
-  & [data-message-bubble] {
+  &[data-message-bubble] {
     border-start-end-radius: 5px;
     corner-shape: round;
   }
 
   /* The native Assistant seat holds its Markdown body. Process-only seats keep the native layout. */
-  & [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'], .workpai-router-bubble > *) > [data-slot='conversation.chat.node']
+  &[data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'], .workpai-router-bubble > *) > [data-slot='conversation.chat.node']
     > div:has(> div > :not([data-turn-process-inline])) {
     position: relative;
     padding-inline: var(--workpai-chat-indent);
@@ -214,7 +215,7 @@ body[data-ds-dark-theme] :is([data-workpai-main-chat], .workpai-session-coordina
     }
   }
 
-  & [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'], .workpai-router-bubble > *) > [data-slot='conversation.chat.node']
+  &[data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'], .workpai-router-bubble > *) > [data-slot='conversation.chat.node']
     > div > div:has(> :not([data-turn-process-inline])) {
     width: fit-content;
     overflow-wrap: anywhere;
@@ -227,12 +228,12 @@ body[data-ds-dark-theme] :is([data-workpai-main-chat], .workpai-session-coordina
     }
   }
 
-  & [data-turn-process] {
+  &[data-turn-process] {
     width: auto;
     margin-inline: var(--workpai-chat-indent);
   }
 
-  & [data-turn-tail] {
+  &[data-turn-tail] {
     margin-inline: var(--workpai-chat-indent);
 
     & [data-clock='end'] {
@@ -242,16 +243,16 @@ body[data-ds-dark-theme] :is([data-workpai-main-chat], .workpai-session-coordina
   }
 }
 
-[data-workpai-main-chat] > [data-conversation-scroll] :not([data-native-worker-session] *) {
-  & [data-turn-trigger] {
+[data-workpai-main-chat] [data-conversation-scroll] :not([data-native-worker-session] *) {
+  &[data-turn-trigger] {
     margin-inline: var(--workpai-chat-indent);
   }
 
-  & [data-message-bubble] {
+  &[data-message-bubble] {
     background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 16%, var(--dsw-alias-bg-layer-2));
   }
 
-  & [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'], .workpai-router-bubble > *) > [data-slot='conversation.chat.node']
+  &[data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'], .workpai-router-bubble > *) > [data-slot='conversation.chat.node']
     > div:has(> div > :not([data-turn-process-inline]))::after {
     content: var(--workpai-assistant-name, '项目助手');
     order: -1;
@@ -333,7 +334,7 @@ body[data-ds-dark-theme] :is([data-workpai-main-chat], .workpai-session-coordina
 
 .workpai-router-bubble:not([data-workpai-worker-turn] > *),
 .workpai-worker-summary:has(> .workpai-chat-coordinator) > .workpai-chat-bubble,
-[data-workpai-main-chat] > [data-conversation-scroll] :not([data-native-worker-session] *) [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'], .workpai-router-bubble > *)
+[data-workpai-main-chat] [data-conversation-scroll] :not([data-native-worker-session] *)[data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'], .workpai-router-bubble > *)
   > [data-slot='conversation.chat.node'] > div > div:has(> :not([data-turn-process-inline])) {
   --workpai-chat-bubble-bg: var(--workpai-coordinator-bg);
   --workpai-chat-bubble-border: var(--workpai-coordinator-border);
@@ -359,7 +360,7 @@ body[data-ds-dark-theme] :is([data-workpai-main-chat], .workpai-session-coordina
   }
 }
 
-[data-workpai-direct-chat] > [data-conversation-scroll] {
+[data-workpai-direct-chat] [data-conversation-scroll] {
   & .workpai-project-router-reply .workpai-chat-author { display: none; }
 }
 
@@ -402,7 +403,7 @@ body[data-ds-dark-theme] :is([data-workpai-main-chat], .workpai-session-coordina
 }
 
 /* Leave room for the controls above the new-session composer. A missing workspace still needs the native picker. */
-[data-workpai-main-chat] > [data-conversation-scroll] > [data-composer-seat]:not(:has([class$='_cardWorkspaceTrigger'])) [class$='_heroWorkspaceRow'] {
+[data-workpai-main-chat] [data-conversation-scroll] > [data-composer-seat]:not(:has([class$='_cardWorkspaceTrigger'])) [class$='_heroWorkspaceRow'] {
   min-block-size: 28px;
 
   > button[class$='_workspace'] { display: none; }
@@ -436,7 +437,7 @@ body[data-ds-dark-theme] :is([data-workpai-main-chat], .workpai-session-coordina
   padding-inline-start: var(--workpai-chat-indent);
 }
 
-:is([data-workpai-main-chat], [data-workpai-direct-chat]) > [data-conversation-scroll] :is(.workpai-chat-worker, .workpai-worker-summary):not([data-native-worker-session] *) {
+:is([data-workpai-main-chat], [data-workpai-direct-chat]) [data-conversation-scroll] :is(.workpai-chat-worker, .workpai-worker-summary):not([data-native-worker-session] *) {
   padding-inline-end: var(--workpai-chat-indent);
 }
 
@@ -773,7 +774,7 @@ body:not([data-ds-dark-theme]) [data-workpai-direct-chat] .workpai-worker-intera
 
 @media (hover: hover) {
   /* Keep the footer in the layout so revealing actions never moves a message. */
-  :is([data-workpai-main-chat] > [data-conversation-scroll], [data-workpai-direct-chat] > [data-conversation-scroll], [data-native-worker-session]) [data-chat-flow] {
+  :is([data-workpai-main-chat] [data-conversation-scroll], [data-workpai-direct-chat] [data-conversation-scroll], [data-native-worker-session]) [data-chat-flow] {
     & :is([data-clock='start'], [data-clock='end'], .workpai-delivery-meta) {
       opacity: var(--workpai-footer-opacity, 0);
       pointer-events: var(--workpai-footer-pointer-events, none);
@@ -818,10 +819,10 @@ body:not([data-ds-dark-theme]) [data-workpai-direct-chat] .workpai-worker-intera
 
 .workpai-chat-avatar,
 .workpai-router-turn::before,
-:is([data-workpai-main-chat], [data-workpai-direct-chat]) > [data-conversation-scroll] :not([data-native-worker-session] *) :is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering'])
+:is([data-workpai-main-chat], [data-workpai-direct-chat]) [data-conversation-scroll] :not([data-native-worker-session] *):is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering'])
   > [data-slot='conversation.chat.node'] > div:has([data-message-bubble], [data-message-attachments])::after,
-:is([data-workpai-main-chat], [data-workpai-direct-chat]) > [data-conversation-scroll] :is([data-submission-echo], [data-pending-steering]):not([data-native-worker-session] *):has([data-message-bubble], [data-message-attachments])::after,
-:is([data-workpai-main-chat], [data-workpai-direct-chat]) > [data-conversation-scroll] :not([data-native-worker-session] *) [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'])
+:is([data-workpai-main-chat], [data-workpai-direct-chat]) [data-conversation-scroll] :is([data-submission-echo], [data-pending-steering]):not([data-native-worker-session] *):has([data-message-bubble], [data-message-attachments])::after,
+:is([data-workpai-main-chat], [data-workpai-direct-chat]) [data-conversation-scroll] :not([data-native-worker-session] *)[data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'])
   > [data-slot='conversation.chat.node'] > div:has(> div > :not([data-turn-process-inline]))::before {
   position: absolute;
   inset-block-start: 0;
@@ -840,8 +841,7 @@ body:not([data-ds-dark-theme]) [data-workpai-direct-chat] .workpai-worker-intera
   user-select: none;
 }
 
-[data-workpai-direct-chat] > [data-conversation-scroll] :not([data-native-worker-session] *)
-  [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'], .workpai-router-bubble > *)
+[data-workpai-direct-chat] [data-conversation-scroll] :not([data-native-worker-session] *)[data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'], .workpai-router-bubble > *)
   > [data-slot='conversation.chat.node'] > div:has(> div > :not([data-turn-process-inline]))::before {
   content: '' / 'WorkPai Worker';
   background: var(--workpai-full-size-chat-logo);
@@ -852,7 +852,7 @@ body:not([data-ds-dark-theme]) [data-workpai-direct-chat] .workpai-worker-intera
 
 .workpai-chat-author,
 .workpai-router-turn::after,
-[data-workpai-main-chat] > [data-conversation-scroll] :not([data-native-worker-session] *) [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'])
+[data-workpai-main-chat] [data-conversation-scroll] :not([data-native-worker-session] *)[data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'])
   > [data-slot='conversation.chat.node'] > div:has(> div > :not([data-turn-process-inline]))::after {
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
@@ -865,7 +865,7 @@ body:not([data-ds-dark-theme]) [data-workpai-direct-chat] .workpai-worker-intera
   > .workpai-router-bubble > :is([data-step-process], [data-chat-running]):not([hidden], [data-holding]),
   > .workpai-router-bubble > [data-chat-flow-kind]:not([hidden]) > [data-slot='conversation.chat.node'] > *
 ) > .workpai-router-bubble,
-[data-workpai-main-chat] > [data-conversation-scroll] :not([data-native-worker-session] *) [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'], .workpai-router-bubble > *)
+[data-workpai-main-chat] [data-conversation-scroll] :not([data-native-worker-session] *)[data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning'], .workpai-router-bubble > *)
   > [data-slot='conversation.chat.node'] > div > div:has(> :not([data-turn-process-inline])) {
   min-width: 0;
   max-width: 100%;

@@ -8,6 +8,7 @@ import { readClaudeTranscript, recordedToolPreview } from './transcript.mjs';
 
 import { createTestSession } from '../test/session-fixture.mjs';
 import { createNativeWorkerHistory } from './native-history.mjs';
+import { readWorkerEntries } from './worker-history.mjs';
 
 const sessionId = 'c5694345-9749-48d3-9007-35425db6e185';
 const otherSessionId = 'b38e8e75-2ec2-403b-b930-736d675619a7';
@@ -174,6 +175,45 @@ test('reuses completed transcript rows across appends and resets after a rewrite
   assert.deepEqual((await read(options)).map(row => row.text), ['Replacement']);
 });
 
+test('live tools wait for activity and SDK results even when the transcript shows the calls first', async t => {
+  const { file, configDir, cwd, at, entry, write } = await fixture(t);
+  const session = createTestSession('live-tool-results');
+  const history = createNativeWorkerHistory({ session, projectQueue: true });
+  const options = { readTranscript: readClaudeTranscript, configDir, workspace: cwd, transcriptCache: new Map() };
+  const task = { sessionId, prompt: 'Check the page', attemptCreatedAt: at(0), status: 'running' };
+  const sync = async activity => {
+    const entries = await readWorkerEntries([{ ...task, activity }], options);
+    history.sync({ entries, task });
+  };
+  const results = () => session.snapshotEvents().filter(event => event.type === 'tool/result').map(event => event.data);
+  await write(entry(0, 'user', task.prompt), entry(1, 'assistant', [
+    { type: 'tool_use', id: 'shell', name: 'Bash', input: { command: 'echo ok' } },
+    { type: 'tool_use', id: 'write', name: 'Write', input: { file_path: 'note.txt' } },
+  ]), '');
+  await sync([]);
+  assert.equal(session.snapshotEvents().filter(event => event.type === 'tool/call').length, 2);
+  assert.equal(results().length, 0);
+  const shell = { id: 'shell', tool: 'Bash', state: 'running', startedAt: at(2), updatedAt: at(2) };
+  await sync([shell]);
+  assert.equal(results().length, 0);
+  await appendFile(file, JSON.stringify(entry(3, 'user', [
+    { type: 'tool_result', tool_use_id: 'write', is_error: true, content: 'Write denied' },
+  ])) + '\n');
+  await sync([shell]);
+  assert.equal(results().length, 1);
+  await appendFile(file, JSON.stringify(entry(4, 'user', [
+    { type: 'tool_result', tool_use_id: 'shell', content: 'ok' },
+  ])) + '\n');
+  await sync([{ ...shell, state: 'completed', updatedAt: at(4) }]);
+  assert.equal(results().length, 2);
+  task.status = 'completed';
+  await sync([]);
+  assert.deepEqual(results().map(({ message, error }) => [message.toolCallId, message.isError, message.content[0]?.text, error]), [
+    [`tool:write:${sessionId}`, true, 'Write denied', undefined],
+    [`tool:shell:${sessionId}`, false, 'ok', undefined],
+  ]);
+});
+
 test('reads Worker prompts, assistant reasoning and text, and deduplicated tool outcomes', async t => {
   const { root, cwd, at, entry, read, write } = await fixture(t);
   const reasoningTail = '细节 '.repeat(11_000) + '检查结束。';
@@ -275,6 +315,34 @@ test('replaying a withdrawn voice turn hides the SDK marker and retains actual m
     entry(5, 'assistant', [{ type: 'text', text: '正在查询三个城市。' }], { message: { model: 'fixture-model' } }),
   );
   assert.deepEqual((await read()).map(row => row.id), ['user:row-1', 'user:row-3', 'assistant:row-4', 'assistant:row-5']);
+});
+
+test('shell tool details preserve the original command and output in live and reopened conversations', async t => {
+  const { configDir, cwd, entry, at, write } = await fixture(t);
+  const commands = [
+    ['Bash', 'ego-browser skill 2>&1 | head -c 20000'],
+    ['PowerShell', '  Write-Output "token=fixture"\r\nWrite-Output "' + '长'.repeat(500) + '"  '],
+    ['mcp__workpai_workspace__pwsh', 'Get-ChildItem -LiteralPath ".\\项目"'],
+    ['mcp__workpai_workspace__bash', 'printf "%s\\n" "hello world"'],
+    ['mcp__we_hive_workspace__pwsh', 'Write-Output "archived"'],
+  ];
+  const prompt = 'Check the commands';
+  await write(entry(0, 'user', prompt), entry(1, 'assistant', commands.map(([name, command], index) => ({
+    type: 'tool_use', id: 'shell-' + index, name, input: { command, description: 'omit this field' },
+  }))), entry(2, 'user', commands.map((_, index) => ({
+    type: 'tool_result', tool_use_id: 'shell-' + index, content: 'output-' + index,
+  }))), '');
+  for (const status of ['running', 'completed']) {
+    const task = { sessionId, prompt, attemptCreatedAt: at(0), status };
+    const entries = await readWorkerEntries([task], { readTranscript: readClaudeTranscript, configDir, workspace: cwd });
+    const session = createTestSession('shell-' + status);
+    createNativeWorkerHistory({ session, projectQueue: true }).sync({ entries, task });
+    const events = session.snapshotEvents();
+    const calls = events.filter(event => event.type === 'tool/call');
+    assert.deepEqual(calls.map(event => JSON.parse(event.data.arguments)), commands.map(([, command]) => ({ command })));
+    assert.deepEqual(events.filter(event => event.type === 'tool/result').map(event => event.data.message.content[0].text),
+      commands.map((_, index) => 'output-' + index));
+  }
 });
 
 test('replays a skill search with its arguments and text result in native trajectory events', async t => {

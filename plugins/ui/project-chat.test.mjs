@@ -11,9 +11,9 @@ import { historyPage } from '../global-router/history.mjs';
 import { createRuntime } from './generated/runtime.js';
 import { createViews } from './generated/views.js';
 
-function projectChatViews(workPaiUnattendedEnabled) {
+function projectChatViews(workPaiUnattendedEnabled, createElement = React.createElement) {
   const window = { workPaiUnattendedEnabled, isWorkPaiGlobalRouter: id => id === 'marina' };
-  const require = name => name === 'react' ? { ...React,
+  const require = name => name === 'react' ? { ...React, createElement,
     useSyncExternalStore: (subscribe, read) => React.useSyncExternalStore(subscribe, read, read),
   } : new Proxy({}, {
     get: (_target, key) => {
@@ -65,6 +65,45 @@ test('Worker approval cards mount the native slot for window actions, handoff an
       assert.equal(file.description, 'sample.txt');
       assert.doesNotMatch(file.title, /undefined|Write|Edit/u);
     }
+  }
+});
+
+test('workspace command approvals show the full command and wait for a deliberate decision in both locales', async t => {
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (url, { method, body }) => {
+    sent.push([url, method, JSON.parse(body)]);
+    return Response.json({});
+  });
+  let capture;
+  const { approvalCard } = projectChatViews(false, (tag, props, ...children) => {
+    if (props?.['data-worker-approval-id']) capture = props.onKeyDownCapture;
+    return React.createElement(tag, props, ...children);
+  });
+  const command = "Write-Output '{0}'\n  Write-Output '" + 'x'.repeat(1000) + "'";
+  const path = 'C:\\Work folder';
+  const justification = 'Check a local client blocked by the sandbox.';
+  for (const [locale, consent, reason, label, decision] of [
+    ['zh', '仅此一次', '申请理由', '执行命令', 'deny'], ['en', 'once', 'Reason', 'Command', 'allow'],
+  ]) {
+    const id = 'terminal-' + locale;
+    let card;
+    renderToStaticMarkup(approvalCard({ id, tool: 'WorkspaceCommand', command, path, justification }, locale, (slot, options) => {
+      assert.equal(slot, 'conversation.approval.card');
+      card = options;
+      return options.title;
+    }));
+    assert.match(card.title, /沙箱外|outside the sandbox/u);
+    for (const text of [path, consent, reason, label, justification]) assert.ok(card.description.includes(text), text);
+    assert.ok(card.description.endsWith(command));
+    assert.equal(card.remember, undefined);
+    // The native detail pane is focusable. Its Enter shortcut must not approve a shell command.
+    let prevented = false;
+    capture({ key: 'Enter', target: { closest: () => null }, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    capture({ key: 'Enter', target: { closest: () => ({}) }, preventDefault: assert.fail });
+    assert.deepEqual(sent, []);
+    await (decision === 'allow' ? card.onAllow() : card.onReject());
+    assert.deepEqual(sent.splice(0), [['/api/worker/approvals/' + id, 'POST', { decision, conversationId: 'fixture' }]]);
   }
 });
 
@@ -455,21 +494,72 @@ test('Marina task notifications align with the reply column when collapsed and e
     }
   });
 
-test('a Worker avatar appears only when its bubble has visible content',
+test('chat avatars flank the message column inside the DSH conversation frame',
   { skip: process.env.WORKPAI_TEST_EDGE !== '1', timeout: 15_000 }, async t => {
     const browser = await chromium.launch({ channel: 'msedge' });
     t.after(() => browser.close());
     const page = await browser.newPage();
-    await page.setContent(`<main data-workpai-direct-chat>
-      <div class="workpai-router-turn" data-workpai-worker-turn>
-        <div class="workpai-router-bubble"><div data-chat-running data-holding></div></div>
+    const user = `<div data-chat-flow-kind="user"><div data-slot="conversation.chat.node">
+      <div class="user-row"><div data-slot-factory="conversation.chat.user.content" style="display:contents">
+        <div class="user-stack"><div data-message-bubble>Hello</div></div>
+      </div></div>
+    </div></div>`;
+    const frame = marina => `<main ${marina ? 'data-workpai-main-chat data-workpai-global-bubbles' : 'data-workpai-direct-chat'}>
+      <div data-slot-children="conversation.hero.frame" style="display:contents">
+        <div data-conversation-scroll><div data-chat-flow><div data-slot="conversation.chat.flow">
+          ${user}
+          <div class="workpai-router-turn" ${marina ? '' : 'data-workpai-worker-turn'}>
+            <div class="workpai-router-bubble"><div data-chat-running data-holding>1s</div></div>
+          </div>
+          <aside data-native-worker-session><div data-conversation-scroll><div data-chat-flow>${user}</div></div></aside>
+        </div></div></div>
       </div>
-    </main>`);
+    </main>`;
+    await page.setContent(frame(false) + frame(true));
     await page.addStyleTag({ content: readFileSync(new URL('./chat.css', import.meta.url), 'utf8') });
-    const turn = page.locator('[data-workpai-worker-turn]');
-    assert.equal(await turn.evaluate(el => getComputedStyle(el, '::before').content), 'none');
-    await page.locator('[data-chat-running]').evaluate(el => el.removeAttribute('data-holding'));
-    assert.match(await turn.evaluate(el => getComputedStyle(el, '::before').backgroundImage), /workpai-logo/u);
+    const avatar = (row, pseudo) => row.evaluate((el, pseudo) => {
+      const style = getComputedStyle(el, pseudo);
+      return { size: [style.width, style.height], content: style.content, image: style.backgroundImage,
+        inset: pseudo === '::before' ? style.insetInlineStart : style.insetInlineEnd,
+        padding: getComputedStyle(el).paddingInline };
+    }, pseudo);
+    for (const chat of await page.locator('main').all()) {
+      const turn = chat.locator('.workpai-router-turn');
+      const sender = await avatar(chat.locator('.user-row').first(), '::after');
+      assert.equal(sender.content, '"我"');
+      assert.deepEqual(sender.size, ['32px', '32px']);
+      assert.equal(sender.inset, '0px');
+      assert.equal(sender.padding, '42px');
+      assert.equal(await chat.locator('.user-stack').first().evaluate(el => getComputedStyle(el).maxWidth), '100%');
+      assert.equal((await avatar(turn, '::before')).content, 'none');
+      await chat.locator('[data-chat-running]').evaluate(el => el.removeAttribute('data-holding'));
+      const waiting = await avatar(turn, '::before');
+      assert.match(waiting.image, /workpai-logo/u);
+      assert.deepEqual(waiting.size, sender.size);
+      assert.equal(waiting.inset, '0px');
+      assert.equal(waiting.padding, sender.padding);
+      await chat.locator('.workpai-router-bubble').evaluate(el => {
+        el.innerHTML = `<div data-chat-flow-kind="assistant-step"><div data-slot="conversation.chat.node">
+          <div class="assistant-row"><div><p>Reply</p></div></div>
+        </div></div>`;
+      });
+      assert.deepEqual(await avatar(turn, '::before'), waiting);
+      assert.equal((await avatar(turn.locator('.assistant-row'), '::before')).content, 'none');
+      const embedded = await avatar(chat.locator('aside .user-row'), '::after');
+      assert.equal(embedded.content, 'none');
+      assert.equal(embedded.padding, '0px');
+    }
+    const userRow = page.locator('.user-row').first();
+    await page.evaluate(() => { document.documentElement.lang = 'en'; });
+    assert.equal((await avatar(userRow, '::after')).content, '"Me"');
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty('--workpai-user-avatar', 'url("/profile.png")');
+      document.documentElement.style.setProperty('--workpai-user-avatar-text', "''");
+    });
+    const profile = await avatar(userRow, '::after');
+    assert.equal(profile.content, '""');
+    assert.match(profile.image, /profile\.png/u);
+    assert.deepEqual(profile.size, ['32px', '32px']);
   });
 
 test('the final steered reply reveals elapsed time on hover while a manually opened reply stays expanded',

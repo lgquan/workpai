@@ -1,6 +1,11 @@
 export const workerAccessModes = ['read-only', 'workspace-write', 'full-access'] as const;
 export type WorkerAccess = (typeof workerAccessModes)[number];
 
+export interface ProjectPermissions {
+  lastProjectPermission: WorkerAccess;
+  conversationPermissions: Record<string, WorkerAccess>;
+}
+
 function isWorkerAccess(value: unknown): value is WorkerAccess {
   return typeof value === 'string' && (workerAccessModes as readonly string[]).includes(value);
 }

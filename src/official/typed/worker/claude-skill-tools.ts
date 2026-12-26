@@ -41,7 +41,10 @@ export const loadOfficeSkillTool = `mcp__${nativeSkillServer}__${loadOfficeSkill
 export const diagnoseAclTool = `mcp__${nativeSkillServer}__${diagnoseAcl}`;
 export const readSkillResourceTool = `mcp__${nativeSkillServer}__${readSkillResource}`;
 const diagnosisInput = z.strictObject({ path: z.string().min(1).max(4096).describe('Existing workspace-relative path where Windows rejected the expected access.') });
-const skillResourceInput = z.strictObject({ name: z.string().max(128), path: z.string().min(1).max(4096) });
+const skillResourceInput = z.strictObject({
+  name: z.string().max(128).describe('Exact name of a loaded native DSH skill, e.g. office-xlsx.'),
+  path: z.string().min(1).max(4096).describe('Text file path relative to the native skill directory.'),
+});
 const skillAuthorServer = 'workpai_skill_author';
 export const planSkillActions = ['list', 'search', 'read', 'use'] as const;
 const planSkillGuidance = [
@@ -53,7 +56,7 @@ const planSkillGuidance = [
 const skillDiscoveryGuidance = [
   '开始处理用户请求时，先弄清用户想达成什么、已有信息是否足够，以及接下来需要做什么。需要补齐关键需求时，把澄清需求作为下一步。',
   '优先使用用户明确指定的个人技能。所有系统技能均已默认加载。未指定其他技能且任务适用系统技能时，直接遵循对应说明，跳过 search、use 和 Skill。仅按需调用工具。写操作须有本轮用户授权且当前模式允许。计划模式只读。',
-  '以下查找规则仅适用于个人技能。按用户目标和下一步动作判断当前会话已挂载的技能是否适用。有合适的就调用 Skill。用户明确指定技能时可直接用 use 加载。',
+  '以下查找规则适用于个人技能和已启用的外部技能。外部技能只读，仅本轮加载，按返回的 id 区分同名技能。按用户目标和下一步动作判断当前会话已挂载的技能是否适用。有合适的就调用 Skill。用户明确指定技能时可直接用 use 加载。',
   '其余情况下，在回答、提问或执行前用 search 搜索一次。query 写用户想做的事、交付物或领域，nextStep 写接下来实际要做的事。',
   '两个字段各写 10～20 个不同的相关词组，用逗号分隔，每个字段都包含中文和英文。用相关同义词补足覆盖，优先采用技能描述中常见的术语。',
   '比较返回的最多 10 个候选，挑与当前任务最相关的技能，用 use 加载并参考。无合适候选就继续处理当前请求。用户明确要看清单或数量时才用不带 query 的 list。同一意图沿用本轮的查找结果。',
@@ -105,7 +108,7 @@ export function bindSkillTools(
     const shape = skillInputShape(actions, Boolean(projectSkills), reviewPlan);
     return { [skillAuthorServer]: createSdkMcpServer({
       name: skillAuthorServer, alwaysLoad: true,
-      tools: [tool(skillToolName, [projectSkills && '用 search 查找个人技能，用 use 将已启用的技能加载到当前会话。', !reviewPlan && skillAuthoringGuide,
+      tools: [tool(skillToolName, [projectSkills && '用 search 查找个人技能和外部技能，用 use 按 id 加载已启用的技能。', !reviewPlan && skillAuthoringGuide,
         'list 返回技能清单、total 与分页信息。'].filter(Boolean).join(' '), shape,
         jsonToolResult<SkillInput>(args => projectSkills && args.action === 'use' ? useSkill(args.id) : skillManager(args)))],
     }) };
@@ -149,7 +152,8 @@ export function bindSkillTools(
                 return { content: [{ type: 'text', text: nativeSkillInstructions(skill, python) }] };
               } catch (error) { return toolError(error); }
             }, { annotations: { readOnlyHint: true } })] : []),
-          ...(resourceSkills.size || usingOffice ? [tool(readSkillResource, 'Read a text reference relative to a DSH skill loaded for this request.',
+          ...(resourceSkills.size || usingOffice ? [tool(readSkillResource,
+            'Read a text reference from a loaded native DSH skill only. For worker-skills: plugins, use Read with the absolute path in the mounted skill directory.',
             skillResourceInput.shape, async (input, context) => {
               try {
                 const args = resourceInput(input);

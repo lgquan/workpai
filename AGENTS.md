@@ -29,7 +29,7 @@ Keep DSH customizations in the repository's adapters and plugins so dependency r
 - Keep coding work in the originating project session. Route file edits and terminal calls through the host's session permission checks.
 - When changing plan mode, verify that requesting revisions keeps the plan under review and approval starts execution with the session's permissions.
 - Scope project assistant lookups and shared tasks to the active workspace. Respect the project recording setting when the Worker writes progress.
-- Route WeChat messages into Marina's existing conversation and return replies to the originating chat. Desktop task notifications require an explicit WeChat follow-up or an eligible unread result under the opt-in **Reminders while away** setting. Recheck the original binding and run before sending.
+- Route WeChat messages into Marina's existing conversation and return replies to the originating chat. Keep Windows completion notices local. Sending a task update to WeChat requires an explicit WeChat follow-up or an eligible unread result under the opt-in **Reminders while away** setting. Recheck the original binding and run before sending.
 
 ## Desktop UI
 

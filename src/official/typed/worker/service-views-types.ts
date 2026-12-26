@@ -1,10 +1,11 @@
-import type { WorkerAccess } from './access.js';
+import type { ProjectPermissions, WorkerAccess } from './access.js';
 import type { BackgroundTask } from './background-state.js';
 import type { createLocalServices } from './claude-services.js';
 import type { SkillFiles } from './claude-skills.js';
 import type { ExecutionState } from './execution-status.js';
 import type { GatewayRequestSample } from './gateway-activity.js';
 import type { createWorkerModels, WorkerModelBinding, WorkerModelSelection } from './models.js';
+import type { ExternalSettings } from './service-external-skills.js';
 import type { WorkerUsage } from './usage.js';
 import type { WorkerHistoryOptions, WorkerHistoryRecord, WorkerTurnMetric, snapshotHistory } from './worker-history.js';
 import type { WorkerProgressTask, groupSubagentProgress } from './worker-progress.js';
@@ -128,7 +129,7 @@ type TaskReader = {
   latest(scope: Pick<ViewTask, 'workspace' | 'workerId' | 'conversationId'>): ViewTask | undefined;
   select(scope?: TaskScope): ViewTask[];
 };
-export interface ViewState {
+export interface ViewState extends ExternalSettings, ProjectPermissions {
   workers: ViewWorker[];
   members: Member[];
   reports: Conversation[];
@@ -139,7 +140,6 @@ export interface ViewState {
   projectDrafts?: Conversation[];
   projectSkills?: Record<string, string[]>;
   projectPlans?: Record<string, Plan>;
-  projectPermissions: Record<string, WorkerAccess>;
 }
 type Draft = ViewState & { tasks: { remove(id: string): void } };
 type Interaction = { id: string; taskId: string; workerId: string; workerName: string; createdAt: string };
@@ -178,7 +178,7 @@ export interface WorkerViewDependencies {
   workerAccess(state: ViewState, task: ViewTask, worker: WorkerIdentity, conversationId: string): WorkerAccess;
   projectWorker: ViewWorker;
   projectWorkerWorkspace(cwd?: string): Workspace | undefined;
-  projectAccess(state: ViewState, workspace: Workspace): WorkerAccess;
+  projectAccess(state: ViewState, conversationId: string, workspace: Workspace): WorkerAccess;
   registeredWorkspace(cwd?: string): Workspace | undefined;
   usableWorkspace(cwd: string): Promise<string>;
   workspaces(): Workspace[];

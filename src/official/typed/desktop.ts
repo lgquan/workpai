@@ -1,4 +1,4 @@
-import { app, Notification, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, nativeTheme, powerMonitor, protocol, safeStorage, screen, session, shell } from 'electron';
+import { app, Notification, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, protocol, safeStorage, screen, session, shell } from 'electron';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { readFile, stat, writeFile, rm } from 'node:fs/promises';
@@ -15,9 +15,11 @@ import { createSidebarBrowserHistory, registerBrowserHistory } from './sidebar-b
 import { createShellTray, shellIcon } from './shell-icons.js';
 import { browserPreviewScheme, createBrowserPreview } from './browser-preview.js';
 import { createDocumentPreviews, documentPreviewScheme } from './document-preview.js';
-import { officialDataDirectory, prepareWorkerDataDirectory, workerDataDirectory } from './data-directory.js';
+import { officialDataDirectory, prepareWorkerDataDirectory } from './data-directory.js';
 import { createDiagnostics } from './diagnostics.js';
-import { skillFile } from './worker/skill-files.js';
+import { registerSkillFile } from './desktop-skill-file.js';
+import { createCompletionBadge, createDesktopCompletionNotifier } from './desktop-completion.js';
+import { taskbarIconBitmap } from './taskbar-icon.js';
 
 const applicationInfo = z.object({ version: z.string(), runtime: z.string().optional(), launcher: z.number().optional() });
 const browserRequest = z.object({ workspace: z.string(), input: z.unknown(), fingerprint: z.string() });
@@ -89,6 +91,8 @@ export function bindDesktop({
   let host: ReturnType<typeof superviseHost>;
   let hostNotice: Notification | undefined;
   let desktopLanguage: string | undefined;
+  const language = () => desktopLanguage || app.getPreferredSystemLanguages()[0] || app.getSystemLocale();
+  let completionBadge: ReturnType<typeof createCompletionBadge> | undefined;
   let window: BrowserWindow;
   let sidebarBrowser: ReturnType<typeof bindSidebarBrowser>;
   const sidebarBrowserHistory = createSidebarBrowserHistory(join(dataRoot, 'browser', 'history.json'),
@@ -185,7 +189,7 @@ export function bindDesktop({
       hostNotice?.close();
       hostNotice = undefined;
       if (healthy || state === 'recovering' || !Notification.isSupported()) return;
-      const zh = (desktopLanguage || app.getPreferredSystemLanguages()[0] || app.getSystemLocale()).startsWith('zh');
+      const zh = language().startsWith('zh');
       const body = state === 'unresponsive'
         ? (zh ? '本地服务暂时没有响应，正在等待恢复。' : 'Waiting for the local service to respond.')
         : (zh ? '本地服务已断开，请重新启动 WorkPai。' : 'The local service disconnected. Please restart WorkPai.');
@@ -198,6 +202,12 @@ export function bindDesktop({
   }
 
   function registerIpc() {
+    const conversationId = (id: unknown): id is string => typeof id === 'string' && id.length > 0 && id.length <= 256;
+    ipcMain.on('official:conversation-view', (event, id: unknown, removed: unknown = []) => {
+      if (!completionBadge || senderWindow(event) !== window || (id !== null && !conversationId(id))
+          || !Array.isArray(removed) || removed.length > 512 || !removed.every(conversationId)) return;
+      completionBadge.view(id, removed);
+    });
     ipcMain.handle('official:desktop-settings', async (event, action: unknown, arg: unknown, value: unknown) => {
       if (!window || senderWindow(event) !== window) throw new Error('Invalid settings request');
       if (action === 'surface') return surfaceReady();
@@ -255,16 +265,7 @@ export function bindDesktop({
       }
       if (await shell.openPath(path)) throw new Error('无法打开项目文件夹。');
     });
-    ipcMain.handle('official:skill-file', async (event, id: unknown, action: unknown) => {
-      if (!window || senderWindow(event) !== window || (action !== 'open' && action !== 'reveal')) {
-        throw new Error('技能文件请求无效。');
-      }
-      const file = await skillFile(join(workerDataDirectory(dataRoot), 'claude'), typeof id === 'string' ? id : undefined);
-      if (!file) return '找不到已安装的技能文件。';
-      if (action === 'open') return await shell.openPath(file) ? '无法打开技能文件。' : '';
-      shell.showItemInFolder(file);
-      return '';
-    });
+    registerSkillFile(ipcMain, event => Boolean(window) && senderWindow(event) === window, host.fetch, shell);
     ipcMain.handle('official:open-knowledge-folder', async (event, library: unknown, kind: unknown, id: unknown) => {
       if (!window || senderWindow(event) !== window || typeof library !== 'string' || typeof kind !== 'string'
           || (id !== null && typeof id !== 'string')) throw new Error('知识库文件夹请求无效。');
@@ -509,6 +510,11 @@ export function bindDesktop({
       webPreferences: { preload, sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: true,
         autoplayPolicy: 'no-user-gesture-required' },
     });
+    if (process.platform === 'win32') {
+      completionBadge = createCompletionBadge(window,
+        count => nativeImage.createFromBitmap(taskbarIconBitmap(count), { width: 16, height: 16 }),
+        language, () => void diagnostics.write('warn', 'app.desktop.completion-badge', { category: 'app', outcome: 'failed' }));
+    }
     if (restore?.bounds) {
       const bounds = restore.bounds;
       if (bounds.width >= 720 && bounds.height >= 520 && screen.getAllDisplays().some(({ workArea }) =>
@@ -522,11 +528,15 @@ export function bindDesktop({
     configureContents(window, mainUrl);
     window.webContents.on('before-input-event', onVoiceKey);
     window.webContents.on('did-attach-webview', (_event, guest) => guest.on('before-input-event', onVoiceKey));
+    function resetDocument() {
+      completionBadge?.view(null);
+      documentPreviews.clear();
+    }
     window.webContents.on('did-start-navigation', event => {
-      if (event.isMainFrame && !event.isSameDocument) documentPreviews.clear();
+      if (event.isMainFrame && !event.isSameDocument) resetDocument();
     });
     window.webContents.on('did-finish-load', () => sendUpdateStatus(settings.updateAvailable));
-    window.webContents.on('render-process-gone', documentPreviews.clear);
+    window.webContents.on('render-process-gone', resetDocument);
     window.webContents.once('destroyed', documentPreviews.clear);
     window.on('close', event => {
       if (quitting) return;
@@ -798,9 +808,20 @@ export function bindDesktop({
         notice.on('click', showWindow);
         notice.show();
       };
+      const notifyCompletion = createDesktopCompletionNotifier({
+        Notification, language,
+        get badge() { return completionBadge; },
+        mainWindow: () => quitting || installing ? undefined : window,
+        voiceFocused: () => voiceCall?.browser.isFocused() === true,
+        open(conversationId) {
+          showWindow();
+          sendWindowState('official:open-conversation', conversationId);
+        },
+        failed: () => void diagnostics.write('warn', 'app.desktop.completion-notice', { category: 'app', outcome: 'failed' }),
+      });
       host = superviseHost({
-        start: onChange => startHostProcess(createDesktopIdleWatch, dataRoot, credentialCrypto, bundledNode, handleBrowser, notifyProject,
-          systemPaths, { powerMonitor, onChange }),
+        start: onChange => startHostProcess(createDesktopIdleWatch, dataRoot, credentialCrypto, bundledNode, handleBrowser,
+          { notifyProject, notifyCompletion }, systemPaths, { powerMonitor, onChange }),
         canRestart: () => windowReady && !quitting && !installing && !voiceCall,
         onChange: reportHostHealth,
         onRestart: () => sendWindowState('official:host-restarted'),

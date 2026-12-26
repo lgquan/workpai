@@ -78,6 +78,14 @@ type LogMessage = { type: Level; name: string; sn: string | number; args?: unkno
 interface LogSink { write(level: Level, event: string, fields: Fields): unknown }
 const eventShape = z.looseObject({ timestamp: z.string(), category: z.string(), sessionId: z.string().optional() });
 
+// Keep original shell input in the conversation and omit it from shareable diagnostics.
+function diagnosticRow(row: Transcript): Transcript {
+  const args = row.arguments;
+  if (!row.tool || !args || typeof args !== 'object' || !('command' in args)) return row;
+  const { command: _command, ...rest } = args;
+  return { ...row, arguments: Object.keys(rest).length ? rest : undefined };
+}
+
 function parseEvent(line: string): z.infer<typeof eventShape> {
   // Validate the line while preserving the original property order. The
   // diagnostic export is byte-for-byte derived from the stored JSONL, so
@@ -263,7 +271,8 @@ export function createDiagnostics(dataRoot: string, component: string, { now = D
         for (const sessionId of selection.sessionIds) {
           request.signal.throwIfAborted();
           const transcript = await readSession(sessionId, selected.range, { includeTools: selection.includeTools, signal: request.signal });
-          for (const row of transcript) {
+          for (const entry of transcript) {
+            const row = diagnosticRow(entry);
             rows.push({ sessionId, timestamp: row.timestamp, role: row.role,
               ...(row.text && { text: row.text.slice(0, 500) }),
               ...(row.tool && { tool: row.tool, target: row.target,
@@ -293,7 +302,7 @@ export function createDiagnostics(dataRoot: string, component: string, { now = D
           const lines = [];
           let contentBytes = 0;
           for (const row of transcript) {
-            const line = JSON.stringify(row);
+            const line = JSON.stringify(diagnosticRow(row));
             contentBytes += Buffer.byteLength(line) + 1;
             if (contentBytes + selected.bytes > exportSizeLimit) throw new Error('export-too-large');
             lines.push(line);

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { WorkerCompletion } from './worker-completion.js';
 
 // JSON is the common denominator of Electron and the separately shipped Node runtime.
 // The gateway and browser adapters validate their own application-specific payloads.
@@ -33,6 +34,9 @@ export const toDesktop = z.discriminatedUnion('type', [
   z.object({ type: z.literal('host-pong'), id: z.number() }),
   z.object({ type: z.literal('desktop-idle-watch'), id, enabled: z.boolean() }),
   z.object({ type: z.literal('project-followup'), text: z.string() }),
+  z.object({ type: z.literal('worker-completed'), notice: z.object({
+    conversationId: z.string().min(1).max(256), title: z.string().max(128).optional(), preview: z.string().max(320).optional(),
+  }) }),
   z.object({ type: z.literal('crypto-request'), cryptoId: id, operation: z.string(), value: z.unknown().optional() }),
   z.object({ type: z.literal('browser-check-request'), id, request: z.unknown() }),
   z.object({ type: z.literal('browser-check-cancel'), id }),
@@ -59,11 +63,15 @@ export type SystemPaths = Partial<Record<'desktop' | 'downloads' | 'documents' |
 export type BrowserApproval = (details: unknown, signal: AbortSignal) => Promise<boolean>;
 export type BrowserRequest = (request: unknown, signal: AbortSignal, approve?: BrowserApproval) => Promise<unknown>;
 
-export interface HostOptions {
+export interface DesktopNotifications {
+  notifyProject(text: string): void;
+  notifyCompletion(notice: WorkerCompletion): void;
+}
+
+export interface HostOptions extends DesktopNotifications {
   dataRoot: string;
   desktopPath?: string;
   systemPaths: SystemPaths;
-  notifyProject(text: string): void;
   watchIdle(id: string, enabled: boolean): void;
   credentialCrypto: CredentialCrypto;
   checkBrowser: BrowserRequest;

@@ -18,8 +18,17 @@
 
 1. Electron 提供窗口与本地静态资源。独立 Node.js 进程运行 Harness 工作区和设置服务。桌面入口见 [main.mjs](../src/main.mjs)。
 2. 项目会话的用户输入进入 Worker 队列。Claude Agent SDK 管理项目对话正文、上下文续接和工具执行。稳定的 [Claude 执行入口](../src/official/worker/claude.mjs)负责装配严格 TypeScript 实现和仍需保留的运行时适配器。
-3. 宿主根据项目权限和本轮执行上限接入文件补丁和受限终端。稳定的 JS 适配器调用严格类型化的 Worker 模块和 [DSH 工作区工具](../src/official/worker/dsh-workspace-tools.mjs)。运行状态、轨迹、审批和交付结果通过[桌面 UI 插件](../plugins/ui/)展示。
+3. 宿主根据会话权限和本轮执行上限接入文件补丁和受限终端。稳定的 JS 适配器调用严格类型化的 Worker 模块和 [DSH 工作区工具](../src/official/worker/dsh-workspace-tools.mjs)。运行状态、轨迹、审批和交付结果通过[桌面 UI 插件](../plugins/ui/)展示。
 4. 开启项目记录时，Worker 可将进度、方案和证据写入[项目任务表](../plugins/project-tasks/)。同一工作区的会话共用任务表，项目助手在本工作区内查阅原文和任务。
+5. [宿主](../src/official/typed/worker-completion.ts)将桌面提交与成功回执配对，按运行编号读取本轮最终回复，向 Electron 发送会话编号、可选的标题和两行预览。[主进程](../src/official/typed/desktop-completion.ts)在应用处于后台时更新 Windows 任务栏角标并尝试发出系统通知。[主窗口](../plugins/ui/typed/client.ts)只回传正在显示的会话编号和被归档、移除的编号。主进程结合窗口焦点维护本次运行的待查看集合。详见[完成提醒](guide.md#跟进正在执行的任务)。
+
+## 外部技能
+
+每次进入「已安装」，[发现模块](../src/official/typed/worker/external-skills.ts)都会以只读方式扫描 `~/.agents/skills`，支持其中的本地目录联接和符号链接，按实际目录去重。[技能服务](../src/official/typed/worker/service-external-skills.ts)忽略旧配置中的额外目录及其授权。新发现和恢复引用的技能默认停用。启用时记录逻辑入口、实际目录及 `SKILL.md` 和可选文件 `agents/openai.yaml` 的内容摘要。
+
+Worker 按需回读已启用的入口，复核实际目录和内容摘要。使用时仅装入本轮临时插件，个人技能库不保存副本。用户在[技能页](guide.md#技能)管理启用状态和引用。技能发现、启用和挂载均不预检 CLI 或 MCP 服务。工具调用遵循当前会话权限。
+
+Windows 下，宿主在启动 Worker SDK 进程或工作区命令时读取[搜索路径](../src/official/typed/worker/worker-search-path.ts)。模块保留启动时继承的目录顺序，追加最新系统和用户 `PATH` 中的本机绝对目录，读取失败时沿用原路径。全局环境变量和已运行的程序保持不变。
 
 ## 任务跟进与恢复
 

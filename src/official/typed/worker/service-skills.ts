@@ -2,6 +2,8 @@ import { unlink } from 'node:fs/promises';
 import type { ClaudeWorkerOptions } from './claude-worker.js';
 import type { bindClaudeSkills } from './claude-skills.js';
 import { WorkerError } from './errors.js';
+import { isExternalSkillId } from './external-skills.js';
+import { createExternalSkills, type ExternalOptions, type ExternalSettings } from './service-external-skills.js';
 import { assertSkillImportAuthorized, editPersonalSkill, publishPersonalSkill, requestedSkillActions } from './skill-authoring.js';
 import { readSkillMarkdown, skillFile } from './skill-files.js';
 import { collectSkillImport, installPersonalSkill, removeImportedSkill } from './skill-import.js';
@@ -21,13 +23,13 @@ interface SkillOptions {
   signal: AbortSignal;
   skillTarget?: string;
 }
-interface SkillSettings { anySearchEnabled?: boolean; disabledSkills?: string[] }
+interface SkillSettings extends ExternalSettings { anySearchEnabled?: boolean; disabledSkills?: string[] }
 export interface ServiceSkillState extends SkillSettings {
   workers: { skills: string[] }[];
   projectSkills?: Record<string, string[]>;
   tasks: { select(scope: TaskScope): { config?: { skills?: string[] } }[] };
 }
-interface ServiceSkillDependencies {
+interface ServiceSkillDependencies extends ExternalOptions {
   configDir: string;
   getState(): ServiceSkillState;
   requireOpen(): void;
@@ -38,6 +40,7 @@ interface ServiceSkillDependencies {
 
 export function createServiceSkills(deps: ServiceSkillDependencies) {
   const { configDir, getState, requireOpen, usableWorkspace, transaction, listClaudeWorkerSkills } = deps;
+  const external = createExternalSkills(deps);
 
   async function marketSnapshot(draft: SkillSettings = getState()) {
     const state = await readMarketState(configDir, marketSkill.id, skillEnabled(marketSkill.id, draft));
@@ -45,6 +48,7 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
   }
 
   function skillEnabled(id: string, draft: SkillSettings = getState()) {
+    if (isExternalSkillId(id)) return Boolean(external.enabledGrant(id, draft));
     return id === marketSkill.id ? draft.anySearchEnabled !== false : !draft.disabledSkills?.includes(id);
   }
 
@@ -60,9 +64,9 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
     ids, draft = getState(), ...ranking
   }: SkillRanking & { ids?: readonly string[]; draft?: SkillSettings } = {}) {
     const installed = ids ?? await listClaudeWorkerSkills(configDir);
-    const available = await Promise.all(installed.filter(id => skillEnabled(id, draft))
+    const available = await Promise.all(installed.filter(id => !isExternalSkillId(id) && skillEnabled(id, draft))
       .map(id => installedSkillInfo(configDir, id).catch(() => undefined)));
-    return rankWorkerSkills(available.filter(row => row !== undefined), query, ranking);
+    return rankWorkerSkills([...available.filter(row => row !== undefined), ...await external.available(draft, ids)], query, ranking);
   }
 
   async function installedSkillRows(draft: SkillSettings = getState()) {
@@ -73,7 +77,7 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
   async function marketSkills(draft: SkillSettings = getState()) {
     const installed = await installedSkillRows(draft);
     const installedIds = new Set(installed.map(skill => skill.id));
-    const rows = [...installed, ...marketEntries.filter(skill => !installedIds.has(skill.id))];
+    const rows = [...installed, ...marketEntries.filter(skill => !installedIds.has(skill.id)), ...await external.rows(draft)];
     return Promise.all(rows.map(async row => {
       if (row.id === marketSkill.id || !('marketplace' in row) || !row.marketplace) return row;
       const state = await readMarketState(configDir, row.id, skillEnabled(row.id, draft));
@@ -91,11 +95,11 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
     }
     if (scope === 'market') return listMarketSkills(configDir, skillEnabled, query, offset, limit);
     const term = query?.trim().toLowerCase();
-    const matches = (await installedSkillRows()).filter(skill => (!enabledOnly || (skill.installed && skill.enabled))
+    const matches = [...await installedSkillRows(), ...await external.available(getState())].filter(skill => (!enabledOnly || (skill.installed && skill.enabled))
       && (!term || [skill.id, skill.name, skill.description, skill.category].some(value => value?.toLowerCase().includes(term))));
     const skills = matches.slice(offset, offset + limit).map(({ id, name, description = '', installed, enabled }) => ({
       id, name, description: description.slice(0, 1000), ...(description.length > 1000 && { descriptionTruncated: true }),
-      installed, enabled,
+      installed, enabled, ...(isExternalSkillId(id) && { external: true }),
     }));
     const nextOffset = offset + skills.length;
     return { skills, total: matches.length, offset, limit, hasMore: nextOffset < matches.length,
@@ -103,13 +107,20 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
   }
 
   async function skillDetails(id: string) {
+    if (isExternalSkillId(id)) {
+      const skill = await external.resolveEnabled(id);
+      if (!skill) throw new WorkerError('外部技能未启用或当前不可用。', 404);
+      return { id, markdown: skill.markdown };
+    }
     const path = await skillFile(configDir, id);
     if (!path) throw new WorkerError('该技能尚未安装。', 404);
     return { id, markdown: await readSkillMarkdown(path) };
   }
 
   async function removeSkill(draft: ServiceSkillState, id: string) {
-    if (id === marketSkill.id) {
+    if (isExternalSkillId(id)) {
+      await external.detach(draft, id);
+    } else if (id === marketSkill.id) {
       await uninstallMarketSkill(configDir);
       draft.anySearchEnabled = false;
     } else {
@@ -118,6 +129,10 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
       if (!await removeImportedSkill(path)) await unlink(path);
       draft.disabledSkills = [...new Set([...(draft.disabledSkills ?? []), id])];
     }
+    unbindSkill(draft, id);
+  }
+
+  function unbindSkill(draft: ServiceSkillState, id: string) {
     for (const worker of draft.workers) worker.skills = worker.skills.filter(name => name !== id);
     const projectSkills = draft.projectSkills ?? {};
     for (const [conversationId, ids] of Object.entries(projectSkills)) {
@@ -159,6 +174,9 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
     requireOpen();
     signal.throwIfAborted();
     const { action, id, ids, scope, source: path, resources } = input;
+    if (id && isExternalSkillId(id) && action !== 'read') {
+      throw new WorkerError('外部技能为只读引用，请在「已安装」中管理。', 403);
+    }
     if ((scope !== undefined && scope !== 'library' && scope !== 'market')
       || (scope === 'market' && action !== 'install' && action !== 'list')
       || (ids !== undefined && (action !== 'install' || scope !== 'market'))
@@ -224,7 +242,13 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
     });
   }
 
+  function desktopSkillFile(id: string, revision?: string) {
+    if (isExternalSkillId(id)) return external.reviewedFile(id, revision);
+    return skillFile(configDir, id);
+  }
+
   async function marketSkillDetails(id = marketSkill.id) {
+    if (isExternalSkillId(id)) return { markdown: (await external.find(id)).markdown };
     const { markdown } = await skillDetails(id);
     return { markdown };
   }
@@ -249,10 +273,21 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
     });
   }
 
-  async function setMarketSkill(enabled: boolean, id = marketSkill.id) {
+  async function restoreExternalSkill(id: string) {
     return transaction(async draft => {
       requireOpen();
-      if (enabled && !await skillFile(configDir, id)) {
+      external.restore(draft, id);
+      return marketSkills(draft);
+    });
+  }
+
+  async function setMarketSkill(enabled: boolean, id = marketSkill.id, revision?: string) {
+    return transaction(async draft => {
+      requireOpen();
+      if (isExternalSkillId(id)) {
+        await external.toggle(draft, id, enabled, revision);
+        if (!enabled) unbindSkill(draft, id);
+      } else if (enabled && !await skillFile(configDir, id)) {
         const result = await installOne(draft, id);
         if (!result.verified) throw new WorkerError(result.issue ?? '请检查市场安装状态。', 409);
       } else await toggleSkill(draft, enabled, id);
@@ -262,7 +297,8 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
 
   return {
     skillEnabled, skillCatalog, findWorkerSkills, marketSkills, listSkills, skillDetails, manageSkills,
-    marketSkillDetails, repairMarketSkill, removeMarketSkill, setMarketSkill,
+    marketSkillDetails, repairMarketSkill, removeMarketSkill, setMarketSkill, restoreExternalSkill, externalSources: external.externalSources,
+    desktopSkillFile, resolveExternalSkill: external.resolveEnabled,
   };
 }
 

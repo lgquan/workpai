@@ -3,12 +3,14 @@ import { relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { ModelSelection, QueueAction } from '@deepseek-ai/dsh-api-session-controller/types';
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
-import { limitWorkerAccess, permitsWorkerAccess, workerAccessModes, type WorkerAccess } from './access.js';
+import { limitWorkerAccess, permitsWorkerAccess, workerAccessModes, type ProjectPermissions, type WorkerAccess } from './access.js';
 import type { ChatInput, ChatInputMessage } from './chat-input.js';
 import type { ClaudeWorkerEvent } from './claude-worker.js';
 import { WorkerError } from './errors.js';
 import type { ExecutionState } from './execution-status.js';
+import { displaySkillReferences } from './external-skills.js';
 import type { createWorkerModels, WorkerModelBinding } from './models.js';
+import type { ExternalSettings } from './service-external-skills.js';
 import { chatInput, requiredText, taskTitle } from './service-values.js';
 import type { WorkerHistoryRecord } from './worker-history.js';
 import { cancellationFields, conflictsWithRun, eligibleForFollowUp } from './worker-scheduler.js';
@@ -86,10 +88,9 @@ interface Task extends WorkerHistoryRecord, Partial<Reasoning> {
   transferredToTaskId?: string;
   planDecision?: { action: 'revise' } | { action: ReviewAction; inputId: string };
 }
-type State = {
+type State = ExternalSettings & ProjectPermissions & {
   tasks: { get(id: string): Task | undefined; select(scope: TaskScope): Task[] };
   projectPlans?: Record<string, Plan>;
-  projectPermissions: Record<string, WorkerAccess>;
 };
 type Draft = State & { tasks: { put(task: Task): void; remove(id: string): void } };
 type Session = {
@@ -133,7 +134,7 @@ export interface WorkerAdmissionDependencies {
   slashSkillNames(text: string): readonly string[];
   browserTargets: { delete(id: string): void };
   bindBrowser(conversationId: string, input: Input, signal?: AbortSignal): Promise<void>;
-  projectAccess(state: State, workspace?: Workspace): WorkerAccess;
+  projectAccess(state: State, conversationId: string, workspace?: Workspace): WorkerAccess;
   registeredWorkspace(path: string): Workspace | undefined;
   usableWorkspace(cwd: string): Promise<string>;
   projectWorkerWorkspace(cwd: string): Workspace | undefined;
@@ -175,6 +176,20 @@ function workerInput({ id, text = '', imageAttachments, fileAttachments, replyGu
     ...(imageAttachments?.length && { imageAttachments }), ...(fileAttachments?.length && { fileAttachments }),
     ...(replyGuidance && { replyGuidance }), ...(fromProjectComposer && { fromProjectComposer: true }),
     ...(!hasAttachments && prompt === '/compact' && { manualCompact: true }) };
+}
+
+function projectInputTitle(input: Input, draft: Draft) {
+  if (!input.fromProjectComposer) return taskTitle(input.text, input.text);
+  const names: Record<string, string> = {};
+  const text = displaySkillReferences(input.text, id => {
+    const name = draft.externalSkills?.enabled[id]?.name ?? input.externalSkillNames?.[id];
+    if (name) names[id] = name;
+    return name;
+  });
+  // Keep only the names referenced by this submission, including after a queue edit.
+  if (Object.keys(names).length) input.externalSkillNames = names;
+  else delete input.externalSkillNames;
+  return taskTitle(text, text);
 }
 
 function sameWorkerInput(left: Input, right: Input) {
@@ -270,7 +285,7 @@ export function createWorkerAdmission(deps: WorkerAdmissionDependencies) {
         || input.fileAttachments?.length || slashSkillNames(input.text).length || /(^|\s)@技能:/u.test(input.text)) return;
     if (input.planModeId !== runtime.planModeId || !sameModel(submission.model, active.model)
         || submission.reasoningEffort !== active.reasoningEffort || submission.config.access !== runtime.access
-        || projectAccess(draft, registeredWorkspace(active.workspace)) !== runtime.access) return;
+        || projectAccess(draft, active.conversationId, registeredWorkspace(active.workspace)) !== runtime.access) return;
     input.steered = true;
     if (!active.chatInputs) throw new Error('Worker 数据格式无效。');
     active.chatInputs.push(input);
@@ -319,7 +334,7 @@ export function createWorkerAdmission(deps: WorkerAdmissionDependencies) {
         const record: Task = {
           id: input.id, workerSessionId: workerSessionId(records) ?? input.id, workerId, workerName: worker.name, conversationId,
           origin: 'direct', workspace, model, prompt: input.text, initialAccess: effective.access,
-          ...(workerId === projectWorkerId && { submissionId: input.id, title: taskTitle(input.text, input.text), queuedBehindWork }),
+          ...(workerId === projectWorkerId && { submissionId: input.id, title: projectInputTitle(input, draft), queuedBehindWork }),
           config: { prompt: worker.prompt, skills: worker.skills, access: effective.access },
           ...attemptReasoning(effective, model, selection),
           chatInputs: [input], attemptInputId: input.id, status: 'queued', phase: 'queued',
@@ -350,13 +365,13 @@ export function createWorkerAdmission(deps: WorkerAdmissionDependencies) {
             || !workspaceRegistry?.get(project.id)?.sessionIds.includes(conversationId)) throw new WorkerError('项目范围已变化。', 409);
         if (delegation.access) {
           if (!workerAccessModes.includes(delegation.access)) throw new WorkerError('无效的项目权限。');
-          draft.projectPermissions[project.id] = delegation.access;
+          draft.conversationPermissions[conversationId] = delegation.access;
         }
       }
       const override = workerOverride(draft, conversationId, workerId);
       const effective = sessionWorker(worker, override);
       if (workerId === projectWorkerId) {
-        effective.access = limitWorkerAccess(projectAccess(draft, registeredWorkspace(workspace)), accessLimit);
+        effective.access = limitWorkerAccess(projectAccess(draft, conversationId, registeredWorkspace(workspace)), accessLimit);
         const plan = enterPlan ? enablePlan(draft, conversationId, workspace, records) : planState(draft, conversationId);
         if (plan && relative(plan.workspace, workspace) !== '') throw new WorkerError('计划不属于当前工作区。', 409);
         if (planDecision) {
@@ -533,7 +548,7 @@ export function createWorkerAdmission(deps: WorkerAdmissionDependencies) {
       const input = workerInput({ ...message, fromProjectComposer: true }, true);
       const { duplicate } = await submitWorkerMessage({ conversationId, workerId: projectWorkerId, cwd, input,
         resolveModel, signal, delegation: { workspaceId, access, model, checkAdmission } });
-      return { duplicate: Boolean(duplicate), runId: input.id, access: projectAccess(getState(), registeredWorkspace(cwd)) };
+      return { duplicate: Boolean(duplicate), runId: input.id, access: projectAccess(getState(), conversationId, registeredWorkspace(cwd)) };
     },
     async createWorkerSession({ conversationId, workerId, cwd, id, text, imageAttachments, fileAttachments,
       fromProjectComposer, resolveModel, signal, accessLimit, mode, resumeFrom, resumeLanguage, delegation }: SessionRequest) {
@@ -685,7 +700,7 @@ export function createWorkerAdmission(deps: WorkerAdmissionDependencies) {
           const text = requiredText(action.content.map(part => part.text).join('\n'), 16_000, '消息');
           input.text = text;
           queued.prompt = text;
-          queued.title = taskTitle(text, text);
+          queued.title = projectInputTitle(input, draft);
         }
         return queued;
       }, active => {

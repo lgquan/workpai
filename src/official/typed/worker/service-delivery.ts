@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { interruptBackground, recordBackground, type WorkerBackgroundEvent } from './background-state.js';
+import { displaySkillReferences } from './external-skills.js';
 import { interruptWorkerSubagents, type WorkerProgressTask } from './worker-progress.js';
 import { projectWorkerId, projectWorkerName } from './worker-session.js';
 import { measuredWorkerToolTime } from './performance.js';
@@ -29,8 +30,11 @@ interface DeliveryOptions {
 const activityLimit = 20;
 
 export function publicTask(task: Task) {
-  const { workerId, workerName, id, prompt, followUp, status, progress, result, summary, error, conversationId, workspace,
+  const { workerId, workerName, id, followUp, status, progress, result, summary, error, conversationId, workspace,
     createdAt, attemptCreatedAt, updatedAt, sessionId, model, usage } = task;
+  const first = task.chatInputs?.[0];
+  const prompt = workerId === projectWorkerId && first?.fromProjectComposer
+    ? displaySkillReferences(task.prompt, id => first.externalSkillNames?.[id]) : task.prompt;
   const projectStage = task.projectPlanning ? 'planning' : task.projectReview ? 'review'
     : task.projectExecutionId ? task.sourceEvidence ? 'rework' : 'development' : undefined;
   return {

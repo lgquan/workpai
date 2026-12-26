@@ -4,9 +4,9 @@
 
 WorkPai is a local-first AI workspace for software projects on Windows. Write and review code with WorkPai Worker, find past decisions with the project assistant, or talk to Marina, your personal assistant, by voice or through WeChat.
 
-**Source v0.3.1** · [Download latest Windows release](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js `^24.22.3` or `>=26.13.1` for source builds · Requires your own API key
+**Source v0.3.2** · [Download latest Windows release](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js `^24.22.3` or `>=26.13.1` for source builds · Requires your own API key
 
-The [source changes](CHANGELOG.md) may be ahead of the latest Windows release. To try v0.3.1 alongside an installed version, use a [separate data folder](CONTRIBUTING_en-US.md#isolated-test-data). If you switch back, use v0.3.1 or later to uninstall multi-file skills created in this version.
+The [source changes](CHANGELOG.md) may be ahead of the latest Windows release. To try v0.3.2 alongside an installed version, use a [separate data folder](CONTRIBUTING_en-US.md#isolated-test-data). After upgrading, check the default permission for new conversations. If you switch back to v0.3.1 or earlier, recheck each project’s permissions before starting work.
 
 ## Quick start
 
@@ -18,6 +18,8 @@ npm run dev
 ```
 
 The development command compiles the host and plugins before launching Electron. Use `npm run typecheck` for static checks, `npm run build` to create runtime JavaScript, and `npm test` for the runtime regression suite. See the [English contribution guide](CONTRIBUTING_en-US.md) for the full workflow.
+
+On Windows, the first launch caches a copy of Electron with the WorkPai icon in `%LOCALAPPDATA%\workpai\dev-electron`. The taskbar and Notification Center identify source builds as **WorkPai Dev** and installed builds as **WorkPai**.
 
 New features and product modules use strict TypeScript by default, with runtime JavaScript produced by the build. Bootstraps, build scripts, compatibility adapters, and dynamic boundaries are documented exceptions. See the [development and contribution guide](CONTRIBUTING_en-US.md) for the source layout and review expectations.
 
@@ -59,17 +61,20 @@ Create the provider and select the model in a project conversation. Your provide
 | Organize the sidebar | Right-click a project folder to favorite the whole project. In **Chats**, you can favorite individual conversations. Pin items independently in **Favorites**, **Projects** and **Chats**. |
 | Manage archived chats | Search or filter **Archive** to read past conversations. Unarchive one to continue, or select multiple chats for permanent deletion. |
 | Check daily usage | Hover over a day on the home screen for tokens and model requests. You can hide the 53-week heatmap in General settings. |
+| Get notified while using another app | When a project or chat finishes successfully in the background, Windows plays the system sound and shows the conversation title and first two nonempty lines of the final reply. Notification Center may retain this preview. Click the notification to open the conversation. The taskbar badge counts conversations with unseen results. |
 | Follow a running task | Open the conversation menu and select **Ask Marina to follow up**. Choose desktop or WeChat for this run. |
 | Get a preview while away | Link WeChat and message Marina once. Enable **Settings → Bots → WeChat → Reminders while away** for new desktop tasks. WorkPai can send an unread result preview after three idle minutes following completion. |
 | Save a reply exactly as written | In a conversation with write access, ask “Save the first code block from your previous reply as index.html.” |
 | Get a file in WeChat | With WorkPai running and online, ask Marina to send a file from your PC to your linked WeChat account. The limit is 24 MiB per file. |
 | Start a temporary chat | Press **Ctrl+Alt+N** or select **Chats** and click the new chat button at the top right. Each chat has its own working folder, permissions and memory. New folders are grouped by creation year and month under `%USERPROFILE%\WorkPai\Chats\YYYY\MM\`. |
-| Write and review code | Choose a model for each conversation and set file permissions once per project. Ask WorkPai Worker to propose a change, implement it, and run tests. |
+| Write and review code | Choose a model for each conversation. Ask WorkPai Worker to propose a change, implement it, and run tests. |
+| Set file permissions | Choose a permission level above the message box. It applies to the current chat and becomes the default for new chats in any project and new temporary chats, even after a restart. Starting a new chat uses the default even when WorkPai reuses a blank draft. Reopening or restoring a chat keeps its saved permissions. |
 | Find a past decision | Search **Memory** (记忆) within a conversation or across the project. The project assistant can also look up original messages and tasks. |
 | Track progress | Open **Tasks** (任务) to review progress, next steps, and supporting evidence. You and the Worker can both update the board. |
 | Use tools and reference material | Select **+** in the message box to choose a skill, an MCP connector, or a knowledge base authorized for the project. The skill marketplace installs skills bundled with the source. |
+| Use local skills from other apps | Each time you open **Skills → Installed**, WorkPai scans `~/.agents/skills` for external skills. Under **External skills**, review the source and instructions before enabling a skill. New and restored skills start disabled. The Worker loads enabled skills on demand for the current turn. Files stay in the source folder. [Instructions in Chinese](docs/guide.md#技能) |
 | Explore built-in skills | Open **Skills → System** to read the instructions for all eight skills. Project conversations and temporary chats load them all by default. Try `Create a skill for this weekly report workflow and include the template` or `Install code-review and tdd`. Ask Marina how to use a feature in this version. |
-| Delegate a task | Ask Marina to start or continue a task in a project or temporary chat and report back on the desktop or in WeChat. Specify a configured model if needed. Permission changes apply to the whole project. |
+| Delegate a task | Ask Marina to start or continue a task in a project or temporary chat and report back on the desktop or in WeChat. You can specify a configured model. Permissions you specify through Marina apply only to that conversation and leave the default unchanged. |
 | Find past conversations | Ask Marina to look up earlier messages by keyword and date or check the original wording of a memory. Scroll up to load older conversations. |
 | Talk to Marina | Click the otter on the home screen or at the top left. Configure a voice service for calls, or link WeChat under **Settings → Bots** (设置 → 机器人). Messages from WeChat appear in the same Marina conversation on your desktop. |
 

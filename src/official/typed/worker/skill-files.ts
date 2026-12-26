@@ -14,6 +14,10 @@ export function hasSkillFileError(error: unknown, ...codes: string[]): boolean {
     && typeof error.code === 'string' && codes.includes(error.code);
 }
 
+export function sensitiveSkillResource(path: string) {
+  return /(?:^|\/)(?:id_(?:rsa|dsa|ecdsa|ed25519)|(?:credentials?|secrets?|api[_-]?key|passwords?|tokens?)(?:\.[^/]+)?|[^/]+\.(?:pem|pfx|p12|key|kdbx|env))$/iu.test(path);
+}
+
 export function portableSkillPath(path: string) {
   return path.split('/').every(part => /^[\w-][\w.-]{0,119}$/u.test(part) && !part.endsWith('.')
     && !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/iu.test(part));
@@ -66,7 +70,7 @@ export function parseSkillMarkdown(markdown: string): { name?: string; descripti
   return { name: field('name'), description: field('description'), body };
 }
 
-export async function stageSkillResources(source: string, target: string, signal?: AbortSignal) {
+export async function stageSkillResources(source: string, target: string, signal?: AbortSignal, external = false) {
   const resources: string[] = [];
   let count = 1;
   let total = 0;
@@ -77,6 +81,10 @@ export async function stageSkillResources(source: string, target: string, signal
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       signal?.throwIfAborted();
       const relativePath = relativeDirectory + entry.name;
+      if (external) {
+        if (!relativeDirectory && (!entry.isDirectory() || !['assets', 'references', 'scripts'].includes(entry.name))) continue;
+        if (sensitiveSkillResource(relativePath)) continue;
+      }
       if (relativePath === 'SKILL.md' || !portableSkillPath(relativePath)) continue;
       if (entry.isDirectory()) {
         await visit(relativePath + '/');

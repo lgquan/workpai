@@ -373,14 +373,19 @@ test('diagnostic export includes selected session content only after a separate 
     sessionIds: ['session-1'], includeConversation: true, includeTools: true };
   const readSession = async () => [
     { id: 'user:1', timestamp: '2026-12-08T12:00:00.000Z', role: 'user', text: '请检查这段错误。' },
-    { id: 'tool:1', timestamp: '2026-12-08T12:00:01.000Z', role: 'tool', tool: 'Read', text: '工具返回摘要。' },
+    { id: 'tool:1', timestamp: '2026-12-08T12:00:01.000Z', role: 'tool', tool: 'Read', arguments: { limit: 50 }, text: '工具返回摘要。' },
+    { id: 'tool:2', timestamp: '2026-12-08T12:00:02.000Z', role: 'tool', tool: 'Bash',
+      arguments: { command: 'echo local-command-only' }, text: '命令结果。' },
   ];
   const preview = await diagnostics.handleRequest(new Request('http://local/api/workpai-diagnostics/preview', {
     method: 'POST', headers: { 'x-workpai-diagnostics': '1', 'content-type': 'application/json' },
     body: JSON.stringify(selection),
   }), { readSession });
   assert.equal(preview.status, 200);
-  assert.equal((await preview.json()).rows.length, 2);
+  const { rows } = await preview.json();
+  assert.equal(rows.length, 3);
+  assert.deepEqual(JSON.parse(rows[1].arguments), { limit: 50 });
+  assert.doesNotMatch(JSON.stringify(rows), /local-command-only/u);
 
   const response = await diagnostics.handleRequest(new Request('http://local/api/workpai-diagnostics/export', {
     method: 'POST', headers: { 'x-workpai-diagnostics': '1', 'content-type': 'application/json' },
@@ -388,5 +393,9 @@ test('diagnostic export includes selected session content only after a separate 
   }), { readSession });
   const files = unzipSync(new Uint8Array(await response.arrayBuffer()));
   assert.ok(files['sessions/session-1.jsonl']);
-  assert.match(strFromU8(files['sessions/session-1.jsonl']), /工具返回摘要/u);
+  const transcript = strFromU8(files['sessions/session-1.jsonl']);
+  assert.match(transcript, /工具返回摘要/u);
+  assert.match(transcript, /命令结果/u);
+  assert.match(transcript, /"limit":50/u);
+  assert.doesNotMatch(transcript, /local-command-only/u);
 });

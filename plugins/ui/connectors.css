@@ -134,6 +134,23 @@
 }
 .workpai-connector-card[data-view=installed] .workpai-connector-title { padding-inline-end: 82px; }
 .workpai-connector-subtitle { display: block; color: var(--wh-muted); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
+.workpai-skill-source {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+  line-height: 20px;
+}
+.workpai-skill-source > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.workpai-skill-source > span:first-child:not(:only-child) { max-width: 55%; }
+.workpai-skill-source[data-status=unavailable] > span:last-child { color: var(--dsw-alias-state-warn-primary); }
+.workpai-connector-main .workpai-connector-subtitle:has(.workpai-skill-source) + small {
+  margin-top: 2px;
+  -webkit-line-clamp: 1;
+}
 .workpai-connector-status {
   display: inline-flex;
   align-items: center;
