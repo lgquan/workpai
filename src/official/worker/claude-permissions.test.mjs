@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { sdkMemoryOptions, sdkWorkerOptions } from '../generated/worker/claude-options.js';
 import { sdkPermissions } from '../generated/worker/claude-permissions.js';
+import { bindToolPolicy } from '../generated/worker/claude-tool-policy.js';
+import { manageSkillTool } from './claude-skill-tools.mjs';
 import { normalizeWorkerAnswers, normalizeWorkerQuestions } from './user-questions.mjs';
 
 function policy(signal, overrides = {}) {
@@ -91,6 +93,47 @@ test('question callbacks discard model answers and reject repeated or cancelled 
   assert.equal((await ask('one')).behavior, 'deny');
   assert.equal((await ask('cancel', cancel.signal)).behavior, 'deny');
   assert.deepEqual(requested, ['one', 'cancel']);
+});
+
+test('Worker queries apply the current model window on resume without overriding memory or unconfigured SDK defaults', t => {
+  const runtime = { abortController: new AbortController(), cwd: '/test', model: 'custom', env: {}, mcpServers: {} };
+  const options = contextWindow => sdkWorkerOptions({ ...runtime, contextWindow, resume: 'existing-session',
+    guidance: 'test', skills: [], tools: [], disallowedTools: [], projectWorker: true }, policy(t.signal, {}));
+  for (const capacity of [100_000, 272_000, 1_000_000]) {
+    const { settings, resume, env } = options(capacity);
+    assert.equal(settings.autoCompactWindow, capacity);
+    assert.equal(settings.autoCompactEnabled, true);
+    assert.equal(resume, 'existing-session');
+    assert.equal(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, undefined);
+  }
+  for (const capacity of [32_768, 65_536]) {
+    const { settings, env } = options(capacity);
+    assert.equal(settings.autoCompactWindow, 100_000);
+    assert.equal(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, String(capacity / 1_000));
+    assert.deepEqual(runtime.env, {});
+  }
+  for (const capacity of [undefined, NaN, -1, 0, 100_000.5, Infinity]) {
+    assert.equal(options(capacity).settings.autoCompactWindow, undefined);
+    assert.equal(options(capacity).env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, undefined);
+  }
+  const memory = sdkMemoryOptions({ ...runtime, contextWindow: 272_000, allowedTools: [], persistSession: false, systemPrompt: 'test' });
+  assert.equal(memory.settings.autoCompactWindow, undefined);
+});
+
+test('SDK permissions reject retired skill searches and unknown actions in ordinary and plan turns', async t => {
+  const createToolPolicy = bindToolPolicy({ manageSkillTool, isSidebarBrowserTool: () => false });
+  for (const reviewPlan of [false, true]) {
+    const { decisionFor } = createToolPolicy({
+      signal: t.signal, access: 'full-access', projectWorker: true, reviewPlan, skills: [], officeNames: [],
+      skillManager: () => {}, projectSkills: { enabled: () => true },
+    });
+    const { canUseTool } = sdkPermissions(policy(t.signal, { decide: decisionFor }));
+    const check = async action => (await canUseTool(manageSkillTool, { action }, { signal: t.signal })).behavior;
+    assert.equal(await check('search'), 'deny');
+    assert.equal(await check('unrecognized'), 'deny');
+    for (const action of ['list', 'read', 'use']) assert.equal(await check(action), 'allow');
+    assert.equal(await check('install'), reviewPlan ? 'deny' : 'allow');
+  }
 });
 
 test('query options isolate memory and plan tools, preserving the SDK interruption reason', async t => {

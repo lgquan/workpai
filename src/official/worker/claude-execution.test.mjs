@@ -51,6 +51,20 @@ test('only the final background reply settles delivery and consumes the last mat
   assert.equal(outcome().text, 'Done');
 });
 
+test('only an automatic main boundary reports completion before the reply without accepting another input', async t => {
+  const { consume, events } = fixture(t.signal);
+  const boundary = { type: 'system', subtype: 'compact_boundary', uuid: 'boundary',
+    compact_metadata: { trigger: 'auto', post_tokens: 14_926 } };
+  await consume(run({ type: 'system', subtype: 'status', status: 'compacting' },
+    { ...boundary, parent_tool_use_id: 'agent' }, { type: 'system', subtype: 'status', status: null },
+    boundary, assistant('answer'), result));
+  assert.deepEqual(events.filter(event => event.type === 'auto-compact'), [
+    { type: 'auto-compact', id: 'boundary', usedTokens: 14_926 },
+  ]);
+  assert.ok(events.findIndex(event => event.type === 'auto-compact') < events.findIndex(event => event.type === 'assistant'));
+  assert.equal(events.filter(event => event.type === 'chat-input').length, 1);
+});
+
 test('a manual compact requires a main boundary and drops all pre-compaction samples', async t => {
   const boundary = { type: 'system', subtype: 'compact_boundary', compact_metadata: { post_tokens: 41 } };
   const contexts = new Map([['prior', { usedTokens: 700 }]]);

@@ -17,6 +17,8 @@ export type VoiceTaskMessageId = string
 
 export type VoiceInteractionMode = 'speech-shell' | 'frontend-agent'
 
+export type VoiceTtsFailureCode = 'FREE_TIER_ONLY' | 'NO_AUDIO' | 'UNAVAILABLE' | 'NOT_CONFIGURED'
+
 export interface VoiceConversationItem {
   readonly role: 'user' | 'assistant'
   readonly text: string
@@ -194,7 +196,7 @@ export type VoiceProviderEvent =
   | { readonly type: 'task.spoken'; readonly taskId: VoiceTaskId; readonly text: string }
   | { readonly type: 'task.spoken.updated'; readonly taskId: VoiceTaskId; readonly text: string }
   | { readonly type: 'task.spoken.failed'; readonly taskId: VoiceTaskId }
-  | { readonly type: 'error'; readonly message: string; readonly recoverable?: true }
+  | { readonly type: 'error'; readonly message: string; readonly recoverable?: true; readonly ttsCode?: VoiceTtsFailureCode }
   | { readonly type: 'closed'; readonly reason?: string }
 
 export type OperationMode = 'hold' | 'continuous'

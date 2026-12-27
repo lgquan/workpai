@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { sdkMainEvent, sdkToolInputDelta } from '../generated/worker/claude-messages.js';
 import { parseWorkerHandoff } from './handoff.mjs';
 import { createChatInput } from './chat-input.mjs';
@@ -109,6 +110,9 @@ test('Claude execution status distinguishes a new model request, a retry, and it
 test('Claude compaction status can end without mistaking unrelated statuses for a model response', () => {
   const compacting = { type: 'system', subtype: 'status', status: 'compacting' };
   const inactive = { type: 'system', subtype: 'status', status: null, permissionMode: 'default' };
+  assert.equal(sdkExecutionEvent({ ...compacting, parent_tool_use_id: 'child' }, null), undefined);
+  assert.equal(sdkExecutionEvent({ ...inactive, parent_tool_use_id: 'child' }, 'compacting'), undefined);
+  assert.equal(sdkExecutionEvent({ ...compacting, parent_tool_use_id: 'child', status: 'requesting' }, 'compacting'), undefined);
   assert.deepEqual(sdkExecutionEvent(compacting, null), { type: 'execution', stage: 'compacting' });
   assert.deepEqual(sdkExecutionEvent(inactive, 'compacting'), { type: 'execution', stage: null });
   assert.deepEqual(sdkExecutionEvent({ type: 'system', subtype: 'compact_boundary' }, 'compacting'),
@@ -177,6 +181,168 @@ test('Worker transcript streams readable reasoning and visible text and acknowle
   assert.deepEqual(events.at(-1), { type: 'chat-turn', inputIds: ['first', 'follow-up'], status: 'completed', output: 'Result',
     assistantId: 'msg_1', assistantIds: ['msg_1'], usage: { inputTokens: 23, outputTokens: 4, cacheReadTokens: 8,
       cacheWriteTokens: 3, reasoningTokens: 2, complete: true } });
+});
+
+function mockTranscriptClock(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.mock.method(performance, 'now', () => Date.now());
+  return async ms => {
+    t.mock.timers.tick(ms);
+    await setImmediate();
+  };
+}
+
+async function startTranscriptBurst(kind, { signal, beforeEmit } = {}) {
+  const events = [];
+  const observe = createSdkChatTranscript(new Set(['input']), async event => {
+    await beforeEmit?.(event);
+    events.push(event);
+  }, undefined, undefined, undefined, signal);
+  const send = event => observe({ type: 'stream_event', parent_tool_use_id: null, event });
+  await send({ type: 'message_start', message: { id: 'msg_1' } });
+  await send({ type: 'content_block_start', index: 0, content_block: { type: kind, [kind]: 'First' } });
+  await send({ type: 'content_block_delta', index: 0, delta: { type: kind + '_delta', [kind]: ' part' } });
+  return { events, observe, send };
+}
+
+for (const [kind, type] of [['thinking', 'chat-reasoning'], ['text', 'chat-text']]) {
+  test(`SDK ${kind} publishes the latest partial during a pause without waiting for another frame`, async t => {
+    const advance = mockTranscriptClock(t);
+    const { events, send } = await startTranscriptBurst(kind);
+    assert.deepEqual(events, [{ type, id: 'msg_1', text: 'First', partial: true }]);
+    await advance(80);
+    await send({ type: 'content_block_delta', index: 0, delta: { type: kind + '_delta', [kind]: '.' } });
+    await advance(20);
+    assert.deepEqual(events.slice(1), [{ type, id: 'msg_1', text: 'First part.', partial: true }]);
+    await send({ type: 'message_stop' });
+    assert.deepEqual(events.slice(2), [{ type, id: 'msg_1', text: 'First part.', partial: false }]);
+  });
+}
+
+test('SDK block end and tool start flush pending text immediately without settling the message', async t => {
+  const advance = mockTranscriptClock(t);
+  for (const boundary of [
+    { type: 'content_block_stop', index: 0 },
+    { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'tool', name: 'Glob', input: {} } },
+  ]) {
+    const { events, send } = await startTranscriptBurst('text');
+    await send(boundary);
+    assert.deepEqual(events.slice(1), [{ type: 'chat-text', id: 'msg_1', text: 'First part', partial: true }]);
+    await advance(200);
+    assert.equal(events.length, 2);
+    await send({ type: 'message_stop' });
+    assert.deepEqual(events.slice(2), [{ type: 'chat-text', id: 'msg_1', text: 'First part', partial: false }]);
+  }
+});
+
+test('SDK pending updates cannot reappear after message completion, replacement or turn failure', async t => {
+  const advance = mockTranscriptClock(t);
+  for (const boundary of ['complete', 'replace', 'fail']) {
+    const { events, send, observe } = await startTranscriptBurst('thinking');
+    if (boundary === 'complete') {
+      await send({ type: 'message_stop' });
+      assert.deepEqual(events.at(-1), { type: 'chat-reasoning', id: 'msg_1', text: 'First part', partial: false });
+    } else if (boundary === 'replace') {
+      await send({ type: 'message_start', message: { id: 'msg_2' } });
+      await send({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: 'New' } });
+      assert.equal(events.at(-1).id, 'msg_2');
+    } else {
+      await observe({ type: 'result', subtype: 'error_during_execution', errors: ['cancelled'] });
+      assert.equal(events.at(-1).status, 'failed');
+    }
+    const count = events.length;
+    await advance(200);
+    assert.equal(events.length, count, boundary);
+  }
+});
+
+test('a non-streaming retry owns the result and cannot revive an earlier partial', async t => {
+  const advance = mockTranscriptClock(t);
+  const { events, observe } = await startTranscriptBurst('text');
+  await observe({ type: 'assistant', uuid: 'retry-block', message: { id: 'msg_2', content: [{ type: 'text', text: 'New' }] } });
+  await advance(200);
+  await observe({ type: 'result', subtype: 'success', result: 'New' });
+  assert.deepEqual(events.filter(event => event.type === 'chat-text').map(event => [event.text, event.partial]),
+    [['First', true], ['New', false]]);
+  assert.equal(events.at(-1).assistantId, 'msg_2');
+});
+
+test('SDK cancellation, retry and compaction discard pending updates only for the main request', async t => {
+  const advance = mockTranscriptClock(t);
+  for (const boundary of [
+    { type: 'system', subtype: 'api_retry' },
+    { type: 'system', subtype: 'status', status: 'compacting' },
+    { type: 'system', subtype: 'compact_boundary' },
+    { type: 'assistant', error: 'overloaded' },
+  ]) {
+    const { events, observe } = await startTranscriptBurst('thinking');
+    await observe(boundary);
+    await advance(200);
+    assert.deepEqual(events, [
+      { type: 'chat-reasoning', id: 'msg_1', text: 'First', partial: true },
+      { type: 'chat-interrupted', id: 'msg_1' },
+    ]);
+  }
+  const task = new AbortController();
+  const stopped = await startTranscriptBurst('text', { signal: task.signal });
+  task.abort();
+  await advance(200);
+  assert.deepEqual(stopped.events.map(event => event.text), ['First']);
+  const active = await startTranscriptBurst('text');
+  await active.observe({ type: 'system', subtype: 'api_retry', parent_tool_use_id: 'child' });
+  await advance(200);
+  assert.deepEqual(active.events.map(event => event.text), ['First', 'First part']);
+});
+
+test('SDK finalization waits for an asynchronous partial and propagates delivery errors', async t => {
+  const advance = mockTranscriptClock(t);
+  const writing = Promise.withResolvers();
+  const { events, observe } = await startTranscriptBurst('text', {
+    beforeEmit: event => event.partial && event.text === 'First part' ? writing.promise : undefined,
+  });
+  await advance(100);
+  const result = observe({ type: 'result', subtype: 'success', result: 'First part' });
+  await advance(100);
+  assert.equal(events.length, 1);
+  writing.resolve();
+  await result;
+  assert.deepEqual(events.map(event => event.partial ?? event.status), [true, true, false, 'completed']);
+  const broken = await startTranscriptBurst('text', {
+    beforeEmit(event) { if (event.text === 'First part') throw new Error('partial failed'); },
+  });
+  await advance(100);
+  await assert.rejects(broken.send({ type: 'message_stop' }), /partial failed/u);
+});
+
+test('SDK message end cancels pending partials before an asynchronous input receipt', async t => {
+  const advance = mockTranscriptClock(t);
+  const receipt = Promise.withResolvers();
+  const { events, observe } = await startTranscriptBurst('text', {
+    beforeEmit: event => event.type === 'chat-input' ? receipt.promise : undefined,
+  });
+  const done = observe({ type: 'stream_event', user_message_uuid: 'input', event: { type: 'message_stop' } });
+  await setImmediate();
+  await advance(200);
+  receipt.resolve();
+  await done;
+  assert.deepEqual(events.map(event => event.partial ?? event.type), [true, 'chat-input', false]);
+  assert.equal(events.at(-1).text, 'First part');
+});
+
+test('SDK cancellation during a receipt or final delivery cannot settle the turn as completed', async t => {
+  const advance = mockTranscriptClock(t);
+  for (const boundary of ['chat-input', 'chat-reasoning']) {
+    const task = new AbortController();
+    const { events, observe, send } = await startTranscriptBurst('thinking', {
+      signal: task.signal,
+      beforeEmit(event) { if (event.type === boundary && !event.partial) task.abort(); },
+    });
+    await send({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: 'Reply' } });
+    await observe({ type: 'result', subtype: 'success', result: 'Reply', user_message_uuid: 'input' });
+    await advance(200);
+    assert.equal(events.at(-1).type, boundary);
+    assert.equal(events.some(event => event.type === 'chat-turn'), false);
+  }
 });
 
 test('tool input progress and incomplete frames never finish a turn or expose arguments', async () => {

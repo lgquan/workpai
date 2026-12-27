@@ -91,6 +91,30 @@ test('SDK retries detach the prior request and preserve the original error on re
   assert.deepEqual(status.failure(new Error()), { error: 'Unsupported reasoning' });
 });
 
+test('retry labels distinguish a silent request from an interrupted reply within the same turn', () => {
+  const { runtime, model, sdk, status } = fixture();
+  model('start', 0);
+  model('end', 1, { httpStatus: 502, diagnostic: 'stream-interrupted' });
+  sdk('retrying-model', 2, { attempt: 1 });
+  assert.equal(runtime.execution.retryReason, 'retry');
+  assert.equal(status.failure(new Error()).diagnostic, 'stream-interrupted');
+  model('start', 3, { requestId: 'second' });
+  assert.equal(runtime.execution.retryReason, 'retry');
+  model('output', 4, { requestId: 'second', outputKind: 'text' });
+  assert.equal(runtime.execution.retryReason, undefined);
+  model('end', 5, { requestId: 'second', diagnostic: 'stream-interrupted' });
+  sdk('retrying-model', 6, { attempt: 2 });
+  assert.equal(runtime.execution.retryReason, 'stream-interrupted');
+  model('start', 7, { requestId: 'third' });
+  assert.equal(runtime.execution.retryReason, 'stream-interrupted');
+  model('end', 8, { requestId: 'third', diagnostic: 'stream-interrupted' });
+  model('start', 9, { requestId: 'fourth' });
+  assert.equal(runtime.execution.retryReason, 'retry');
+  model('output', 10, { requestId: 'fourth', outputKind: 'reasoning' });
+  assert.equal(runtime.execution.stage, 'receiving-reasoning');
+  assert.equal(status.retryCandidate(), undefined);
+});
+
 test('only transient failures before the first output can be retried', () => {
   for (const httpStatus of [408, 429, 500, 502, 503, 504, 529]) {
     const { status, model } = fixture();

@@ -27,12 +27,12 @@ interface ContextRecord {
 const priceMessage = estimateMessage as (message: { role: unknown; content: Message['content'] }) => number;
 const priceTools = estimateToolsTokens as (request: { tools?: unknown }) => number;
 
-// Keep protocol-specific fields such as tool calls and replayed reasoning, but
-// count only the reference for media whose token cost depends on the provider.
-function withoutMediaBytes(_key: string, value: unknown) {
+// Media and encrypted replay have no reliable text-to-token conversion.
+function withoutOpaqueBytes(key: string, value: unknown) {
+  if (key === 'encrypted_content') return undefined;
   const record = propertyRecord(value);
   if (record?.type === 'base64') return { type: 'base64', media_type: record.media_type };
-  if (record?.type === 'image_url') return { type: 'image_url' };
+  if (record?.type === 'image_url' || record?.type === 'input_image') return { type: record.type };
   return value;
 }
 
@@ -43,10 +43,11 @@ function messageWeight({ role, content, ...fields }: Record<string, unknown>) {
     if (block == null) continue;
     const record = propertyRecord(block);
     if (typeof block === 'string') text.push({ type: 'text', text: block });
-    else if (record?.type === 'text' && typeof record.text === 'string') text.push({ type: 'text', text: record.text });
-    else text.push({ type: 'text', text: JSON.stringify(block, withoutMediaBytes) });
+    else if ((record?.type === 'text' || record?.type === 'input_text' || record?.type === 'output_text')
+      && typeof record.text === 'string') text.push({ type: 'text', text: record.text });
+    else text.push({ type: 'text', text: JSON.stringify(block, withoutOpaqueBytes) });
   }
-  if (Object.keys(fields).length) text.push({ type: 'text', text: JSON.stringify(fields, withoutMediaBytes) });
+  if (Object.keys(fields).length) text.push({ type: 'text', text: JSON.stringify(fields, withoutOpaqueBytes) });
   return priceMessage({ role, content: text });
 }
 
@@ -54,14 +55,23 @@ export function measureRequestContext(input: unknown, usedTokens: number | undef
   if (usedTokens === undefined || !Number.isSafeInteger(usedTokens) || usedTokens <= 0) return undefined;
   try {
     const body = propertyRecord(input);
-    if (!body || !Array.isArray(body.messages)) return { usedTokens };
-    let system = body.system ? messageWeight({ role: 'system', content: body.system }) : 0;
+    if (!body) return { usedTokens };
+    const responses = body.messages === undefined;
+    const entries = responses
+      ? typeof body.input === 'string' ? [{ role: 'user', content: body.input }] : body.input
+      : body.messages;
+    if (!Array.isArray(entries)) return { usedTokens };
+    const instructions = responses ? body.instructions : body.system;
+    let system = instructions ? messageWeight({ role: 'system', content: instructions }) : 0;
     let messages = 0;
-    for (const entry of body.messages) {
+    for (const entry of entries) {
       const message = propertyRecord(entry);
       if (!message) return { usedTokens };
       if (message.role === 'system' || message.role === 'developer') system += messageWeight(message);
-      else messages += messageWeight(message);
+      else if (!responses || message.role === 'user' || message.role === 'assistant'
+        || message.type === 'function_call' || message.type === 'function_call_output' || message.type === 'reasoning') {
+        messages += messageWeight(message);
+      } else return { usedTokens };
     }
     if (!messages) return { usedTokens };
     const tools = priceTools({ tools: body.tools });

@@ -28,13 +28,6 @@ for (const protocol of ['openai-completions', 'anthropic-messages']) {
     const shellFile = join(cwd, 'skill-shell.txt');
     const inlineCommand = `echo ran > "${shellFile.replaceAll('\\', '/')}"`;
     const skillMarkdown = `---\nname: ${skillId}\ndescription: Guide requirements clarification and sharpen a design plan\n---\n\nClarify website launch goals.\n\n!\`${inlineCommand}\`\n`;
-    const websiteQuery = '产品官网, 建站, 落地页, 静态网站, 前端, product website, landing page, frontend, marketing site, product showcase';
-    const websiteSteps = [
-      '澄清产品信息', '确认页面范围', '评估交付形式', '梳理品牌定位', '对齐验收目标', '确认资料来源',
-      'understand the target audience', 'identify existing product assets', 'verify the expected delivery format',
-      'define the initial content boundaries', 'confirm the main conversion goal', 'outline the stakeholder discovery interview',
-      'requirements clarification', 'design plan',
-    ];
     const skillCalls = checkSkills ? [
       { tool: 'mcp__workpai_help__lookup_workpai_help', input: { query: '知识库授权' }, check(result) {
         const answer = JSON.parse(result.content[0].text);
@@ -44,32 +37,15 @@ for (const protocol of ['openai-completions', 'anthropic-messages']) {
       { tool: skillTool, input: { action: 'list', scope: 'market', query: '代码审查' }, check(result) {
         assert.ok(JSON.parse(result.content[0].text).skills.some(item => item.id === 'code-review'));
       } },
-      { tool: skillTool, input: { action: 'search', query: '官网 前端 website frontend' }, check(result) {
-        assert.equal(result.is_error, true);
-        assert.match(JSON.stringify(result.content), /下一步动作（nextStep）/u);
-      } },
       { tool: skillTool, input: { action: 'list', query: '官网 前端 website frontend' }, check(result) {
         assert.equal(result.is_error, true);
-        assert.match(JSON.stringify(result.content), /用 search/u);
+        assert.doesNotMatch(JSON.stringify(result.content), /search|nextStep/u);
       } },
       { tool: skillTool, input: {
-        action: 'search', query: websiteQuery, nextStep: [...websiteSteps.slice(0, 9), websiteSteps[0]].join(', '),
+        action: 'search', query: '产品官网, 建站, 落地页, 静态网站, 前端, product website, landing page, frontend, marketing site, product showcase',
+        nextStep: '澄清需求, 确认页面范围, 验收目标, 资料来源, 目标用户, requirements clarification, design plan, interview, discovery, audience',
       }, check(result) {
         assert.equal(result.is_error, true);
-        assert.match(JSON.stringify(result.content), /10～20 个不同的相关词组/u);
-      } },
-      { tool: skillTool, input: {
-        action: 'search', query: websiteQuery,
-        nextStep: Array.from({ length: 21 }, (_, index) => `term ${index + 1}`).join(', '),
-      }, check(result) {
-        assert.equal(result.is_error, true);
-        assert.match(JSON.stringify(result.content), /10～20 个不同的相关词组/u);
-      } },
-      { tool: skillTool, input: {
-        action: 'search', query: websiteQuery,
-        nextStep: websiteSteps.join('，'),
-      }, check(result) {
-        assert.deepEqual(JSON.parse(result.content[0].text).skills.map(skill => skill.id), [skillId]);
       } },
       { tool: skillTool, input: { action: 'list' }, check(result) {
         assert.deepEqual(JSON.parse(result.content[0].text).skills.map(skill => skill.id), [skillId]);
@@ -120,20 +96,22 @@ for (const protocol of ['openai-completions', 'anthropic-messages']) {
       const resultId = toolResult?.tool_call_id ?? toolResult?.tool_use_id;
       const rejectedWrite = Boolean(deniedWriteId && deniedWriteId === resultId);
       const tryDeniedWrite = !authorized && !deniedWriteId;
-      if (checkSkills && tryDeniedWrite) {
-        const guidance = JSON.stringify(request.system);
+      if (tryDeniedWrite) {
+        const guidance = JSON.stringify(request.system ?? request.messages.filter(message => message.role === 'system'));
         for (const id of ['skill-creator', 'skill-installer', 'office', 'diagnose-windows-sandbox-acl',
           'computer-use', 'workpai-help', 'task-settings', 'independent-review']) {
           assert.equal(guidance.split(`<skill_content name=\\"${id}\\">`).length - 1, 1, id);
         }
         assert.ok(!toolNames.includes('mcp__workpai_native_skills__diagnose_windows_sandbox_acl'));
-        const actions = tools.find(tool => tool.name === skillTool).input_schema.properties.action.enum;
-        assert.deepEqual(actions, ['list', 'search', 'read', 'use']);
-        assert.match(guidance, /在回答、提问或执行前用 search 搜索一次/u);
-        assert.match(guidance, /query 写用户想做的事、交付物或领域，nextStep 写接下来实际要做的事/u);
-        assert.match(guidance, /两个字段各写 10～20 个不同的相关词组/u);
-        assert.match(guidance, /在调用 AskUserQuestion 前.*从本轮搜索候选中挑选并用 use 加载合适的澄清技能/u);
-        assert.match(guidance, /已有搜索结果时直接复用/u);
+        const manager = tools[toolNames.indexOf(skillTool)];
+        const schema = manager.input_schema ?? manager.function.parameters;
+        assert.deepEqual(schema.properties.action.enum, ['list', 'read', 'use']);
+        assert.doesNotMatch(JSON.stringify(manager), /nextStep|\bsearch\b|10～20/u);
+        assert.doesNotMatch(guidance, /用 search|搜索候选|nextStep|10～20/u);
+        assert.match(guidance, /Guide requirements clarification and sharpen a design plan/u);
+        assert.ok(!guidance.includes(disabledSkillId));
+        assert.doesNotMatch(guidance, /Clarify website launch goals/u);
+        assert.match(guidance, /目录.*澄清技能/u);
         assert.match(guidance, /无合适技能或加载失败时，自行用 AskUserQuestion 澄清/u);
       }
       if (skillRun.pending) {
@@ -207,16 +185,14 @@ for (const protocol of ['openai-completions', 'anthropic-messages']) {
       assert.equal(session.status, 'completed', session.error);
     }
 
-    if (checkSkills) {
-      await Promise.all([mkdir(join(skillRoot, skillId)), mkdir(join(skillRoot, disabledSkillId))]);
-      await Promise.all([
-        writeFile(skillFile, skillMarkdown),
-        writeFile(join(skillRoot, skillId, 'checklist.md'), 'Confirm launch audience.'),
-        writeFile(join(skillRoot, disabledSkillId, 'SKILL.md'), skillMarkdown.replace(skillId, disabledSkillId)),
-      ]);
-      await service.manageSkills({ action: 'disable', id: disabledSkillId }, { request: '停用这个技能', workspace: cwd,
-        signal: t.signal });
-    }
+    await Promise.all([mkdir(join(skillRoot, skillId)), mkdir(join(skillRoot, disabledSkillId))]);
+    await Promise.all([
+      writeFile(skillFile, skillMarkdown),
+      writeFile(join(skillRoot, skillId, 'checklist.md'), 'Confirm launch audience.'),
+      writeFile(join(skillRoot, disabledSkillId, 'SKILL.md'), skillMarkdown.replace(skillId, disabledSkillId)),
+    ]);
+    await service.manageSkills({ action: 'disable', id: disabledSkillId }, { request: '停用这个技能', workspace: cwd,
+      signal: t.signal });
     await service.saveSessionWorker(scope.conversationId, projectWorkerId, cwd,
       { access: checkSkills ? 'full-access' : 'workspace-write' }, true);
     await send('/plan');

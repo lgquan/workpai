@@ -126,9 +126,10 @@ export function createExternalSkills({ externalSkillDirectory, getState }: Exter
     if (skill && matches(skill, allowed)) return skill;
   }
 
-  async function available(draft: ExternalSettings, ids?: readonly string[]) {
+  async function available(draft: ExternalSettings, ids?: readonly string[], signal?: AbortSignal) {
     const rows = [];
     for (const id of Object.keys(draft.externalSkills?.enabled ?? {})) {
+      signal?.throwIfAborted();
       if (ids && !ids.includes(id)) continue;
       const skill = await resolveEnabled(id, draft);
       if (skill) rows.push({ ...summary(skill), enabled: true });

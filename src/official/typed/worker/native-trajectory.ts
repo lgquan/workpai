@@ -36,7 +36,7 @@ export const workerTrajectoryTimingProjection = {
 } satisfies ProjectionDefinition<'workPaiWorkerTrajectoryTiming', Timings>;
 
 export function recordTrajectoryTiming(
-  session: Session, event: SessionEvent<'assistant/message'>, started?: string, finished?: string, firstOutput?: string,
+  session: Session, event: SessionEvent<'assistant/message' | 'compaction/start'>, started?: string, finished?: string, firstOutput?: string,
 ) {
   const startedAt = Date.parse(started ?? '');
   if (!Number.isFinite(startedAt)) return;

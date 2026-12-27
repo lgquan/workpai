@@ -17,8 +17,14 @@ function fixture(t, read, readMetadata = () => metadata) {
   const agents = [];
   const warnings = [];
   const reads = [];
+  const listeners = new Map();
   let changed;
   const ctx = {
+    llm: { listConfigurableProviders: () => [{ provider: model.provider, settingsNs: 'fixture-settings' }] },
+    on(event, listener) {
+      listeners.set(event, listener);
+      return () => listeners.delete(event);
+    },
     sessionData: testDataService,
     workspaceRegistry: { archivedSessionIds: [] },
     sessions: {
@@ -36,7 +42,10 @@ function fixture(t, read, readMetadata = () => metadata) {
         return () => mounts.push('detach agent');
       },
     },
-    emit(event) { if (event === 'agent/disposed') mounts.push(event); },
+    emit(event, ...args) {
+      if (event === 'agent/disposed') mounts.push(event);
+      listeners.get(event)?.(...args);
+    },
     logger: { warn(...args) { warnings.push(args); } },
   };
   const workers = {
@@ -56,8 +65,46 @@ function fixture(t, read, readMetadata = () => metadata) {
     if (changed) await worker.close();
     assert.deepEqual(warnings, []);
   });
-  return { worker, ctx, workers, mounts, agents, reads, notify: (...args) => changed(...args) };
+  return { worker, ctx, workers, mounts, agents, reads, listeners, notify: (...args) => changed(...args) };
 }
+
+test('only direct Worker views publish changed panel snapshots and clear stale rows on archive', async t => {
+  const panel = [{ kind: 'local_bash', id: 'one', state: 'running', time: null }];
+  const { worker, ctx, agents } = fixture(t, () => ({ ...idle, panelActivities: structuredClone(panel) }));
+  const events = index => agents[index].session.snapshotEvents().filter(row => row.type === 'plugin:workpai-worker/panel-activities');
+  await worker.prepare(scope);
+  assert.equal(events(0).length, 0);
+  await worker.prepare({ ...scope, direct: true });
+  await worker.prepare({ ...scope, direct: true });
+  assert.deepEqual(events(1).map(event => event.data.items), [panel]);
+  ctx.workspaceRegistry.archivedSessionIds.push(scope.conversationId);
+  await worker.prepare({ ...scope, direct: true, preview: true });
+  assert.deepEqual(events(1).map(event => event.data.items), [panel, []]);
+});
+
+test('saving model settings updates open context meters without another prompt', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let contextWindow = 1_000_000;
+  const { worker, ctx, agents, listeners, reads } = fixture(t, () => ({
+    ...idle, model, contextUsage: { usedTokens: 311_888, contextWindow },
+  }));
+  await worker.prepare({ ...scope, direct: true });
+  const meter = () => agents[0].session.snapshotEvents()
+    .findLast(row => row.type === 'plugin:workpai-worker/context-usage')?.data.sample;
+  assert.deepEqual(meter(), { usedTokens: 311_888, contextWindow });
+  const update = async ns => {
+    ctx.emit('settings/document-updated', ns, 1);
+    t.mock.timers.tick(100);
+    await setImmediate();
+  };
+  await update('unrelated-settings');
+  assert.equal(reads.length, 1);
+  contextWindow = 272_000;
+  await update('fixture-settings');
+  assert.deepEqual(meter(), { usedTokens: 311_888, contextWindow });
+  await worker.close();
+  assert.equal(listeners.size, 0);
+});
 
 test('opening a native view rechecks archive state and cancellation after reading metadata', async t => {
   const gate = Promise.withResolvers();
@@ -79,6 +126,26 @@ test('opening a native view rechecks archive state and cancellation after readin
   assert.equal(reads.length, 0);
   await worker.prepare({ ...direct, preview: true });
   assert.equal(reads.length, 1);
+});
+
+test('a model edit during initial synchronization refreshes the first reading', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const reading = contextWindow => ({ ...idle, model, contextUsage: { usedTokens: 42, contextWindow } });
+  const { worker, ctx, agents, reads } = fixture(t, () => {
+    started.resolve();
+    return reads.length === 1 ? gate.promise : reading(272_000);
+  });
+  const opened = worker.prepare({ ...scope, direct: true });
+  await started.promise;
+  ctx.emit('settings/document-updated', 'fixture-settings', 1);
+  gate.resolve(reading(1_000_000));
+  await opened;
+  t.mock.timers.tick(100);
+  await setImmediate();
+  const latest = agents[0].session.snapshotEvents().findLast(row => row.type === 'plugin:workpai-worker/context-usage');
+  assert.equal(latest.data.sample.contextWindow, 272_000);
 });
 
 test('opening a project chat exposes agent state synchronously during session announcement', async t => {

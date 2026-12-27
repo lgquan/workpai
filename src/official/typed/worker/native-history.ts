@@ -2,11 +2,12 @@ import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { AssistantStreamFrame } from '@deepseek-ai/dsh-agent';
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
 import { CommandId } from '@deepseek-ai/dsh-commands';
+import type { CompactionId } from '@deepseek-ai/dsh-compaction/types';
 import {
   AssistantStreamAccumulator, createToolResultMessage, LlmAttemptId, MessageId, ToolCallId,
   type ContentBlock, type FinishReason, type StreamChunk, type TokenUsage, type ToolCallBlock, type UserMessage,
 } from '@deepseek-ai/dsh-llm';
-import type { Session, SessionEventMap, SessionSeq } from '@deepseek-ai/dsh-session';
+import type { Session, SessionEvent, SessionEventMap, SessionSeq } from '@deepseek-ai/dsh-session';
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 import type {} from '@deepseek-ai/dsh-tool-present/types';
 import type {} from '@deepseek-ai/dsh-tool-registry-ptc';
@@ -28,7 +29,7 @@ type Input = Row<'user' | 'resume'>;
 type Assistant = Row<'assistant'> & { model?: WorkerModelSelection };
 type Tool = Row<'tool'> & { resultImage?: ImageAttachmentRef };
 type Progress = Row<'subagent' | 'checklist'>;
-type NativeRow = Input | Assistant | Tool | Progress | Row<'command'>;
+type NativeRow = Input | Assistant | Tool | Progress | Row<'command' | 'compaction'>;
 type Location = SessionEventMap['step/start'];
 type PresentedFiles = SessionEventMap['deliverables/presented']['files'];
 type FileChanges = {
@@ -83,6 +84,7 @@ interface Turn {
   inputIds: Set<string>;
   taskAnchors: Anchor[];
   checklists: Map<string, Row<'checklist'>>;
+  compaction?: SessionEvent<'compaction/start'>;
   location?: Location;
   stepHasTool?: boolean;
   finalizing?: boolean;
@@ -160,7 +162,7 @@ function textBlock(text: string): Extract<ContentBlock, { type: 'text' }> {
 }
 
 function isPartial(row?: Assistant) {
-  return row?.partial === true || row?.reasoningPartial === true;
+  return !row?.streamInterrupted && (row?.partial === true || row?.reasoningPartial === true);
 }
 
 function userMessage(row: Row<'user'>): UserMessage {
@@ -368,7 +370,7 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
     // Leaving the envelope's optional usage unset keeps projection delays
     // from appearing as model decode time in the stock performance stats.
     if (usage) push(attempt, { type: 'usage', usage });
-    const interrupted = isPartial(row) || row.reasoningInterrupted === true;
+    const interrupted = isPartial(row) || row.streamInterrupted === true || row.reasoningInterrupted === true;
     const reason: FinishReason = interrupted
       ? { kind: 'aborted', failure: { code: 'ABORTED', message: '回复已中断。' } }
       : { kind: attempt.calls.size ? 'tool-calls' : 'stop' };
@@ -405,6 +407,11 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
 
   function closeStep() {
     if (!current?.location) return;
+    // Wait for late transcript output while the step is open. DSH treats calls without
+    // a result at step/end as interrupted, even when the tool finished with no preview.
+    for (const tool of pendingTools.values()) {
+      if (tool.location === current.location && !tool.child && tool.row.state !== 'running') settleTool(tool, tool.row);
+    }
     settleAssistant(current);
     session.append('step/end', current.location);
     current.location = undefined;
@@ -412,6 +419,7 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
 
   function closeTurn(task?: NativeHistorySnapshot['task']) {
     if (!current) return;
+    interruptCompaction();
     current.finalizing = true;
     showOwnedProgress();
     for (const [id, tool] of pendingSubagents) {
@@ -445,6 +453,33 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
       ...(Number.isFinite(current.replyTime) && { workPaiReplyTime: current.replyTime }),
     });
     current = undefined;
+  }
+
+  function interruptCompaction() {
+    if (!current?.compaction) return;
+    session.append('compaction/end', { ...current.compaction.data, error: '上下文压缩已中断。' });
+    current.compaction = undefined;
+  }
+
+  function updateCompaction(row: Row<'compaction'>) {
+    // Automatic compaction belongs to the active turn. It never submits a
+    // command, changes the message surface or creates another model attempt.
+    if (!current) return;
+    if (!current.compaction) {
+      // Flush the preceding tool step before inserting a mid-turn marker.
+      if (attempt && !isPartial(attempt.row)
+        && ![...pendingTools.values()].some(tool => tool.location === current?.location && tool.row.state === 'running')) closeStep();
+      // DSH accepts opaque, implementation-minted IDs. This is a projection
+      // only, so no dependency on the compaction engine is needed at runtime.
+      const compactionId = `workpai-auto-compact:${row.id}` as CompactionId;
+      current.compaction = session.append('compaction/start', { compactionId, turn: current.turn });
+      if (!row.finishedAt) recordTrajectoryTiming(session, current.compaction, row.at);
+    }
+    if (!row.finishedAt) return;
+    session.append('compaction/end', current.compaction.data);
+    recordTrajectoryTiming(session, current.compaction, row.at, row.finishedAt);
+    current.compaction = undefined;
+    seen.add(row.id);
   }
 
   function updateCommand(row: Row<'command'>) {
@@ -733,6 +768,8 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
         }
       }
       for (const row of entries) {
+        // A steered input may sort before a pending call's latest result and close its step.
+        if (row.type === 'tool' && pendingTools.has(row.id)) updateTool(row, running && (!activeSince || row.at >= activeSince));
         if (row.type === 'subagent' && pendingSubagents.has(row.id)) updateSubagent(row, progressAgents);
         if (row.type === 'checklist' && current?.checklists.has(row.id)) current.checklists.set(row.id, row);
       }
@@ -763,6 +800,10 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
       let discarded: Row<'user'> | undefined;
       for (const row of entries) {
         if (seen.has(row.id)) continue;
+        if (row.type === 'compaction') {
+          updateCompaction(row);
+          continue;
+        }
         if (row.type === 'command') {
           updateCommand(row);
           continue;
@@ -788,6 +829,8 @@ export function createNativeWorkerHistory({ session, publishAssistantStream, mod
           }
         }
         if (row.type === 'assistant' && (row.text || row.reasoning)) {
+          // A fallback may resume generation without a successful boundary.
+          if (current?.compaction && row.id !== attempt?.id) interruptCompaction();
           if (row.text && row.id.startsWith('result:') && attempt?.row.text === row.text) {
             updateAssistant({ ...row, id: attempt.id, reasoning: row.reasoning ?? attempt.row.reasoning }, attempt.live);
             seen.add(row.id);

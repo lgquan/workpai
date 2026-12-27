@@ -13,6 +13,7 @@ import {
 } from './skill-market.js';
 import { installMarketTargets, listMarketSkills, readMarketState } from './service-market.js';
 import { pendingStatuses } from './worker-session.js';
+import type { WorkerSkillSummary } from './worker-skill-catalog.js';
 import type { TaskScope } from './worker-state.js';
 
 type SkillInput = Parameters<NonNullable<ClaudeWorkerOptions['skillManager']>>[0];
@@ -60,13 +61,32 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
     return rows.filter(row => row !== undefined);
   }
 
+  async function availableSkillInfo(draft: SkillSettings, ids?: readonly string[], signal?: AbortSignal) {
+    const installed = ids ?? await listClaudeWorkerSkills(configDir, signal);
+    const enabled = installed.filter(id => !isExternalSkillId(id) && skillEnabled(id, draft));
+    const available = [];
+    const batchSize = 16;
+    for (let start = 0; start < enabled.length; start += batchSize) {
+      signal?.throwIfAborted();
+      const batch = await Promise.all(enabled.slice(start, start + batchSize)
+        .map(id => installedSkillInfo(configDir, id).catch(() => undefined)));
+      for (const row of batch) if (row) available.push(row);
+    }
+    return [...available, ...await external.available(draft, ids, signal)];
+  }
+
+  async function availableWorkerSkills(signal: AbortSignal): Promise<readonly WorkerSkillSummary[]> {
+    const skills = await availableSkillInfo(getState(), undefined, signal);
+    signal.throwIfAborted();
+    return skills.map(({ id, name, description }) => ({
+      id, name, source: isExternalSkillId(id) ? 'external' : 'personal', description,
+    }));
+  }
+
   async function findWorkerSkills(query: string, {
     ids, draft = getState(), ...ranking
   }: SkillRanking & { ids?: readonly string[]; draft?: SkillSettings } = {}) {
-    const installed = ids ?? await listClaudeWorkerSkills(configDir);
-    const available = await Promise.all(installed.filter(id => !isExternalSkillId(id) && skillEnabled(id, draft))
-      .map(id => installedSkillInfo(configDir, id).catch(() => undefined)));
-    return rankWorkerSkills([...available.filter(row => row !== undefined), ...await external.available(draft, ids)], query, ranking);
+    return rankWorkerSkills(await availableSkillInfo(draft, ids), query, ranking);
   }
 
   async function installedSkillRows(draft: SkillSettings = getState()) {
@@ -188,7 +208,7 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
       throw new WorkerError('技能操作参数冲突，请检查操作、来源、目标和资源清单。');
     }
     if (action === 'list' && scope === 'market') return listSkills(input);
-    if (!request || action === 'search' || action === 'use' || !requestedSkillActions(request).includes(action)) {
+    if (!request || action === 'use' || !requestedSkillActions(request).includes(action)) {
       throw new WorkerError('本轮用户请求未授权该技能操作。', 403);
     }
     if (action === 'list') {
@@ -296,7 +316,7 @@ export function createServiceSkills(deps: ServiceSkillDependencies) {
   }
 
   return {
-    skillEnabled, skillCatalog, findWorkerSkills, marketSkills, listSkills, skillDetails, manageSkills,
+    skillEnabled, skillCatalog, availableWorkerSkills, findWorkerSkills, marketSkills, listSkills, skillDetails, manageSkills,
     marketSkillDetails, repairMarketSkill, removeMarketSkill, setMarketSkill, restoreExternalSkill, externalSources: external.externalSources,
     desktopSkillFile, resolveExternalSkill: external.resolveEnabled,
   };

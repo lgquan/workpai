@@ -45,10 +45,7 @@ export async function toolInput(
   if (name === helpTool) return helpInput(input);
   if (name === anySearchTool) return hasSkill('anysearch') ? anySearchInput(input) : undefined;
   if (name === aihotTool) return hasSkill('aihot') ? aihotInput(input) : undefined;
-  if (name === 'Skill') {
-    const prefix = skillNamespace + ':';
-    return typeof input.skill === 'string' && input.skill.startsWith(prefix) && hasSkill(input.skill.slice(prefix.length)) ? input : undefined;
-  }
+  if (name === 'Skill') return undefined; // Only the session's skill policy can grant this tool.
   if (name === 'Agent' || name === 'Task') {
     return input.isolation === 'remote' || (input.isolation && access !== 'full-access') ? undefined : input;
   }

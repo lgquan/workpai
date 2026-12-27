@@ -20,6 +20,7 @@ export interface SessionRead extends SessionScope {
   signal?: AbortSignal;
   transcriptCache?: Map<string, unknown>;
   metadataOnly?: boolean;
+  includePanel?: boolean;
 }
 
 export type HistoryOptions = WorkerHistoryOptions<NonNullable<SessionRead['transcriptCache']>>;
@@ -180,6 +181,7 @@ export interface WorkerViewDependencies {
   projectWorkerWorkspace(cwd?: string): Workspace | undefined;
   projectAccess(state: ViewState, conversationId: string, workspace: Workspace): WorkerAccess;
   registeredWorkspace(cwd?: string): Workspace | undefined;
+  isStandalone?(workspace: Workspace): boolean;
   usableWorkspace(cwd: string): Promise<string>;
   workspaces(): Workspace[];
   validateWorkspace(workspace: Workspace): Promise<string>;
@@ -196,7 +198,7 @@ export interface WorkerViewDependencies {
   localServices: Pick<ReturnType<typeof createLocalServices>, 'stop'>;
   store: { tasks: Pick<TaskReader, 'select'>; discardBackup(): Promise<void> };
   activityTimes: Map<string, { cwd: string; at?: number }>;
-  models: Pick<ReturnType<typeof createWorkerModels>, 'list' | 'resolve' | 'select'>;
+  models: Pick<ReturnType<typeof createWorkerModels>, 'list' | 'resolve' | 'select' | 'contextWindow'>;
   skillFile: SkillFiles['skillFile'];
   skillEnabled(id: string, state: ViewState): boolean;
   skillAuthorId: string;

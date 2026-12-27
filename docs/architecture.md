@@ -20,6 +20,8 @@
 2. 项目会话的用户输入进入 Worker 队列。Claude Agent SDK 管理项目对话正文、上下文续接和工具执行。稳定的 [Claude 执行入口](../src/official/worker/claude.mjs)负责装配严格 TypeScript 实现和仍需保留的运行时适配器。
 3. 宿主根据会话权限和本轮执行上限接入文件补丁和受限终端。稳定的 JS 适配器调用严格类型化的 Worker 模块和 [DSH 工作区工具](../src/official/worker/dsh-workspace-tools.mjs)。运行状态、轨迹、审批和交付结果通过[桌面 UI 插件](../plugins/ui/)展示。
 4. 开启项目记录时，Worker 可将进度、方案和证据写入[项目任务表](../plugins/project-tasks/)。同一工作区的会话共用任务表，项目助手在本工作区内查阅原文和任务。
+
+项目会话的[会话面板](../plugins/ui/typed/session-panel.ts)分别使用两个会话标识。登记会话由[宿主路由](../src/official/typed/project-changes-route.ts)核对项目和工作树绑定，提供只读 Git 摘要、文件清单与单文件差异。三个查询共用同一比较范围和版本校验。「全部更改」默认从当前提交与本机远程跟踪分支的共同祖先算起。没有可用基准或选择「未提交更改」时从当前提交算起。单轮文件卡片和工作树审阅保留各自的基线。当前 Claude 视图通过 [Worker 活动投影](../src/official/typed/worker/panel-activities.ts)更新子智能体和后台任务。查看面板无需发起模型请求。
 5. [宿主](../src/official/typed/worker-completion.ts)将桌面提交与成功回执配对，按运行编号读取本轮最终回复，向 Electron 发送会话编号、可选的标题和两行预览。[主进程](../src/official/typed/desktop-completion.ts)在应用处于后台时更新 Windows 任务栏角标并尝试发出系统通知。[主窗口](../plugins/ui/typed/client.ts)只回传正在显示的会话编号和被归档、移除的编号。主进程结合窗口焦点维护本次运行的待查看集合。详见[完成提醒](guide.md#跟进正在执行的任务)。
 
 ## 外部技能

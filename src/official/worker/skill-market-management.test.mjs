@@ -43,6 +43,30 @@ test('every shipped ID and localized name resolves to exactly its own market ins
   assert.deepEqual([...marketInstallTargets('从市场安装 ' + ids.join('、'))], ids);
 });
 
+test('market batches accept terminal periods and explicit marketplace suffixes, not filenames or other sources', async t => {
+  const f = await fixture(t);
+  const ids = ['code-review', 'tdd'];
+  for (const request of ['Install code-review and tdd.', 'Install code-review and tdd from the marketplace.',
+    'Please install code-review, TDD from the WorkPai marketplace.', '从市场安装 代码审查 和 tdd。', '请安装 code-review、tdd.']) {
+    assert.deepEqual([...marketInstallTargets(request)], ids, request);
+  }
+  assert.deepEqual([...marketInstallTargets('Install code-review, tdd, and retro.')], [...ids, 'retro']);
+  for (const request of ['Install tdd.zip', 'Install tdd.md.', 'Install tdd from https://example.org/tdd.zip.',
+    'Install tddand code-review.', 'Install code-review and tdd-tools.', 'Install code-review and tdd from the marketplace?',
+    'Install code-review and tdd.zip.', 'Install code-review and tdd from GitHub.', 'Install code-review and tdd from the marketplace.zip',
+    'Install code-review and tdd. Never mind.', 'Install code-review and tdd from the marketplace. Instead, just install tdd.',
+    '不要安装 code-review 和 tdd。', '安装 code-review 和 tdd。改成只装 tdd。']) {
+    assert.deepEqual([...marketInstallTargets(request)], [], request);
+    await assert.rejects(f.batch(ids, request), { status: 403 }, request);
+  }
+  const request = 'Install code-review and tdd from the marketplace.';
+  await assert.rejects(f.batch([...ids, 'prototype'], request), { status: 403 });
+  await assert.rejects(f.manage(request, { action: 'install', source: 'tdd.zip' }), { status: 403 });
+  assert.deepEqual(await readdir(f.root), []);
+  const installed = await f.batch(ids, request);
+  assert.deepEqual(installed.results.map(row => [row.id, row.status]), ids.map(id => [id, 'installed']));
+});
+
 test('market queries are offline, searchable in Chinese, paged and independent of the personal library', async t => {
   const f = await fixture(t);
   const network = t.mock.method(globalThis, 'fetch', () => { throw new Error('Network disabled'); });

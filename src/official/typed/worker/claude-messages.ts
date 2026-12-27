@@ -53,6 +53,7 @@ export function sdkMainEvent(message: SDKMessage, noResponse: NoResponseMarker) 
 }
 
 export function sdkExecutionEvent(message: SDKMessage, currentStage: Stage, now = Date.now()): ExecutionEvent | undefined {
+  if (isChildMessage(message)) return;
   if (message.type === 'system' && message.subtype === 'api_retry') {
     const { attempt, max_retries: maxAttempts, retry_delay_ms: delay } = message;
     const retryAt = Number.isSafeInteger(delay) && delay >= 0 ? new Date(now + delay) : undefined;
@@ -70,14 +71,14 @@ export function sdkExecutionEvent(message: SDKMessage, currentStage: Stage, now 
     else if (message.status === 'compacting') stage = 'compacting';
     // SDK also sends null on permission changes. It only closes a known compaction.
     else if (message.status === null && currentStage === 'compacting') stage = null;
-  } else if (message.type === 'stream_event' && !message.parent_tool_use_id) {
+  } else if (message.type === 'stream_event') {
     const event = message.event;
     const delta = event?.type === 'content_block_delta' ? event.delta : undefined;
     if ((delta?.type === 'text_delta' && delta.text) || (delta?.type === 'thinking_delta' && delta.thinking)
         || (delta?.type === 'input_json_delta' && delta.partial_json)) stage = 'receiving-model';
     else if (event?.type === 'message_stop' && (currentStage === 'waiting-model' || currentStage === 'receiving-model')) stage = null;
-  } else if ((message.type === 'assistant' && !message.parent_tool_use_id && !message.error && currentStage !== 'receiving-model')
-      || (currentStage === 'compacting' && message.type === 'system' && message.subtype === 'compact_boundary' && !isChildMessage(message))) {
+  } else if ((message.type === 'assistant' && !message.error && currentStage !== 'receiving-model')
+      || (currentStage === 'compacting' && message.type === 'system' && message.subtype === 'compact_boundary')) {
     stage = null;
   }
   return stage !== undefined && stage !== currentStage ? { type: 'execution', stage } : undefined;

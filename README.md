@@ -4,9 +4,9 @@
 
 WorkPai is a local-first AI workspace for software projects on Windows. Write and review code with WorkPai Worker, find past decisions with the project assistant, or talk to Marina, your personal assistant, by voice or through WeChat.
 
-**Source v0.3.2** · [Download latest Windows release](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js `^24.22.3` or `>=26.13.1` for source builds · Requires your own API key
+**Source v0.3.3** · [Download latest Windows release](https://github.com/lgquan/workpai/releases/latest) · Windows x64 · Node.js `^24.22.3` or `>=26.13.1` for source builds · Requires your own API key
 
-The [source changes](CHANGELOG.md) may be ahead of the latest Windows release. To try v0.3.2 alongside an installed version, use a [separate data folder](CONTRIBUTING_en-US.md#isolated-test-data). After upgrading, check the default permission for new conversations. If you switch back to v0.3.1 or earlier, recheck each project’s permissions before starting work.
+The [source changes](CHANGELOG.md) may be ahead of the latest Windows release. To try v0.3.3 alongside an installed version, use a [separate data folder](CONTRIBUTING_en-US.md#isolated-test-data). After upgrading, check the default permission for new conversations. If you switch back to v0.3.1 or earlier, recheck each project’s permissions before starting work.
 
 ## Quick start
 
@@ -40,6 +40,8 @@ On first launch, select **Set up a model** to open the empty provider list. If y
 
 Create the provider and select the model in a project conversation. Your provider bills you for API usage. AI replies can be inaccurate, incomplete, or out of date. Independently verify important facts before relying on them.
 
+Project conversations and temporary chats support Anthropic Messages, OpenAI Chat Completions and OpenAI Responses. Select the protocol your provider specifies. For Responses, you can enter the base URL ending in `/v1` or the full `/v1/responses` endpoint.
+
 ## Try a change across two conversations
 
 1. Open a project folder that contains a website and start a conversation. Turn on **Project tracking** (项目记录) so the Worker can update the shared task board. Enter `/plan` and ask, “Check how the homepage looks in a narrow window. Propose a fix and tell me how to verify it.”
@@ -68,12 +70,14 @@ Create the provider and select the model in a project conversation. Your provide
 | Get a file in WeChat | With WorkPai running and online, ask Marina to send a file from your PC to your linked WeChat account. The limit is 24 MiB per file. |
 | Start a temporary chat | Press **Ctrl+Alt+N** or select **Chats** and click the new chat button at the top right. Each chat has its own working folder, permissions and memory. New folders are grouped by creation year and month under `%USERPROFILE%\WorkPai\Chats\YYYY\MM\`. |
 | Write and review code | Choose a model for each conversation. Ask WorkPai Worker to propose a change, implement it, and run tests. |
+| Review changes and running tasks | After the first message in a project, open the session panel at the top right. Check the current branch, inspect file diffs under **Changes**, and follow subagents and background tasks. |
 | Set file permissions | Choose a permission level above the message box. It applies to the current chat and becomes the default for new chats in any project and new temporary chats, even after a restart. Starting a new chat uses the default even when WorkPai reuses a blank draft. Reopening or restoring a chat keeps its saved permissions. |
 | Find a past decision | Search **Memory** (记忆) within a conversation or across the project. The project assistant can also look up original messages and tasks. |
 | Track progress | Open **Tasks** (任务) to review progress, next steps, and supporting evidence. You and the Worker can both update the board. |
 | Use tools and reference material | Select **+** in the message box to choose a skill, an MCP connector, or a knowledge base authorized for the project. The skill marketplace installs skills bundled with the source. |
+| Choose which skills the model sees | Each turn in a project or temporary chat includes the ID, name, source category and full description of every enabled and available personal or external skill. The Worker loads instructions and files as needed. Disable a skill in **Skills → Installed** to omit it from future catalogs. |
 | Use local skills from other apps | Each time you open **Skills → Installed**, WorkPai scans `~/.agents/skills` for external skills. Under **External skills**, review the source and instructions before enabling a skill. New and restored skills start disabled. The Worker loads enabled skills on demand for the current turn. Files stay in the source folder. [Instructions in Chinese](docs/guide.md#技能) |
-| Explore built-in skills | Open **Skills → System** to read the instructions for all eight skills. Project conversations and temporary chats load them all by default. Try `Create a skill for this weekly report workflow and include the template` or `Install code-review and tdd`. Ask Marina how to use a feature in this version. |
+| Explore built-in skills | Open **Skills → System** to see all 12 built-in skills. Project conversations and temporary chats automatically load eight WorkPai skills. In regular turns, the Worker can also call `run`, `dataviz`, `code-review` and `simplify`. Select a card for its source and instructions. |
 | Delegate a task | Ask Marina to start or continue a task in a project or temporary chat and report back on the desktop or in WeChat. You can specify a configured model. Permissions you specify through Marina apply only to that conversation and leave the default unchanged. |
 | Find past conversations | Ask Marina to look up earlier messages by keyword and date or check the original wording of a memory. Scroll up to load older conversations. |
 | Talk to Marina | Click the otter on the home screen or at the top left. Configure a voice service for calls, or link WeChat under **Settings → Bots** (设置 → 机器人). Messages from WeChat appear in the same Marina conversation on your desktop. |

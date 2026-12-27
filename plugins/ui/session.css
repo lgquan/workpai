@@ -1,3 +1,17 @@
+.workpai-change-counts,
+.workpai-change-note {
+  display: inline-flex;
+  flex: none;
+  gap: 6px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'case';
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.workpai-change-counts > :first-child { color: var(--dsw-alias-state-success-primary); }
+.workpai-change-counts > :last-child { color: var(--dsw-alias-state-error-primary); }
+
 .workpai-conversation-layout {
   position: relative;
   display: flex;

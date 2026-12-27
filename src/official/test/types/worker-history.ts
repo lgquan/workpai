@@ -19,8 +19,9 @@ const task: WorkerHistoryRecord = {
 const options: WorkerHistoryOptions<Map<string, readonly TranscriptRow[]>> = {
   configDir: 'config', workspace: 'work', transcriptCache: new Map(),
   compactRecovery: { sessionId: 'native', attemptCreatedAt: 'start', updatedAt: 'end' },
-  async readTranscript({ sessionId, onManualCompact, cache }) {
+  async readTranscript({ sessionId, onManualCompact, onAutoCompact, cache }) {
     if (onManualCompact) onManualCompact({ at: 'end', usedTokens: 4 });
+    onAutoCompact?.({ id: 'boundary', at: 'start', finishedAt: 'end' });
     return cache?.get(sessionId) ?? [
       { type: 'user', id: 'user:request', at: 'start', text: 'question' },
       { type: 'assistant', id: 'assistant:a', at: 'start', reasoning: 'thinking' },
@@ -35,6 +36,11 @@ for (const row of chat) {
     case 'assistant': void row.reasoningPartial; break;
     case 'tool': void [row.toolUseId, row.questionStatus, row.planMarkdown, row.resultImages]; break;
     case 'command': void row.finishedAt; break;
+    case 'compaction':
+      void row.finishedAt;
+      // @ts-expect-error Compaction progress carries no summary or model output.
+      void row.text;
+      break;
     case 'resume':
       // @ts-expect-error A continuation hides the SDK's internal prompt.
       void row.text;

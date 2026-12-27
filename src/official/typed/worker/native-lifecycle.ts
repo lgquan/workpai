@@ -2,9 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { AssistantStreamFrame, ModelSelection as AgentModelSelection } from '@deepseek-ai/dsh-agent';
 import type { CommandDescriptor } from '@deepseek-ai/dsh-commands';
 import type { SessionSelectModelValue } from '@deepseek-ai/dsh-api-session-controller/types';
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
+import { ReasoningEffortId, type LlmRuntime } from '@deepseek-ai/dsh-llm';
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
+import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session';
 import type { SkillSummary } from '@deepseek-ai/dsh-skill';
 import { snapshotSubagentDescriptor } from '@deepseek-ai/dsh-subagent';
 import { SESSION_LOG_EXPORT_PATH } from '@deepseek-ai/dsh-session-log-export';
@@ -14,6 +14,7 @@ import { createNativeWorkerHistory, type NativeHistoryOptions, type NativeHistor
 import { healthEvent, retryEvent, type RetryReason } from './native-input.js';
 import { syncProjectResume, syncProjectTasks } from './native-conversation.js';
 import { syncWorkerMetrics } from './native-metrics.js';
+import { syncPanelActivities, type panelActivities } from './panel-activities.js';
 import type { WorkerModelSelection } from './models.js';
 import type { WorkerTaskStatus } from './worker-session.js';
 import { projectWorkerName } from './worker-session.js';
@@ -31,7 +32,7 @@ declare module '@deepseek-ai/dsh-session/types' {
 }
 
 type Scope = { conversationId: string; workerId: string; cwd: string };
-type Model = (WorkerModelSelection & { reasoningEffort?: string }) | undefined;
+type Model = WorkerModelSelection | undefined;
 type History = ReturnType<typeof createNativeWorkerHistory>;
 type PlanReview = { id: string; markdown: string; callId?: string };
 interface AgentLike {
@@ -45,6 +46,7 @@ type NativeView = ProjectActivityView & {
   session: Session;
   fallbackModel?: Model;
   model?: Model;
+  contextProvider?: string;
   publishedTasks: Set<string>;
   uploads: Map<string, FileAttachmentRef>;
   tail: Promise<void>;
@@ -60,6 +62,7 @@ type NativeView = ProjectActivityView & {
   refreshing?: boolean;
   timer?: ReturnType<typeof setTimeout>;
   health?: string;
+  panelKey?: string;
   retry?: string;
   waitingForWrite?: boolean;
   resumeTaskId?: string;
@@ -73,12 +76,14 @@ interface ReadWorkerOptions extends Scope {
   id?: string;
   signal?: AbortSignal;
   metadataOnly?: boolean;
+  includePanel?: boolean;
   transcriptCache?: Map<string, unknown>;
 }
 interface WorkerMetadata { workerName: string; model?: WorkerModelSelection }
 type WorkerSnapshot = Omit<NativeHistorySnapshot, 'session' | 'task'> & {
   workerName: string;
   planReview?: PlanReview;
+  panelActivities?: ReturnType<typeof panelActivities>;
   session?: ({ status: WorkerTaskStatus | 'starting'; resumeTaskId?: string; execution?: { stage?: string; retryReason?: RetryReason } } | null);
   model?: Model;
   task?: NativeHistorySnapshot['task'] & { backgroundTasks?: readonly { status?: string }[]; health?: { code?: string } };
@@ -86,6 +91,7 @@ type WorkerSnapshot = Omit<NativeHistorySnapshot, 'session' | 'task'> & {
   performance?: Parameters<typeof syncWorkerMetrics>[1]['performance'];
 };
 interface WorkerServices extends ProjectActivityWorkers {
+  validateWorkerModel(selection: WorkerModelSelection): Promise<void>;
   readWorkerSession(options: ReadWorkerOptions): Promise<WorkerMetadata | WorkerSnapshot>;
   createWorkerSession(options: Scope & { id: string; text?: string; imageAttachments?: readonly unknown[]; fileAttachments?: readonly unknown[]; fromProjectComposer?: true; mode?: 'queue' | 'steer'; resolveModel: (id: string) => Model | Promise<Model>; signal: AbortSignal; resumeFrom?: string; resumeLanguage?: string }): Promise<unknown>;
   stopWorker(scope: Scope): Promise<unknown>;
@@ -100,6 +106,8 @@ interface WorkerServices extends ProjectActivityWorkers {
 }
 interface Worktrees { location(conversationId: string, cwd: string): string | undefined }
 interface LifecycleContext extends Omit<ProjectActivityContext, 'sessionController'> {
+  llm: ProjectActivityContext['llm'] & Pick<LlmRuntime, 'listConfigurableProviders'>;
+  on(event: 'settings/document-updated', listener: (namespace: string) => void): () => void;
   fileUploads: {
     bindPrompt(agent: AgentLike, receipts: readonly string[], requestId: string): { commit(): void; [Symbol.dispose](): void };
     retirePrompt(agent: AgentLike, requestId: string): void;
@@ -259,7 +267,8 @@ export function createNativeWorkerConversations(bindings: LifecycleBindings): Na
     const operation = view.tail.then(async () => {
       const signal = requestSignal ? AbortSignal.any([requestSignal, view.controller.signal, controller.signal]) : AbortSignal.any([view.controller.signal, controller.signal]);
       signal.throwIfAborted();
-      const raw = await workers.readWorkerSession({ ...view.scope, id, signal, transcriptCache: view.transcriptCache });
+      const raw = await workers.readWorkerSession({ ...view.scope, id, signal, transcriptCache: view.transcriptCache,
+        ...(view.direct && { includePanel: true }) });
       if ('entries' in raw === false) throw new Error('Worker snapshot missing entries.');
       const snapshot = raw as WorkerSnapshot;
       const model = view.direct ? await resolveModel(view.scope.conversationId) : snapshot.model ?? view.fallbackModel;
@@ -275,6 +284,7 @@ export function createNativeWorkerConversations(bindings: LifecycleBindings): Na
       view.history.sync(snapshot);
       if (view.direct) {
         const archived = archivedSessionIds(ctx).includes(view.scope.conversationId);
+        syncPanelActivities(view, archived ? undefined : snapshot.panelActivities);
         activity.synchronizePlanReview(view, archived ? undefined : snapshot.planReview);
         syncProjectResume(view, snapshot.session?.resumeTaskId);
         const execution = snapshot.session?.execution;
@@ -297,6 +307,7 @@ export function createNativeWorkerConversations(bindings: LifecycleBindings): Na
         syncProjectTasks(view, workers.listTasks(view.scope.conversationId, view.scope.cwd), projectWorkerName);
         await activity.publishProjectActivity(view, snapshot.entries).catch(error => ctx.logger.warn('Unable to publish project conversation activity: %s', String(error)));
       }
+      view.contextProvider = snapshot.contextUsage ? snapshot.model?.provider ?? model?.provider : undefined;
       syncWorkerMetrics(view, snapshot);
       if (!view.running) for (const resolve of view.idleWaiters.splice(0)) resolve();
       return snapshot;
@@ -312,6 +323,12 @@ export function createNativeWorkerConversations(bindings: LifecycleBindings): Na
   function readAloudConversation(id: string) { return activeProjectView(id).scope.conversationId; }
   const unsubscribe = workers.onWorkerChanged((conversationId, workerId) => {
     for (const view of views.values()) if (view.scope.conversationId === conversationId && view.scope.workerId === workerId) schedule(view);
+  });
+  const unsubscribeSettings = ctx.on?.('settings/document-updated', namespace => {
+    if (!views.size) return;
+    const providers = new Set(ctx.llm.listConfigurableProviders()
+      .filter(entry => entry.settingsNs === namespace).map(entry => entry.provider));
+    for (const view of views.values()) if (view.contextProvider && providers.has(view.contextProvider)) schedule(view);
   });
   async function exportProjectLog(request: Request, url: URL, id: string): Promise<Response> {
     if (request.headers.get('sec-fetch-site')?.toLowerCase() === 'cross-site') return new Response(null, { status: 403 });
@@ -391,7 +408,7 @@ export function createNativeWorkerConversations(bindings: LifecycleBindings): Na
           try {
             // DSH reads the agent synchronously during announcement. Keep this same state through later refreshes.
             const state: Omit<NativeView, 'agent' | 'history' | 'dispose'> = {
-              scope, session, fallbackModel, direct, publishedTasks: new Set(), uploads: new Map(),
+              scope, session, fallbackModel, contextProvider: fallbackModel?.provider, direct, publishedTasks: new Set(), uploads: new Map(),
               tail: Promise.resolve(), running: false, idleWaiters: [], controller: new AbortController(),
               transcriptCache: new Map(),
             };
@@ -506,9 +523,17 @@ export function createNativeWorkerConversations(bindings: LifecycleBindings): Na
       }
       const response = await handleWorkerRequest(request, method, {
         ctx: { commands: ctx.commands, fileUploads: ctx.fileUploads, sessionController: ctx.sessionController, sessions: ctx.sessions },
-        workers: { updateProjectQueue: workers.updateProjectQueue, createWorkerSession: workers.createWorkerSession, stopWorker: workers.stopWorker },
+        workers: { validateWorkerModel: workers.validateWorkerModel, updateProjectQueue: workers.updateProjectQueue,
+          createWorkerSession: workers.createWorkerSession, stopWorker: workers.stopWorker },
         resolveModel, projectClaudeSessionPrefix: bindings.projectClaudeSessionPrefix,
         isWorker: id => isWorkerId(id, bindings), requireActiveView, schedule,
+        async isProjectSession(id, signal) {
+          const current = ctx.sessions.get(SessionId(id));
+          if (current) return bindings.isDirectProjectChat(current);
+          if (!ctx.workspaceRegistry.list?.().some(workspace => workspace.sessionIds.includes(id))) return false;
+          using shell = await ctx.sessionQuery.observeSession(id, { signal, projectionMode: 'none' });
+          return bindings.isDirectProjectChat(shell);
+        },
         setModel: (view, model) => {
           view.model = model;
           const selection = agentModel(model);
@@ -528,7 +553,8 @@ export function createNativeWorkerConversations(bindings: LifecycleBindings): Na
     },
     verifyVoice(id) { if (isWorkerId(id, bindings)) requireActiveView(id); },
     async close() {
-      controller.abort(); unsubscribe(); await Promise.all([...views.values()].flatMap(view => [view.tail, view.titleTask]));
+      controller.abort(); unsubscribe(); unsubscribeSettings?.();
+      await Promise.all([...views.values()].flatMap(view => [view.tail, view.titleTask]));
       for (const view of views.values()) view.dispose(); views.clear();
     },
   };

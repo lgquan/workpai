@@ -140,7 +140,7 @@ async function loadClient(native = false, fixture = {}) {
     close() { this.readyState = 3; this.dispatchEvent(new Event('close')); }
   }
   const processor = { connect() {}, disconnect() {} };
-  class AudioContextMock {
+  class AudioContextMock extends EventTarget {
     currentTime = 0;
     sampleRate = 16_000;
     destination = {};
@@ -154,7 +154,7 @@ async function loadClient(native = false, fixture = {}) {
   // Match DSH's browser loader with a controllable wall clock, without Node globals.
   new Script(source, { filename: 'client.js' }).runInContext(createContext({
     window, document, URL, URLSearchParams, queueMicrotask, Date: Clock, WebSocket: WebSocketMock,
-    AudioContext: AudioContextMock,
+    AudioContext: AudioContextMock, AbortController,
     navigator: { mediaDevices: { async getUserMedia() {
       await fixture.microphonePermission;
       return { getTracks: () => [microphone] };
@@ -167,6 +167,8 @@ async function loadClient(native = false, fixture = {}) {
   const chatListeners = new Set();
   const release = plugin.apply({
     locale,
+    sessions: { scope: sessionId => sessionId },
+    conversation: { input: { for: sessionId => ({ notify: (kind, text) => fixture.notify?.(sessionId, kind, text) }) } },
     uiWorkspace: { openSession() {} },
     remote: { credentials: fixture.credentials },
     contextMenus: fixture.contextMenus,
@@ -209,6 +211,12 @@ async function loadClient(native = false, fixture = {}) {
     get intervalCount() { return intervals.size; },
     advance(ms) { now += ms; for (const tick of intervals.values()) tick(); },
     dispose() { for (const { cleanup } of effects.values()) cleanup?.(); effects.clear(); release(); },
+    renderLauncher(sessionId) {
+      hook = 0;
+      const entry = slots.get(slotKey('conversation.input.right', 'screen-voice-call')).component({ sessionId });
+      entry.type(entry.props);
+      flushEffects();
+    },
     renderSettings() {
       hook = 0;
       const entry = slots.get(slotKey('settings.section', 'screen-voice-settings')).component();
@@ -447,6 +455,86 @@ test('desktop voice settings only manage the Bailian credential', async t => {
   assert.equal(find(client.renderSettings(), 'dsc-terra-api-key'), undefined);
   assert.deepEqual(writes, []);
   assert.deepEqual(requests, [['/screen-voice/settings', undefined]]);
+});
+
+function readButton(client, sessionId, messageId) {
+  const slot = client.slots.get(slotKey('conversation.chat.assistant-actions', 'screen-voice.read-message'));
+  const entry = slot.component({ sessionId, messageId });
+  return findAll(entry.type(entry.props), node => node.type === 'button')[0];
+}
+
+test('manual read-aloud reports exhausted free speech quota in the requesting conversation and resets the button', async t => {
+  const notifications = [];
+  const sessionId = 'workpai-claude-project';
+  const client = await loadClient(false, {
+    desktop: { async *readMessage() {
+      yield { type: 'ready', rate: 1 };
+      yield { type: 'error', code: 'FREE_TIER_ONLY' };
+    } },
+    notify: (...args) => notifications.push(args),
+  });
+  t.after(() => client.dispose());
+  const button = () => readButton(client, sessionId, 'reply-1');
+  button().props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(notifications.length, 1);
+  const [target, kind, text] = notifications[0];
+  assert.equal(target, sessionId);
+  assert.equal(kind, 'error');
+  assert.match(text, /百炼.*免费额度已用完.*免费额度用完即停/);
+  assert.equal(button().props['aria-label'], '朗读');
+});
+
+test('manual read-aloud distinguishes missing settings and empty audio without exposing transport errors', async t => {
+  const notices = [];
+  const client = await loadClient(false, {
+    language: 'en',
+    desktop: { async *readMessage(_sessionId, messageId) {
+      if (messageId === 'missing') yield { type: 'error', code: 'NOT_CONFIGURED' };
+      else if (messageId === 'empty') yield { type: 'error', code: 'NO_AUDIO' };
+      else throw new Error('internal transport details');
+    } },
+    notify: (_target, _kind, text) => notices.push(text),
+  });
+  t.after(() => client.dispose());
+  for (const messageId of ['missing', 'empty', 'failed']) {
+    readButton(client, 'workpai-claude-project', messageId).props.onClick();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(notices.length, 3);
+  assert.match(notices[0], /API key.*Settings.*Voice/);
+  assert.match(notices[1], /no audio/);
+  assert.match(notices[2], /temporarily unavailable/);
+  assert.doesNotMatch(notices[2], /internal transport details/);
+});
+
+test('automatic reading and late failures after stopping or switching conversations stay silent', async t => {
+  const notifications = [];
+  const sessionId = 'workpai-claude-project';
+  const response = Promise.withResolvers();
+  const client = await loadClient(false, {
+    desktop: {
+      async *readAloud() { yield { type: 'error', code: 'FREE_TIER_ONLY' }; },
+      async *readMessage(_sessionId, messageId) {
+        await response.promise;
+        if (messageId === 'stop') throw new Error('stream cancelled');
+        yield { type: 'error', code: 'FREE_TIER_ONLY' };
+      },
+    },
+    notify: (...args) => notifications.push(args),
+  });
+  t.after(() => client.dispose());
+  client.renderLauncher(sessionId);
+  await new Promise(resolve => setImmediate(resolve));
+  const click = messageId => readButton(client, sessionId, messageId).props.onClick();
+  click('stop');
+  click('stop');
+  assert.equal(readButton(client, sessionId, 'stop').props['aria-label'], '朗读');
+  click('switch');
+  client.renderLauncher('workpai-claude-another');
+  response.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(notifications, []);
 });
 
 test('voice settings and all project session menus share a single saved read-aloud switch', async () => {
@@ -1388,6 +1476,22 @@ test('disconnect during microphone permission releases a stream that arrives lat
   } finally {
     client.dispose();
   }
+});
+
+test('a call shows the speech quota error in the active language and keeps other service messages intact', async t => {
+  const client = await loadClient(true, {
+    nativeDesktop: true, language: 'en',
+    ready: { type: 'ready', audio: { format: 'pcm_s16le', inputSampleRate: 16_000, outputSampleRate: 24_000 } },
+  });
+  t.after(() => client.dispose());
+  client.renderLiveCall();
+  await new Promise(resolve => setImmediate(resolve));
+  const [socket] = client.sockets;
+  const banner = () => textContent(findAll(client.renderLiveCall(), node => hasClass(node, 'dsc-call-error'))[0]);
+  socket.receive({ type: 'error', message: '百炼免费额度已用完。', ttsCode: 'FREE_TIER_ONLY', recoverable: true });
+  assert.match(banner(), /free quota.*Bailian.*billing settings/i);
+  socket.receive({ type: 'error', message: 'Transcription unavailable.' });
+  assert.equal(banner(), 'Transcription unavailable.');
 });
 
 test('recoverable call errors clear after successful input or output while later errors remain visible', async (t) => {

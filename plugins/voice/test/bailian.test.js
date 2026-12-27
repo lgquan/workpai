@@ -11,6 +11,7 @@ import { AUDIO_REALTIME_MODEL, normalizeCallSettings } from '../lib/settings.js'
 const BAILIAN_URL = 'wss://test-workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime';
 const BAILIAN_TTS_URL = 'wss://test-workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference';
 const MODELGO_URL = 'wss://api.modelgo.ai/api-ws/v1/realtime';
+const FREE_TIER_FAILURE = { error_code: 'AllocationQuota.FreeTierOnly', error_message: 'private-provider-detail' };
 const bypassDetector = () => undefined;
 
 function microphoneFrame(milliseconds, sample = 2_000) {
@@ -204,13 +205,14 @@ async function connect(t, {
   worker = false,
   waitForContinuation = false,
   projectContinuation = false,
+  reportSynthesisFailure,
   transcriptionOnly = false,
   emit,
 } = {}) {
   const socket = new MockVoiceSockets(autoConfirmDeletes);
   const events = [];
   const pending = connectBailian(settings, key, emit ?? (event => events.push(event)), (url, options) => socket.create(url, options),
-    loadDetector, decideBusyInput, undefined, worker, waitForContinuation, projectContinuation, undefined, transcriptionOnly);
+    loadDetector, decideBusyInput, undefined, worker, waitForContinuation, projectContinuation, reportSynthesisFailure, transcriptionOnly);
   const initialChannels = socket.channels.slice(0, socket.connections.length);
   for (const channel of initialChannels) channel.open();
   assert.equal(socket.count('session.update'), 0);
@@ -236,6 +238,12 @@ function result(taskId, text = '已完成。', question) {
 async function finishTts(socket) {
   socket.task('task-finished');
   await new Promise(resolve => setImmediate(resolve));
+}
+
+async function playTts(session, socket) {
+  socket.audio();
+  await finishTts(socket);
+  session.playbackEnded();
 }
 
 test('a provider close preserves the failed channel, close code and reason', async (t) => {
@@ -479,7 +487,7 @@ test('an idle narration close reconnects immediately while transcription and sta
   narration.receive('response.done', { response: { id: 'replacement-reply', status: 'completed' } });
   assert.equal(await reply, '还在查询。');
   assert.equal(shortSpeech.text, '还在查询。');
-  await finishTts(shortSpeech);
+  await playTts(session, shortSpeech);
 });
 
 test('a narration transport failure before the first caption retries the same reply on the replacement', async (t) => {
@@ -560,7 +568,7 @@ test('a narration transport failure after the first caption finishes that speech
   replacement.receive('response.done', { response: { id: 'queued-response', status: 'completed' } });
   assert.equal(await next, '还在查询。');
   assert.equal(nextSpeech.text, '还在查询。');
-  await finishTts(nextSpeech);
+  await playTts(session, nextSpeech);
   assert.equal(replacement.count('conversation.item.create'), 1, 'the partial response was never replayed');
   assert.deepEqual(events.filter(event => event.type === 'output_text.done').map(event => event.text), ['故事还在继续。', '还在查询。']);
   assert.equal(events.some(event => ['closed', 'error', 'notice'].includes(event.type)), false);
@@ -851,7 +859,7 @@ for (const [emotion, kind, first, tail, legacy] of [
     assert.deepEqual(events.filter(event => event.type === 'output_text.done'), [
       { type: 'output_text.done', utteranceId: responseId, responseId, text },
     ]);
-    await finishTts(synthesis);
+    await playTts(session, synthesis);
   });
 }
 
@@ -882,7 +890,7 @@ test('streams inline effects and subsequent controls without emitting their tags
     ['output_text.delta', '是一只穿雨衣的猫。'],
     ['output_text.done', '你猜我看到了什么？是一只穿雨衣的猫。'],
   ]);
-  await finishTts(synthesis);
+  await playTts(session, synthesis);
 });
 
 test('queued results and classifications keep their own order on independent sockets', async (t) => {
@@ -900,10 +908,10 @@ test('queued results and classifications keep their own order on independent soc
   assert.equal(socket.tts.length, 1);
   const first = socket.startTts();
   assert.equal(first.text, '第一项结果。');
-  await finishTts(first);
+  await playTts(session, first);
   const second = socket.startTts();
   assert.equal(second.text, '第二项结果。');
-  await finishTts(second);
+  await playTts(session, second);
   assert.equal(classifier.count('conversation.item.create'), 1);
   assert.equal(socket.count('response.cancel'), 0);
 
@@ -986,7 +994,7 @@ test('a task result displaces an optional reply when its narration queue is full
   session.appendTaskObservation(result('important', '请先播送这条任务结果。'));
   assert.equal(await waiting[0], undefined);
   assert.equal(events.some(event => event.type === 'error'), false);
-  await finishTts(active);
+  await playTts(session, active);
   assert.equal(socket.startTts().text, '请先播送这条任务结果。');
 });
 
@@ -1319,7 +1327,7 @@ test('reuses the microphone while opening a distinct TTS connection for each for
     session.appendTaskObservation(result(taskId, answer, input));
     const synthesis = socket.startTts();
     assert.equal(synthesis.text, answer);
-    await finishTts(synthesis);
+    await playTts(session, synthesis);
     assert.equal(synthesis.readyState, 3);
   }
   assert.deepEqual(submissions(events).map(command => command.input), ['第一问', '第二问']);
@@ -1416,7 +1424,7 @@ test('project speech waits for a complete sentence, skips fenced code and finish
   assert.equal(synthesis.text, '读到一半的首句。后半句\n\n尾句');
   assert.equal(synthesis.count('finish-task'), 1);
   assert.equal(socket.tts.length, 1);
-  await finishTts(synthesis);
+  await playTts(session, synthesis);
 });
 
 test('stopping a project reply before its first sentence prevents a later replay', async t => {
@@ -1462,6 +1470,22 @@ test('an automatic synthesis failure is silent in the call, and voice can still 
   assert.equal(events.some(event => event.type === 'error'), false);
   session.appendTaskObservation(result('voice-request', '通话仍可回答。'));
   assert.equal(socket.startTts().text, '通话仍可回答。');
+});
+
+test('automatic read-aloud reports exhausted free quota privately without interrupting the call', async t => {
+  const failures = [];
+  const { socket, session, events } = await connect(t, { reportSynthesisFailure: error => failures.push(error) });
+  const automatic = session.beginReadAloud('auto-read-quota');
+  automatic.append('这是自动朗读。');
+  automatic.finish();
+  socket.startTts().task('task-failed', FREE_TIER_FAILURE);
+  await tick();
+  assert.equal(events.some(event => event.type === 'error' || event.type === 'closed'), false);
+  assert.equal(failures.length, 1);
+  const [failure] = failures;
+  assert.ok(failure instanceof Error);
+  assert.equal(failure.code, 'FREE_TIER_ONLY');
+  assert.doesNotMatch(failure.message + JSON.stringify(failure), /private-provider-detail/);
 });
 
 test('sends the full final Agent prose to TTS after excluding long fenced code', async (t) => {
@@ -1700,7 +1724,7 @@ test('a final result stops active progress and is sent before other queued progr
   assert.deepEqual(socket.deletedItemIds().sort(), ['assistant-progress-1', progressInput.id].sort());
   const synthesis = socket.startTts();
   assert.equal(synthesis.text, '已完成。');
-  await finishTts(synthesis);
+  await playTts(session, synthesis);
   assert.deepEqual(events.filter(event => event.type === 'task.spoken'), [
     { type: 'task.spoken', taskId: 'job', text: '已完成。' },
   ]);
@@ -1732,6 +1756,35 @@ test('an incoming utterance postpones result playback but submits to DSH without
   assert.deepEqual(submissions(events), [{ type: 'route_transcription', input: '继续。' }]);
   assert.equal(socket.startTts().text, '已完成。');
 });
+
+for (const [scenario, respond, code, message] of [
+  ['exhausted free quota', tts => tts.task('task-failed', FREE_TIER_FAILURE), 'FREE_TIER_ONLY', /百炼.*免费额度已用完/],
+  ['completed synthesis with no PCM frames', tts => tts.task('task-finished'), 'NO_AUDIO', /未返回音频/],
+  ['completed synthesis with an empty PCM frame', tts => { tts.audio([]); tts.task('task-finished'); }, 'NO_AUDIO', /未返回音频/],
+]) {
+  test(`a call reports ${scenario} safely and plays the next reply`, async t => {
+    const { socket, session, events } = await connect(t);
+    session.appendTaskObservation(result('first', '请朗读这句话。'));
+    const synthesis = socket.startTts();
+    assert.equal(synthesis.text, '请朗读这句话。');
+    assert.equal(synthesis.count('finish-task'), 1);
+    session.appendTaskObservation(result('next', '下一条回复。'));
+    respond(synthesis);
+    await tick();
+    assert.equal(events.some(event => event.type.startsWith('output_audio.') || event.type === 'closed'), false);
+    const errors = events.filter(event => event.type === 'error');
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].recoverable, true);
+    assert.equal(errors[0].ttsCode, code);
+    assert.match(errors[0].message, message);
+    assert.doesNotMatch(JSON.stringify(events), /private-provider-detail/);
+    const next = socket.startTts();
+    assert.equal(next.text, '下一条回复。');
+    await playTts(session, next);
+    assert.deepEqual(events.filter(event => event.type.startsWith('output_audio.')).map(event => event.type),
+      ['output_audio.started', 'output_audio.delta', 'output_audio.done']);
+  });
+}
 
 test('a rejected synthesis leaves the result available and allows the next reply to play', async (t) => {
   const { socket, session, events } = await connect(t);

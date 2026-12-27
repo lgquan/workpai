@@ -3,6 +3,13 @@ import type { ReactNode } from 'react';
 export type Access = 'read-only' | 'workspace-write' | 'full-access';
 export type UiText = (zh: string, en: string, ...values: unknown[]) => string;
 export type UiServices = { uiText: UiText; useUiLocale(): string };
+export interface PanelProject {
+  sessionId: string;
+  viewId: string;
+  workspaceId?: string;
+  archived?: boolean;
+  standalone?: boolean;
+}
 export interface ReminderSource {
   getSnapshot(): boolean;
   set(enabled: boolean): void;

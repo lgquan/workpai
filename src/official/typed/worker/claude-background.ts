@@ -59,7 +59,6 @@ type BackgroundMessage = Extract<SDKMessage, { type: 'system' }> & {
   reason?: string;
 };
 type WorkerResult = SDKResultMessage & {
-  origin?: SDKMessageOrigin & { producer?: string };
   result?: string;
   user_message_uuid?: string;
   user_message_uuids?: string[];
@@ -67,6 +66,10 @@ type WorkerResult = SDKResultMessage & {
 };
 type ToolResult = Pick<PostToolUseHookInput, 'tool_name' | 'tool_use_id' | 'tool_response'>;
 export type BackgroundRun = AsyncIterable<SDKMessage> & Pick<Query, 'stopTask'>;
+
+function isSessionTask(origin: Extract<SDKMessageOrigin, { kind: 'task-notification' }> & { producer?: string }) {
+  return !origin.subkind && (origin.producer === undefined || origin.producer === 'session-task');
+}
 
 export function createClaudeBackground(emit: Emit, notificationTimeoutMs = 30_000) {
   const tasks = new Map<string, Task>();
@@ -105,6 +108,16 @@ export function createClaudeBackground(emit: Emit, notificationTimeoutMs = 30_00
   }
 
   async function observe(message: SDKMessage) {
+    if (message.type === 'user' && 'isReplay' in message && message.isReplay && !message.parent_tool_use_id) {
+      // The SDK fed this notification into the current turn, so its next result
+      // also covers this run. Still require the terminal event and a final reply.
+      const { origin } = message;
+      if (origin?.kind === 'task-notification' && isSessionTask(origin) && origin.runId) {
+        const task = [...tasks.values()].find(task => task.runId === origin.runId);
+        if (task?.notified) task.answered = true;
+      }
+      return;
+    }
     if (message.type !== 'system') return;
     const current = message as BackgroundMessage;
     if (current.subtype === 'status' && current.status === 'requesting' && !('parent_tool_use_id' in current)) {
@@ -161,7 +174,7 @@ export function createClaudeBackground(emit: Emit, notificationTimeoutMs = 30_00
     const origin = message.origin;
     const notified = origin?.kind === 'task-notification';
     const source = notified ? background.find(task => task.runId === origin.runId) : undefined;
-    if (notified && (!background.length || origin.subkind || (origin.producer && origin.producer !== 'session-task')
+    if (notified && (!background.length || !isSessionTask(origin)
         || (origin.runId !== undefined && !source))) return { ignored: true };
     modelRunning = false;
     if (!background.length && !inputs.size) {

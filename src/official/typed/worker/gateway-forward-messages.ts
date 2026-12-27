@@ -29,7 +29,7 @@ function turnUsage(usage: Record<string, unknown>, completed: boolean): UsageTot
 
 export async function forwardMessages(request: IncomingMessage, response: ServerResponse, {
   upstream, model, apiKey, maxTokens, scope, auth, path, onUsage, captureNativeUsage,
-  onModelActivity, onRequest, onReceipt, onReasoningRejection, excludedTools,
+  onModelActivity, onRequest, onReceipt, onReasoningRejection, excludedTools, canUseSkill,
 }: MessagesForwardOptions): Promise<void> {
   const disconnect = new AbortController();
   const signal = AbortSignal.any([scope, disconnect.signal]);
@@ -52,7 +52,7 @@ export async function forwardMessages(request: IncomingMessage, response: Server
   }
 
   try {
-    const body = objectRecord(await requestBody(request));
+    const body = objectRecord(await requestBody(request, canUseSkill));
     if (!body) throw new GatewayInputError('模型请求无效。');
     removeExcludedTools(body, excludedTools);
     if (model) body.model = model;

@@ -3,6 +3,15 @@
   --workpai-assistant-name: 'Project assistant';
 }
 
+.workpai-auto-compaction {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: 1.6;
+}
+
 .workpai-processing {
   box-sizing: border-box;
   display: flex;
@@ -310,6 +319,17 @@ body[data-ds-dark-theme] :is([data-workpai-main-chat], .workpai-session-coordina
 
 .workpai-router-bubble {
   min-width: 0;
+}
+
+/* Capture the available height before DSH resets its viewport variables inside the transcript. */
+[data-workpai-direct-chat] [data-conversation-scroll]:has([data-workpai-turn-failed]) {
+  --workpai-chat-available-height: calc(var(--dsh-conversation-viewport-height, 100dvh) - var(--dsh-composer-height, 152px));
+}
+
+/* Leave room for the original input, error and footer while following the tail. */
+[data-workpai-turn-failed] > .workpai-router-bubble {
+  max-block-size: max(112px, var(--workpai-chat-available-height, 70dvh) - 232px);
+  overflow-y: auto;
 }
 
 @media (hover: hover) {

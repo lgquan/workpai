@@ -89,21 +89,140 @@ function presetFixture() {
   return { ctx, profiles, providerList: providers, minimax, openai };
 }
 
-test('lists an API-key configured installed provider and keeps dormant and unsupported presets out of execution', async () => {
+test('lists configured Messages and Responses presets and keeps dormant providers out of execution', async () => {
   const { ctx, profiles, minimax, openai } = presetFixture();
   const models = createWorkerModels(ctx);
+  const preset = await models.select({ ...openai, reasoningEffort: 'high' });
   assert.deepEqual(await models.list(), [
     { ...minimax, label: minimax.model, providerLabel: 'minimax', protocol: 'anthropic-messages' },
+    { ...openai, label: openai.model, providerLabel: 'openai', protocol: 'openai-responses',
+      reasoning: { efforts: ['minimal', 'low', 'medium', 'high'], defaultEffort: 'default', routeId: preset.routeId } },
   ]);
   const binding = await models.select(minimax);
   const route = await models.resolve(binding);
   assert.equal(route.baseUrl, 'https://api.minimax.io/anthropic');
   assert.ok(route.maxTokens > 0);
   assert.match(route.routeId, /^[a-f0-9]{64}$/u);
-  await assert.rejects(models.select(openai), /Anthropic Messages.*OpenAI Chat Completions/u);
+  const responses = await models.resolve(preset);
+  assert.equal(responses.protocol, 'openai-responses');
+  assert.equal(responses.baseUrl, 'https://api.openai.com/v1');
+  assert.deepEqual(resolveWorkerReasoning(responses, 'high').gateway, { effort: 'high' });
+  assert.equal(resolveWorkerReasoning(responses).gateway, undefined);
+  await assert.rejects(models.select({ ...openai, reasoningEffort: 'off' }), /推理档位/u);
+  profiles.openai.modelOverrides = { [openai.model]: { reasoningEfforts: false } };
+  assert.equal((await models.list()).find(row => row.provider === openai.provider).reasoning, undefined);
+  await assert.rejects(models.select({ ...openai, reasoningEffort: 'high' }), /推理档位/u);
   await assert.rejects(models.select({ provider: 'anthropic', model: 'claude-sonnet-4-6' }), /模型/u);
   profiles.anthropic = {};
   assert.ok(!(await models.list()).some(model => model.provider === 'anthropic'));
+});
+
+test('Responses offers only mapped levels and validates an existing session choice before saving or sending', async () => {
+  const { ctx, providers, keyReads } = fixture();
+  const choice = { provider: 'responses', model: 'gpt-6.1-terra' };
+  const saved = { ...choice, reasoningEffort: 'high' };
+  const profile = providers.responses;
+  const reasoning = { efforts: [
+    { id: 'off', name: 'Off' }, { id: 'minimal', name: 'Minimal' }, { id: 'high', name: 'High' },
+    { id: 'max', name: 'Max' },
+  ], defaultEffort: 'high' };
+  const mapping = { off: null, minimal: 'low', high: 'high', max: 'invalid' };
+  profile.models = [{ id: choice.model, reasoningEfforts: mapping }];
+  ctx.modelController.catalog = async () => ({ groups: [{ id: choice.provider, models: [{ id: choice.model, reasoning }] }] });
+  ctx.llm.resolveModelInfo = async () => ({ name: choice.model, inputModalities: ['text'], reasoning });
+  const models = createWorkerModels(ctx);
+  const binding = await models.select(saved);
+  assert.deepEqual((await models.list())[0].reasoning, {
+    efforts: ['minimal', 'high'], labels: { minimal: 'Minimal', high: 'High' },
+    defaultEffort: 'high', sessionDefaultEffort: 'high', routeId: binding.routeId,
+  });
+  assert.deepEqual(keyReads, []);
+  const resolved = await models.resolve(JSON.parse(JSON.stringify(binding)));
+  assert.deepEqual(resolveWorkerReasoning(resolved).gateway, { effort: 'high' });
+  assert.deepEqual(resolveWorkerReasoning(resolved, 'minimal').gateway, { effort: 'low' });
+  assert.equal(resolveWorkerReasoning(resolved, 'provider-default').gateway, undefined);
+  assert.equal(resolveWorkerReasoning(resolved, 'off').gateway, undefined);
+  assert.equal(resolveWorkerReasoning(resolved, 'off').acceptsLegacyEffort, true);
+  assert.equal(resolveWorkerReasoning(resolved, 'max').gateway, undefined, 'A stale explicit choice must not become High');
+  await assert.rejects(models.select({ ...choice, reasoningEffort: 'max' }), /推理档位.*重新选择/u);
+  mapping.off = 'none';
+  mapping.max = 'xhigh';
+  const updated = await models.resolve(binding);
+  assert.deepEqual(resolveWorkerReasoning(updated, 'off').gateway, { effort: 'none' });
+  assert.deepEqual(resolveWorkerReasoning(updated, 'max').gateway, { effort: 'xhigh' });
+  delete mapping.high;
+  assert.equal((await models.list())[0].reasoning.sessionDefaultEffort, undefined);
+  assert.equal(resolveWorkerReasoning(await models.resolve(binding)).gateway, undefined);
+  await assert.rejects(models.select(saved), /推理档位.*重新选择/u);
+  delete profile.models[0].reasoningEfforts;
+  assert.equal((await models.list())[0].reasoning, undefined);
+  await assert.rejects(models.select(saved), /推理档位.*重新选择/u);
+  assert.equal((await models.select(choice)).routeId, binding.routeId);
+});
+
+test('Responses route validation accepts full proxy paths and rejects mismatched APIs before a send', async () => {
+  const { ctx, providers, keyReads } = fixture();
+  const models = createWorkerModels(ctx);
+  const profile = providers.responses;
+  const choice = { provider: 'responses', model: 'deepseek-v4.1-flash' };
+  profile.models = [{ id: choice.model }];
+  for (const suffix of ['/chat/completions/', '/messages']) {
+    profile.baseURL = 'https://proxy.example/bridge/v1' + suffix;
+    await assert.rejects(models.select(choice), /Responses.*地址/u);
+  }
+  for (const api of [undefined, 'unsupported']) {
+    profile.api = api;
+    await assert.rejects(models.select(choice), /设置 → 模型.*协议.*Responses/u);
+  }
+  assert.deepEqual(keyReads, []);
+  profile.api = 'openai-responses';
+  profile.baseURL = 'https://proxy.example/bridge/v1/responses/';
+  const saved = await models.select(choice);
+  profile.baseURL = 'https://proxy.example/bridge/v1/responses';
+  const route = await models.resolve(JSON.parse(JSON.stringify(saved)));
+  assert.equal(route.baseUrl, profile.baseURL);
+  assert.equal(route.auth, 'bearer');
+  profile.api = 'openai-completions';
+  await assert.rejects(models.resolve(saved), { status: 409 });
+  assert.deepEqual(keyReads, ['CHAT_API_KEY']);
+});
+
+test('model routes prefer explicit API, then a matching preset or a single shared protocol', async () => {
+  const { ctx, profiles, providerList } = presetFixture();
+  const preset = { provider: 'opencode', model: 'gpt-5' };
+  profiles.opencode = { apiKeyEnv: 'OPENCODE_TEST', baseURL: 'https://proxy.example/v1' };
+  providerList.push(preset);
+  const models = createWorkerModels(ctx);
+  assert.equal((await models.select(preset)).protocol, 'openai-responses');
+  profiles.opencode.api = 'openai-completions';
+  const override = await models.select(preset);
+  assert.equal(override.protocol, 'openai-completions');
+  assert.equal((await models.resolve(override)).reasoningEfforts, undefined);
+  delete profiles.opencode.api;
+  for (const provider of ['openai', 'opencode']) profiles[provider].models = [{ id: 'my-new-model' }];
+  assert.equal((await models.select({ provider: 'openai', model: 'my-new-model' })).protocol, 'openai-responses');
+  await assert.rejects(models.select({ provider: 'opencode', model: 'my-new-model' }), /协议/u);
+});
+
+test('Responses verifies credentials and current text capability during both selection and execution', async () => {
+  const { ctx, providers, keyReads, keys } = fixture();
+  const models = createWorkerModels(ctx);
+  const choice = { provider: 'responses', model: 'shared-model' };
+  const binding = await models.select(choice);
+  keys.delete('CHAT_API_KEY');
+  assert.ok(!(await models.list()).some(entry => entry.provider === choice.provider));
+  await assert.rejects(models.select(choice), /API Key/u);
+  assert.deepEqual(keyReads, []);
+  await assert.rejects(models.resolve(binding), /API Key/u);
+  keys.set('CHAT_API_KEY', 'restored-key');
+  ctx.llm.resolveModelInfo = async () => ({ name: 'Image only', inputModalities: ['image'] });
+  await assert.rejects(models.select(choice), /文本输入/u);
+  await assert.rejects(models.resolve(binding), /文本输入/u);
+  ctx.llm.resolveModelInfo = async () => { throw new Error('Removed'); };
+  await assert.rejects(models.resolve(binding), /模型暂不可用/u);
+  providers.responses.models = [];
+  await assert.rejects(models.select(choice), /已移除/u);
+  await assert.rejects(models.resolve(binding), { status: 409 });
 });
 
 test('desktop catalog respects image overrides on installed Responses presets', async () => {
@@ -112,7 +231,9 @@ test('desktop catalog respects image overrides on installed Responses presets', 
   const models = createWorkerModels(ctx);
   const binding = (await models.listDesktop()).find(row => row.provider === openai.provider);
   assert.equal(binding.protocol, 'openai-responses');
-  assert.equal((await models.resolveDesktop(binding)).baseUrl, 'https://api.openai.com/v1');
+  const desktop = await models.resolveDesktop(binding);
+  assert.equal(desktop.baseUrl, 'https://api.openai.com/v1');
+  assert.equal(desktop.reasoningEfforts, undefined, 'Worker preset levels must not alter Marina defaults');
   profiles.openai.modelOverrides = { [openai.model]: { input: ['text'] } };
   assert.ok(!(await models.listDesktop()).some(row => row.provider === openai.provider));
   await assert.rejects(models.resolveDesktop(binding), { status: 409 });
@@ -202,6 +323,8 @@ test('lists only supported configured models and keeps endpoints and credential 
     { ...chatSelection, label: '兼容模型', providerLabel: 'chat 提供商', protocol: 'openai-completions' },
     { ...chatSelection, provider: 'anthropic', label: '兼容模型', providerLabel: 'anthropic 提供商',
       protocol: 'anthropic-messages' },
+    { ...chatSelection, provider: 'responses', label: '兼容模型', providerLabel: 'responses 提供商',
+      protocol: 'openai-responses' },
   ]);
   const binding = await models.select(chatSelection);
   assert.deepEqual(Object.keys(binding).sort(), ['label', 'model', 'protocol', 'provider', 'providerLabel', 'routeId']);
@@ -214,7 +337,7 @@ test('lists only supported configured models and keeps endpoints and credential 
   assert.deepEqual(keyReads, ['CHAT_API_KEY']);
 });
 
-test('lists image-capable desktop bindings without resolving keys and keeps Responses out of Worker', async () => {
+test('desktop and Worker share Responses routes while only desktop requires images', async () => {
   const { ctx, providers, keys, keyReads } = fixture();
   const models = createWorkerModels(ctx);
   assert.deepEqual(await models.listDesktop(), []);
@@ -241,8 +364,8 @@ test('lists image-capable desktop bindings without resolving keys and keeps Resp
     ...responses, auth: 'bearer', apiKey: 'mock-chat-key', baseUrl: 'https://chat.example/ai/v1',
     maxTokens: 8192, acceptsImages: true,
   });
-  await assert.rejects(models.resolve(responses), { status: 409 });
-  assert.deepEqual((await models.list()).map(row => row.provider), ['chat', 'anthropic']);
+  assert.deepEqual(await models.resolve(responses), await models.resolveDesktop(responses));
+  assert.deepEqual((await models.list()).map(row => row.provider), ['chat', 'anthropic', 'responses']);
   keys.delete('CHAT_API_KEY');
   assert.deepEqual(await models.listDesktop(), [anthropic]);
   await assert.rejects(models.resolveDesktop(chat), /API Key/u);
@@ -283,7 +406,7 @@ test('normalizes a Messages endpoint for the SDK and rejects unsupported model o
   });
   keys.set('ANTHROPIC_TEST_KEY', 'mock-sk-ant-oat-oauth-token');
   await assert.rejects(models.resolve(binding), /需要 API Key/u);
-  await assert.rejects(models.select({ ...chatSelection, provider: 'responses' }), /Chat Completions/u);
+  assert.equal((await models.select({ ...chatSelection, provider: 'responses' })).protocol, 'openai-responses');
   await assert.rejects(models.select({ ...chatSelection, provider: 'headers' }), /请求头/u);
   await assert.rejects(models.select({ ...chatSelection, provider: 'images' }), /文本输入/u);
   await assert.rejects(models.select({ ...chatSelection, provider: 'noKey' }), /配置 API Key/u);
@@ -426,6 +549,44 @@ test('resolves context capacity and configured image input without changing pers
   assert.equal((await models.resolve(binding)).acceptsImages, true);
 });
 
+test('reading the meter uses the current capacity only for the original route without fetching the key', async () => {
+  const { ctx, providers, keyReads } = fixture();
+  let contextWindow = 1_000_000;
+  ctx.llm.resolveModelInfo = async () => ({ name: 'Shared', context: { contextWindow } });
+  const models = createWorkerModels(ctx);
+  const binding = await models.select(chatSelection);
+  contextWindow = 272_000;
+  assert.equal(await models.contextWindow(binding, 1_000_000), 272_000);
+  assert.equal(await models.contextWindow(chatSelection, 1_000_000), undefined);
+  for (contextWindow of [0, NaN, 0.5, undefined]) {
+    assert.equal(await models.contextWindow(binding, 1_000_000), undefined);
+  }
+  contextWindow = 128_000;
+  providers.chat.baseURL = 'https://changed.example/v1';
+  assert.equal(await models.contextWindow(binding, 1_000_000), undefined);
+  assert.deepEqual(keyReads, []);
+});
+
+test('streaming meter updates recheck changed routes only once per settings revision', async t => {
+  const { ctx, providers } = fixture();
+  const listeners = new Map();
+  ctx.on = (event, listener) => listeners.set(event, listener);
+  ctx.llm.resolveModelInfo = async () => ({ name: 'Shared', context: { contextWindow: 272_000 } });
+  const models = createWorkerModels(ctx);
+  const binding = await models.select(chatSelection);
+  const settings = t.mock.method(ctx.settings, 'describe');
+  assert.equal(await models.contextWindow(binding, 272_000), 272_000);
+  assert.equal(settings.mock.callCount(), 0);
+  for (let index = 0; index < 5; index++) {
+    assert.equal(await models.contextWindow(binding, 1_000_000), 272_000);
+  }
+  assert.equal(settings.mock.callCount(), 1);
+  providers.chat.baseURL = 'https://changed.example/v1';
+  listeners.get('settings/document-updated')('fixture-settings', 1);
+  assert.equal(await models.contextWindow(binding, 1_000_000), undefined);
+  assert.equal(settings.mock.callCount(), 2);
+});
+
 test('validates secure routes while accepting local HTTP development endpoints', async () => {
   const { ctx, providers } = fixture();
   const models = createWorkerModels(ctx);
@@ -459,7 +620,7 @@ test('allows key rotation but blocks a changed endpoint or reference before usin
 
 test('checks the binding again after an asynchronous credential read', async () => {
   for (const [field, value] of [
-    ['baseURL', 'https://different.example/v1'], ['apiKeyEnv', 'ANTHROPIC_TEST_KEY'],
+    ['baseURL', 'https://different.example/v1'], ['apiKeyEnv', 'ANTHROPIC_TEST_KEY'], ['api', 'openai-responses'],
   ]) {
     const { ctx, providers } = fixture();
     const keyRead = Promise.withResolvers();

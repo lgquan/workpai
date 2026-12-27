@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { ProjectReadAloud } from '../lib/read-aloud.js';
 import { normalizeCallSettings } from '../lib/settings.js';
+import { startVoiceTts } from '../lib/voice-tts.js';
 
 function setup({ serviceFailure = false } = {}) {
   const settings = normalizeCallSettings({ autoReadReplies: true,
@@ -127,6 +129,59 @@ test('manual replay works with automatic read-aloud off and yields to calls', as
   setCall(null);
   assert.equal((await reader.playMessage('worker', '通话期间停用。', signal).getReader().read()).done, true);
   assert.equal(synthesis.length, 2);
+});
+
+test('manual replay explains the free tier limit while automatic playback only records a safe diagnostic', async () => {
+  const { settings } = setup();
+  const failures = [];
+  const createSocket = () => Object.assign(new EventEmitter(), {
+    readyState: 1,
+    send(data) {
+      const { header: { task_id, action } } = JSON.parse(data);
+      if (action === 'continue-task') return;
+      const header = action === 'run-task' ? { task_id, event: 'task-started' } : {
+        task_id, event: 'task-failed', error_code: 'AllocationQuota.FreeTierOnly', error_message: 'private-provider-detail',
+      };
+      queueMicrotask(() => this.emit('message', Buffer.from(JSON.stringify({ header })), false));
+    },
+    close() { this.readyState = 3; },
+  });
+  const reader = new ProjectReadAloud(async () => 'fixture-key', () => undefined, async () => settings,
+    options => startVoiceTts({ ...options, createSocket }), error => failures.push(error));
+  const { signal } = new AbortController();
+  const frames = await Array.fromAsync(reader.playMessage('worker', '你好。', signal));
+  assert.deepEqual(frames, [{ type: 'ready', rate: 1 }, { type: 'error', code: 'FREE_TIER_ONLY' }]);
+  const automatic = reader.open('project', 'worker', signal).getReader();
+  reader.update('project', { type: 'start', requestId: 'turn' });
+  reader.update('project', { type: 'text', requestId: 'turn', id: 'reply', text: '你好。', partial: false });
+  reader.update('project', { type: 'finish', requestId: 'turn' });
+  assert.equal((await automatic.read()).value.type, 'ready');
+  assert.deepEqual((await automatic.read()).value, { type: 'flush' });
+  await automatic.cancel();
+  assert.deepEqual(failures.map(failure => failure.code), ['FREE_TIER_ONLY', 'FREE_TIER_ONLY']);
+  for (const failure of failures) {
+    assert.ok(failure instanceof Error);
+    assert.doesNotMatch(String(failure), /private-provider-detail|fixture-key/);
+  }
+});
+
+test('manual replay reports missing settings and service failure without reporting cancellation', async () => {
+  const fixture = setup({ serviceFailure: true });
+  const { reader, setKey, settings } = fixture;
+  const play = () => Array.fromAsync(reader.playMessage('worker', '你好。', new AbortController().signal));
+  const missing = [{ type: 'error', code: 'NOT_CONFIGURED' }];
+  const endpoint = settings.websocketUrl;
+  settings.websocketUrl = '';
+  assert.deepEqual(await play(), missing);
+  settings.websocketUrl = endpoint;
+  setKey('');
+  assert.deepEqual(await play(), missing);
+  setKey('fixture-key');
+  assert.deepEqual(await play(), [{ type: 'ready', rate: 1 }, { type: 'error', code: 'UNAVAILABLE' }]);
+  const stopped = play();
+  reader.stopStandalone();
+  assert.deepEqual(await stopped, []);
+  assert.equal(fixture.failures, 3);
 });
 
 test('enabled read-aloud skips missing configuration and keeps service failures out of chat', async () => {

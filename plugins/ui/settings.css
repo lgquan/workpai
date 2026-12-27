@@ -360,7 +360,7 @@ body:has([data-shortcut-modal='settings']) [role='dialog']:has(.workpai-avatar-d
   & .workpai-profile-edit { background: var(--wh-hover); border-radius: 0 0 16px 16px; }
 
   & [class$='_section']:has([data-slot='settings.models.footer']) { gap: 8px; }
-  & .workpai-provider-order-row { padding: 18px var(--gutter); transition: box-shadow 180ms; }
+  & .workpai-provider-order-row { padding: 10px var(--gutter); transition: box-shadow 180ms; }
   & .workpai-provider-order-row:hover { box-shadow: var(--wh-lift); }
   & [class$='_rows']:has(.workpai-provider-order-row) { gap: 12px; margin-block: 10px 6px; }
   & [class$='_addButton'] {

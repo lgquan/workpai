@@ -98,6 +98,7 @@ export function createWorkerOutput({ runtime, signal, publish, onText, saveReaso
     const id = `assistant:${messageId}`;
     const previous = runtime.entries.get(id);
     const row = { id, type: 'assistant', text: '', ...previous, at: previous?.at ?? new Date().toISOString(), [field]: text };
+    if (row.streamInterrupted) delete row.streamInterrupted;
     row[field === 'text' ? 'partial' : 'reasoningPartial'] = partial === true;
     runtime.entries.set(id, row);
     publish();
@@ -106,6 +107,15 @@ export function createWorkerOutput({ runtime, signal, publish, onText, saveReaso
 
   function onMessage(event) {
     if (signal.aborted) return;
+    if (event.type === 'chat-interrupted') {
+      const id = `assistant:${event.id}`;
+      const row = runtime.entries.get(id);
+      if (row?.partial || row?.reasoningPartial) {
+        runtime.entries.set(id, { ...row, streamInterrupted: true });
+        publish();
+      }
+      return;
+    }
     const isText = event.type === 'chat-text';
     const row = updateAssistantEntry(event, isText ? 'text' : 'reasoning');
     if (isText && row) onText?.(event, row);

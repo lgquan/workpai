@@ -1,6 +1,7 @@
-import type { ChatFlowOwnerProps } from '@deepseek-ai/dsh-client-ui-chat/client';
+import type { ChatFlowOwnerProps, UsePresentation } from '@deepseek-ai/dsh-client-ui-chat/client';
 import type { ClientRequire } from './contracts.js';
 import type { UiRuntime } from './runtime.js';
+import type { createChangesStore } from './session-panel-store.js';
 
 type DynamicRequire = ((name: string) => any) & { async(name: string): Promise<any> };
 
@@ -18,7 +19,7 @@ interface UnlinkedSkill {
   path: string;
 }
 
-function createViews(require: ClientRequire, window: Window, runtime: UiRuntime) {
+function createViews(require: ClientRequire, window: Window, runtime: UiRuntime, changes?: ReturnType<typeof createChangesStore>) {
     // DSH extends the injected module surface at runtime. Keep that dynamic
     // boundary local while the public loader and service chunks stay typed.
     const runtimeRequire = require as unknown as DynamicRequire;
@@ -235,7 +236,7 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
         }
       });
     }
-    function localizedSystemSkill(skill: { id: string; name: string; description: string; markdown: string }) {
+    function localizedSystemSkill(skill: { id: string; name: string; description: string; markdown: string; source?: "claude-sdk" }) {
       switch (skill.id) {
         case "skill-creator":
           return { ...skill, name: skill.id,
@@ -258,6 +259,25 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
         case "diagnose-windows-sandbox-acl":
           return { ...skill, name: skill.id,
             description: uiText(skill.description, "On Windows, diagnose and repair unexpected workspace permission errors with your approval.") };
+        case "computer-use":
+          return { ...skill, name: skill.id,
+            description: uiText(skill.description, "Inspect and operate controls in a Windows app you specify and verify the result.") };
+        case "run":
+          return { ...skill, name: skill.id,
+            description: uiText(skill.description, "Start a project and verify how the app behaves."),
+            markdown: uiText(skill.markdown, "Follow the project’s startup instructions and check the interface or behavior after a change. To operate a window, Worker needs you to specify the target and must follow the conversation’s permissions.") };
+        case "dataviz":
+          return { ...skill, name: skill.id,
+            description: uiText(skill.description, "Design charts, dashboards and data visualizations."),
+            markdown: uiText(skill.markdown, "Choose a chart that fits the data and the reader’s question. Check units, scales and labels for accuracy and readability.") };
+        case "code-review":
+          return { ...skill, name: skill.id,
+            description: uiText(skill.description, "Review code changes for bugs and regressions."),
+            markdown: uiText(skill.markdown, "Check the specified changes for correctness and report each issue’s location, impact and evidence. You can also use a personal skill with the same name separately.") };
+        case "simplify":
+          return { ...skill, name: skill.id,
+            description: uiText(skill.description, "Simplify changes and improve code reuse and efficiency."),
+            markdown: uiText(skill.markdown, "Find duplicate logic and unnecessary complexity within the scope of your request. Edits follow the conversation’s permissions.") };
         default:
           return { ...skill, name: skill.id };
       }
@@ -293,6 +313,8 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
       const [deleteSkill, setDeleteSkill] = useState(null);
       const [status, setStatus] = useState("");
       const detail = (builtIn ? system : skills)?.find((skill) => skill.id === detailId);
+      const sdkDetail = builtIn && detail?.source === "claude-sdk";
+      const detailSource = builtIn ? (sdkDetail ? "Claude Agent SDK" : "WorkPai") : detail?.external ? uiText("外部技能", "External skill") : "Skill";
       const unavailable = detail?.external?.status === "unavailable";
       const fileUnavailable = unavailable || Boolean(detail?.external && !detail.external.revision);
       const installedDetailId = detail?.installed && !unavailable ? detail.id : null;
@@ -412,7 +434,7 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
           item: skill,
           view: view.tab,
           mark: h("span", { className: "workpai-connector-mark", "aria-hidden": true }, h(IconCordisPluginOutlineRegular, { size: 22 })),
-          status: builtIn ? uiText("默认加载", "Auto-loaded") : void 0,
+          status: !builtIn ? void 0 : skill.source === "claude-sdk" ? uiText("默认可用", "Available") : uiText("默认加载", "Auto-loaded"),
           subtitle: skill.external && externalSubtitle(skill.external),
           description: skill.description,
           pending: working,
@@ -442,7 +464,7 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
           id: "workpai-skill",
           label: uiText("技能", "Skills"),
           description: builtIn
-            ? uiText("所有系统技能均默认加载。点击卡片可查看说明。", "All system skills load automatically. Select a card to read its instructions.")
+            ? uiText("系统技能无需安装。点击卡片查看使用说明。", "System skills need no installation. Select a card for details.")
             : uiText("发现和管理项目中可使用的技能", "Discover and manage skills for your projects"),
           view: { ...view, selectTab },
           market,
@@ -505,8 +527,9 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
           h(
             "header",
             { className: "workpai-skill-dialog-summary" },
-            h("h2", null, detail.name, " ", h("span", null, builtIn ? detail.id : detail.external ? uiText("外部技能", "External skill") : "Skill")),
+            h("h2", null, detail.name, " ", h("span", null, detailSource)),
             h("p", null, detail.description),
+            sdkDetail && h("p", null, uiText("Worker 会根据任务调用此技能，调用时加载完整说明。", "Worker loads the full instructions when it uses this skill for a task.")),
             detail.external && externalInfo(detail.external),
             detail.external?.changed && h("p", null, uiText("技能来源或内容已更改。请核对后重新启用。",
               "The skill source or contents changed. Review the changes before enabling it again.")),
@@ -1898,6 +1921,42 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
         };
       });
     }
+    function isWorkerCompaction(node) {
+      return node?.kind === "compaction" && node.id?.startsWith("workpai-auto-compact:") && node.data.kind === "compaction-progress";
+    }
+    // Keep progress visible outside collapsed tool groups, but let the turn's
+    // process disclosure fold it with the surrounding steps after completion.
+    function installWorkerCompactionGrouping(events) {
+      let restore: () => void;
+      function update() {
+        restore?.();
+        const definition = events.entries().find(entry => entry.kind === "compaction" && entry.target === "chat");
+        if (!definition || !Object.getOwnPropertyDescriptor(definition, "buildViewNode")?.writable) return;
+        const original = definition.buildViewNode;
+        function build(context) {
+          const node = original.call(definition, context);
+          return isWorkerCompaction(node) ? { ...node, groupTree: "process" } : node;
+        }
+        definition.buildViewNode = build;
+        restore = () => {
+          if (definition.buildViewNode === build) definition.buildViewNode = original;
+        };
+      }
+      const unsubscribe = events.subscribe(update);
+      update();
+      return () => { unsubscribe(); restore?.(); };
+    }
+    function automaticCompactionLabel(running: boolean) {
+      return running ? uiText("正在压缩上下文", "Compacting context") : uiText("上下文已自动压缩", "Context automatically compacted");
+    }
+    function AutomaticCompaction({ running }) {
+      useUiLocale();
+      return h("div", { className: "workpai-auto-compaction", role: "status" },
+        h("svg", { width: 16, height: 16, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor",
+          strokeWidth: 1.4, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
+          h("path", { d: "M4 2H2v12h2 M12 2h2v12h-2 M5.5 5h5 M5.5 8h5 M5.5 11h3" })),
+        h("span", { className: running ? "workpai-processing-label" : void 0 }, automaticCompactionLabel(running)));
+    }
     function installAssistantInspection(ctx) {
       const { slots } = ctx;
       const composer = wrapSlotEntries(slots, "conversation.composer.bar", (_options, original) => {
@@ -1928,6 +1987,12 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
         };
       });
       const messageActions = wrapSlotEntries(slots, "conversation.chat.node", (options, original) => {
+        if (options.key === "compaction") return function WorkerCompaction(props) {
+          const { data } = props.node;
+          if (!isClaudeSession(props.sessionId) || !isWorkerCompaction(props.node)
+            || !(data.status === "running" || data.status === "ended" && data.error === void 0)) return h(original, props);
+          return h(AutomaticCompaction, { running: data.status === "running" });
+        };
         if (options.key === "user" || options.key === "steering") {
           return (props) => h(original, { ...props, node: withWorkerMessageTime2(props.node) });
         }
@@ -1984,6 +2049,15 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
           const projected = props.useTrajectory((value) => value);
           const records = props.useProjection("workPaiWorkerTrajectoryTiming");
           const snapshot = useMemo(() => {
+            function timedRequest(request) {
+              const timing = records?.[request.purpose === "compaction" ? request.startSeq : request.resultSeq];
+              if (!timing || request.purpose === "assistant" && !timing.finishedAt) return request;
+              return {
+                ...request,
+                startedAt: timing.startedAt,
+                completedAt: request.completedAt === null ? null : timing.finishedAt ?? request.completedAt
+              };
+            }
             function timedTool(call) {
               const timing = call.meta?.workPaiTiming;
               return {
@@ -1996,6 +2070,7 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
               ...projected,
               eventNodes: projected.eventNodes.map((node) => {
                 if (node.kind === "tool-result") return timedTool(node);
+                if (node.kind === "compaction" && node.request) return { ...node, request: timedRequest(node.request) };
                 const timing = records?.[node.seq];
                 if (node.kind !== "assistant" || !timing?.finishedAt) return node;
                 return { ...node, time: timing.finishedAt, timing: {
@@ -2004,18 +2079,19 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
                   completedTime: timing.finishedAt
                 } };
               }),
-              requests: projected.requests.map((record) => {
-                const timing = record.purpose === "assistant" && records?.[record.resultSeq];
-                return timing?.finishedAt ? { ...record, startedAt: timing.startedAt, completedAt: timing.finishedAt } : record;
-              })
+              requests: projected.requests.map(timedRequest)
             };
           }, [projected, records]);
           return h(original, { ...props, useTrajectory: (select) => select(snapshot), watchToolResult: void 0 });
         }
         return function ProjectTrajectory(props) {
-          return useContext(DirectProjectContext) ? h(WorkerTrajectory, {
+          return useContext(DirectProjectContext) || isClaudeSession(props.sessionId) ? h(WorkerTrajectory, {
             ...props,
-            t: (key, params) => key === "toolbar.aria" ? uiText("项目会话轨迹", "Project chat trace") : props.t(key, params)
+            t: (key, params) => {
+              if (key === "toolbar.aria") return uiText("项目会话轨迹", "Project chat trace");
+              if (key === "layout.compacting" || key === "layout.compacted") return automaticCompactionLabel(key === "layout.compacting");
+              return props.t(key, params);
+            }
           }) : h(original, props);
         };
       });
@@ -2052,6 +2128,14 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
       }
       return rows.map((row) => cloneElement(row, { useChatNodeProcess: useBubbleProcess }));
     }
+    function showFailedSteps(row) {
+      const { groupKey, usePresentation }: { groupKey?: string; usePresentation?: UsePresentation } = row.props;
+      if (groupKey === void 0 || !usePresentation) return row;
+      // The failed turn stays open in DSH, but its individual step groups normally collapse.
+      const useVisibleSteps: UsePresentation = (select, equal) =>
+        usePresentation(policy => select({ ...policy, stepGrouping: "none" }), equal);
+      return cloneElement(row, { usePresentation: useVisibleSteps });
+    }
     function groupRouterTurnRows(rows, directProject = false, renderReplyActions) {
       const entries = [];
       const tasksByTurn = /* @__PURE__ */ new Map();
@@ -2085,12 +2169,14 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
             steered: continuation,
             control: continuation ? previous.control : row,
             key: continuation ? `after:${row.key}` : row.key,
-            completed: rowTurn.status === "closed" && rowTurn.end?.data.reason.kind === "completed"
+            completed: rowTurn.status === "closed" && rowTurn.end?.data.reason.kind === "completed",
+            failed: directProject && rowTurn.status === "closed" && rowTurn.end?.data.reason.kind === "error"
           };
           lastBubble.set(group.turn, group);
           if (rowTurn.status === "open") openWorker = group;
           entries.push(group);
-        } else if (group && (groupKey !== void 0 || rowTurn?.turn === group.turn && node?.groupTree !== "exchange" && node?.groupTree !== "input" && node?.groupTree !== "turn")) {
+        } else if (group && (groupKey !== void 0 || rowTurn?.turn === group.turn && node?.groupTree !== "exchange"
+          && node?.groupTree !== "input" && node?.groupTree !== "turn")) {
           group.members.push(row);
         } else {
           group = void 0;
@@ -2109,12 +2195,14 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
             "data-chat-turn": turn,
             "data-workpai-worker-turn": directProject || void 0,
             "data-workpai-turn-completed": entry.completed || void 0,
+            "data-workpai-turn-failed": entry.failed || void 0,
             className: "workpai-router-turn"
           },
           h(
             "div",
             { className: "workpai-router-bubble", "data-workpai-steered": entry.steered || void 0 },
-            turn !== void 0 && entry.steered && entry.completed ? foldableSteeredRows(members) : members
+            entry.failed ? members.map(showFailedSteps) :
+              turn !== void 0 && entry.steered && entry.completed ? foldableSteeredRows(members) : members
           ),
           directProject && tasksByTurn.get(turn),
           turn !== void 0 && renderReplyActions?.(turn)
@@ -2169,6 +2257,13 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
         default:
           return uiText("长时间没有新进展，请检查会话", "No recent progress. Check this chat");
       }
+    }
+    function ProcessingTail({ useChatNode, compactionKey, ...props }) {
+      // Only the keyed node changes when a compaction finishes. Reactivate
+      // the run clock immediately, even before a new chat row is inserted.
+      const compacting = useChatNode(compactionKey ?? "", node => node?.data.status === "running");
+      if (compacting && !props.waitingForWrite && !props.modelRetry && !props.health) return null;
+      return h(ProcessingStatus, props);
     }
     function ProcessingStatus({ startTime, paused, holding, waitingForWrite, modelRetry, health }) {
       useUiLocale();
@@ -2229,11 +2324,19 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
             if (nativeRows.length) mountedChat.current = conversationId;
             if (reply) return observeProjectReply2(conversationId, reply, acknowledged, opening);
           }, [conversationId, reply?.nodeKey, reply?.messageId, nativeRows.length > 0]);
+          let compactionKey;
           const rows = nativeRows.flatMap((row) => {
-            if (row.key !== "running") return [row];
+            if (row.key !== "running") {
+              const { nodeKey, nodeStore } = row.props;
+              const node = nodeKey && nodeStore.get(nodeKey);
+              if (isWorkerCompaction(node) && node.data.status === "running") compactionKey = nodeKey;
+              return [row];
+            }
             if (project && !row.props.holding && !hasCurrentTurn2(nativeRows, row.props.startTime)) return [];
-            return [h(ProcessingStatus, {
+            return [h(ProcessingTail, {
               ...row.props,
+              compactionKey,
+              useChatNode: props.useChatNode,
               waitingForWrite: Boolean(project && waitingForWrite),
               modelRetry: project && modelRetry,
               health,
@@ -3027,6 +3130,10 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
     }
     function DirectProjectChat({ sessions, conversation, uiConversation, MainPanel, props, path, sessionId, assistant, error, setError, retry, projectTrials }) {
       const reference = useNativeChildChat(sessions, sessionId, path, setError, true);
+      useLayoutEffect(() => {
+        if (!reference || !assistant.workspaceId || assistant.standalone || assistant.archived) return;
+        return changes?.activate(sessionId, reference.binding.eventSource);
+      }, [reference, sessionId, assistant.workspaceId, assistant.standalone, assistant.archived]);
       const [owner, setOwner] = useState(null);
       const [reviewOpen, setReviewOpen] = useState(false);
       const historicalSource = useSyncExternalStore(historicalMemorySource.subscribe, historicalMemorySource.getSnapshot);
@@ -3921,6 +4028,7 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
           } }
         }),
         installWorkerCompactionTimer(ctx.slots),
+        installWorkerCompactionGrouping(ctx.uiConversation.events),
         installAssistantInspection(ctx),
         installWorkerSessionStatistics(ctx.slots),
         installWorkerViews(ctx, MemoryStatusMonitor),
@@ -4061,7 +4169,7 @@ function createViews(require: ClientRequire, window: Window, runtime: UiRuntime)
         for (const dispose of disposers.reverse()) dispose();
       };
     }
-    return { mount, workerTaskDefinition, groupRouterTurnRows, installAssistantInspection, WorkerApprovalCard, WorkerSubagent };
+    return { mount, workerTaskDefinition, groupRouterTurnRows, installAssistantInspection, WorkerApprovalCard, WorkerSubagent, DirectProjectContext };
   }
 
 export { createViews };

@@ -6,6 +6,7 @@ import { anySearchServer, anySearchTool } from './anysearch.js';
 import { skillNamespace } from './claude-tool-access.js';
 import { ClaudeWorkerError } from './errors.js';
 import { isExternalSkillId } from './external-skills.js';
+import type { WorkerSkillSummary } from './worker-skill-catalog.js';
 
 export interface SkillFiles {
   skillFile(configDir: string, name: string): Promise<string | undefined>;
@@ -23,6 +24,8 @@ export interface MountedSkill {
 }
 
 export interface ProjectSkills {
+  // null means discovery failed. An empty array is a successfully read, empty catalog.
+  catalog: readonly WorkerSkillSummary[] | null;
   requested?: readonly string[];
   enabled(id: string): boolean;
   mount(id: string | undefined, prepare: (id: string) => Promise<MountedSkill>): Promise<MountedSkill>;
@@ -39,19 +42,29 @@ export interface ClaudeSkillsOptions {
 }
 
 export function bindClaudeSkills({ skillFile, readSkillMarkdown, parseSkillMarkdown, stageSkillResources }: SkillFiles) {
-  async function listClaudeWorkerSkills(configDir: string): Promise<string[]> {
+  async function listClaudeWorkerSkills(configDir: string, signal?: AbortSignal): Promise<string[]> {
+    signal?.throwIfAborted();
     let entries;
     try {
       entries = await readdir(join(configDir, 'skills'), { withFileTypes: true });
     } catch (error) {
+      signal?.throwIfAborted();
       if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return [];
       throw error;
     }
-    const checked = await Promise.all(entries.filter(entry => entry.isDirectory()).map(async ({ name }) => {
-      const path = await skillFile(configDir, name).catch(() => undefined);
-      return path && name;
-    }));
-    return checked.filter((name): name is string => Boolean(name)).sort();
+    const folders = entries.filter(entry => entry.isDirectory());
+    const ids: string[] = [];
+    const batchSize = 16;
+    for (let start = 0; start < folders.length; start += batchSize) {
+      signal?.throwIfAborted();
+      const checked = await Promise.all(folders.slice(start, start + batchSize).map(async ({ name }) => {
+        const path = await skillFile(configDir, name).catch(() => undefined);
+        return path && name;
+      }));
+      for (const id of checked) if (id) ids.push(id);
+    }
+    signal?.throwIfAborted();
+    return ids.sort();
   }
 
   async function copySkill(configDir: string, plugin: string, name: string, signal: AbortSignal,
@@ -117,7 +130,7 @@ export function bindClaudeSkills({ skillFile, readSkillMarkdown, parseSkillMarkd
     }
 
     async function mount() {
-      const mountedCatalog: { skill: string; description: string }[] = [];
+      const mountedCatalog: string[] = [];
       const requestedSkills = new Set(projectSkills?.requested);
       if (skills.length || projectSkills) {
         plugin = await mkdtemp(join(configRoot, 'worker-skills-'));
@@ -127,11 +140,10 @@ export function bindClaudeSkills({ skillFile, readSkillMarkdown, parseSkillMarkd
         await mkdir(join(plugin, 'skills'));
         for (const id of new Set([...skills, ...requestedSkills])) {
           try {
-            const skill = projectSkills && requestedSkills.has(id) ? await projectSkills.mount(id, prepareSkill) : await prepareSkill(id);
+            if (projectSkills && requestedSkills.has(id)) await projectSkills.mount(id, prepareSkill);
+            else await prepareSkill(id);
             selectedSkills.add(id);
-            if (projectSkills && hasSkill(id)) mountedCatalog.push({
-              skill: `${skillNamespace}:${id}`, description: skill.description.slice(0, 200),
-            });
+            if (projectSkills && hasSkill(id)) mountedCatalog.push(`${skillNamespace}:${id}`);
           } catch (error) {
             if (!projectSkills || requestedSkills.has(id)) throw error;
             signal.throwIfAborted();

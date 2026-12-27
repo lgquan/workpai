@@ -1,5 +1,25 @@
 # 更新记录
 
+## 0.3.3 for Windows x64
+
+- **Review changes in the session panel.** See the Git branch, net line counts and file diffs. **All changes** includes unpushed commits and uncommitted edits across the working directory. Switch to **Uncommitted changes** to narrow the view. The panel also tracks subagents and background tasks.
+- **Use OpenAI Responses models.** Project conversations and temporary chats now support streaming, tool calls and follow-up messages over Responses. Tool and image support varies by model and provider.
+- **Follow long conversations.** Existing chats pick up changes to the model’s context limit. Automatic compaction shows its progress and completion as a collapsible step. Streamed text appears more promptly. If a turn fails, the question, tool steps and partial reply stay visible.
+- **Choose skills directly.** The Worker can select a skill without first generating search keywords. **Skills → System** now lists 12 skills, including four from the Claude Agent SDK.
+- **Other fixes.** Automatically reopened drafts keep their saved permissions. Fixed false interruptions for tools with empty results and false timeouts after background commands. Read-aloud and voice calls now explain when the Bailian free speech synthesis quota runs out.
+
+**Before your next message**, review **Skills → Installed**. Each turn sends the selected model the ID, name, source category and full description of every enabled, available personal and external skill. The Worker loads instructions and files as needed. Disable any entries you want to exclude from future catalogs.
+
+### 简体中文
+
+- **在会话面板查看项目变化。** 查看 Git 分支、净增删行数和逐文件差异。「全部更改」包含工作目录内未推送的提交和未提交的修改，也可以切换到「未提交更改」。面板还能查看子智能体和后台任务的进度。
+- **支持 OpenAI Responses 协议。** 项目会话和临时聊天都能使用 Responses 模型进行流式对话、调用工具和继续追问。工具和图片能力取决于具体模型和提供商。
+- **更容易跟进长会话。** 修改模型上下文上限后，已有会话也会更新。自动压缩的进度和完成状态随执行步骤折叠。流式文字显示更及时。任务失败时，仍能看到本轮提问、工具步骤和已生成的回复。
+- **Worker 直接从目录选用技能。** 省去先生成关键词再检索的步骤。「技能 → 系统」现在列出 12 项技能，其中 4 项来自 Claude Agent SDK。
+- **其他修复。** 启动时自动恢复的草稿保留已保存的权限。修复工具返回空结果时误报中断、后台命令完成后误报回复超时的问题。朗读和语音通话会明确提示百炼语音合成免费额度已用完。
+
+**发送下一条消息前，请检查「技能 → 已安装」。** 每轮会把全部已启用且可用的个人技能和外部技能的 ID、名称、来源类别及完整简介发送给所选模型。正文和资料按需读取。停用后，该项将从后续目录中移除。
+
 ## 0.3.2 for Windows x64
 
 - **Get the result while you work in another app.** When a project conversation or temporary chat finishes successfully in the background, Windows shows the title and up to two lines of the final reply. Click the notification to return to that conversation. The taskbar badge counts conversations with unseen results.

@@ -79,6 +79,7 @@ async function fixture(t, reply, options = {}) {
     onUsage: record => usages.push(record),
     onModelActivity: options.onModelActivity,
     onReasoning: options.onReasoning,
+    onReasoningEnd: options.onReasoningEnd,
     onReasoningRejection: options.onReasoningRejection,
     onRequest: sample => telemetry.push(sample),
     onReceipt: receipt => receipts.push(receipt),
@@ -223,6 +224,49 @@ test('omits stale Office tool definitions in both protocols while preserving too
         assert.match(JSON.stringify(request.messages), /toolu_office/);
       }
     });
+  }
+});
+
+test('model requests drop stale SDK skill listings on resume without changing user text or tool history', async t => {
+  const reminder = rows => '<system-reminder>\nThe following skills are available for use with the Skill tool:\n\n'
+    + rows.join('\n') + '\n</system-reminder>';
+  const text = value => ({ type: 'text', text: value });
+  const quoted = reminder(['- example: User supplied example']);
+  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } };
+  const voice = text('<voice-reply-guidance>\nSay it briefly.\n</voice-reply-guidance>');
+  const instructions = text('<skill_content name="office">\nOffice instructions.\n</skill_content>');
+  const messages = [
+    { role: 'user', content: [
+      text(reminder(['- run: Check an app', '- update-config: Old SDK command\nNever show this continuation.',
+        '- worker-skills:review: Personal review', '- worker-skills:removed: Removed plugin'])),
+      text('Continue the task.'),
+    ] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_old', name: 'Skill', input: { skill: 'old-skill' } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_old', content: 'Prior result.' },
+      text(reminder(['- worker-skills:gone: Old attachment']))] },
+    { role: 'assistant', content: 'Ready.' },
+    { role: 'user', content: [text(quoted)] },
+    { role: 'assistant', content: 'Send the screenshot.' },
+    { role: 'user', content: [text(quoted), image] },
+    { role: 'assistant', content: 'Go ahead.' },
+    { role: 'user', content: [text(quoted), voice] },
+    { role: 'assistant', content: 'Next.' },
+    { role: 'user', content: [text(reminder(['- update-config: Old listing'])), text(quoted), image, instructions, voice] },
+  ];
+  for (const protocol of ['openai-completions', 'anthropic-messages']) {
+    const { gateway, requests } = await fixture(t, response => response.writeHead(400).end('{}'), { protocol, acceptsImages: true });
+    gateway.setSkillFilter(name => ['run', 'worker-skills:review'].includes(name));
+    const body = JSON.stringify({ model: 'fixed-model', max_tokens: 80, messages });
+    await (await send(gateway, { body })).text();
+    const outgoing = JSON.stringify(requests.at(-1).body.messages);
+    assert.match(outgoing, /run: Check an app/u);
+    assert.match(outgoing, /worker-skills:review: Personal review/u);
+    assert.doesNotMatch(outgoing, /update-config|Never show|Removed plugin|Old attachment/u);
+    assert.equal(outgoing.split('User supplied example').length - 1, 4, protocol);
+    assert.match(outgoing, /Office instructions/u);
+    assert.match(outgoing, /Say it briefly/u);
+    assert.match(outgoing, /old-skill/u);
+    assert.match(outgoing, /Prior result/u);
   }
 });
 
@@ -826,6 +870,90 @@ test('only explicit rejected effort gets the reasoning diagnostic in native Mess
   }
   assert.equal((await (await request('context')).json()).error.message, 'Prompt is too long');
   assert.equal(rejections, 2);
+});
+
+test('Chat flushes a reasoning burst while the provider is still silent', { timeout: 5000 }, async t => {
+  const completion = Promise.withResolvers();
+  t.after(completion.resolve);
+  const updates = [];
+  const endings = [];
+  const { gateway } = await fixture(t, async response => {
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    response.write(['先检查', '当前', '状态。'].map(reasoning_content => frame(chatChunk({ reasoning_content }))).join(''));
+    await completion.promise;
+    response.end(frame(chatChunk({ content: '完成。' }, 'stop')) + frame('[DONE]'));
+  }, {
+    onReasoning: event => updates.push(event),
+    onReasoningEnd: event => endings.push(event),
+  });
+
+  const response = await send(gateway);
+  await t.waitFor(() => assert.equal(updates.at(-1)?.text, '先检查当前状态。'), { timeout: 750 });
+  assert.equal(updates[0].text, '先检查');
+  assert.deepEqual(endings, []);
+  completion.resolve();
+  const raw = await response.text();
+  assert.match(raw, /完成。/u);
+  assert.doesNotMatch(raw, /先检查/u);
+  const id = messageEvents(raw)[0].message.id;
+  assert.deepEqual(updates, [{ id, text: '先检查' }, { id, text: '先检查当前状态。' }]);
+  assert.deepEqual(endings, [{ id, text: '先检查当前状态。' }]);
+});
+
+test('Chat flushes pending reasoning before announcing text or tool output', async t => {
+  for (const [kind, delta, stop] of [
+    ['text', { content: '完成。' }, 'stop'],
+    ['tool', { tool_calls: [{ index: 0, id: 'read', function: { name: 'Read', arguments: '{}' } }] }, 'tool_calls'],
+  ]) {
+    const observed = [];
+    const { gateway } = await fixture(t, response => {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(
+        frame(chatChunk({ reasoning_content: '先检查' })) +
+        frame(chatChunk({ reasoning_content: '状态。', ...delta }, stop)) +
+        frame('[DONE]'));
+    }, {
+      onReasoning: event => observed.push(event.text),
+      onModelActivity(event) {
+        if (event.outputKind === kind) observed.push(kind);
+      },
+      onReasoningEnd: event => observed.push(['end', event.text]),
+    });
+
+    await (await send(gateway)).text();
+    assert.deepEqual(observed, ['先检查', '先检查状态。', kind, ['end', '先检查状态。']]);
+  }
+});
+
+test('Chat cannot publish delayed reasoning after an upstream failure or cancellation', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const task = new AbortController();
+  const updates = [];
+  const endings = [];
+  const { gateway, requests } = await fixture(t, response => {
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const opening = requests.length === 1 ? '初次请求' : '重试请求';
+    response.write(frame(chatChunk({ reasoning_content: opening })) + frame(chatChunk({ reasoning_content: '后续' })));
+    if (requests.length === 1) response.end(frame({ error: 'interrupted' }));
+  }, {
+    signal: task.signal,
+    onReasoning: event => updates.push(event.text),
+    onReasoningEnd: event => endings.push(event),
+  });
+
+  assert.match(await (await send(gateway)).text(), /event: error/u);
+  assert.equal(updates[0], '初次请求');
+  const afterFailure = [...updates];
+  t.mock.timers.tick(500);
+  assert.deepEqual(updates, afterFailure);
+  const retry = await send(gateway);
+  assert.equal(retry.status, 200);
+  assert.equal(updates.at(-1), '重试请求');
+  const beforeAbort = [...updates];
+  task.abort();
+  await gateway.close();
+  t.mock.timers.tick(500);
+  assert.deepEqual(updates, beforeAbort);
+  assert.deepEqual(endings, []);
 });
 
 test('Chat activity starts before output and sees reasoning-only streaming without leaking content', { timeout: 5000 }, async t => {

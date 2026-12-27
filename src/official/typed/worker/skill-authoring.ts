@@ -7,11 +7,12 @@ import { checkedSkillPackage, collectCreatedSkill, validNewSkillId, verifyCreate
 
 export const skillAuthorId = 'builtin-skill-author';
 export const skillAuthoringGuide = '用 list 查看个人技能，scope=market 查市场。read 检查原文。只按本轮明确交办写入，修改保留无关内容。安装用市场 id 或用户指定的 source。目标不清楚先询问，以真实回执报告结果。';
-export const projectSkillGuidance = '询问系统内置技能时直接按已加载的说明回答。个人技能和可用外部技能清单用不带 query 的 list 查询，系统内置技能单独列出。total 是清单总数，统计已安装数量按 installed 筛选。若 hasMore 为 true，使用 nextOffset 继续读取。'
-  + '按返回的技能目录读取引用资料和模板。用工作区已授权的终端运行必要的配套脚本，用返回的工具名调用 WorkPai 已接入的服务。只检查技能内容时用 read。';
+export const projectSkillGuidance = '询问系统内置技能时直接按已加载的说明回答。查个人技能和可用外部技能清单时，list 可用 query 筛选，查全部时省略 query，系统内置技能单独列出。total 是清单总数，统计已安装数量按 installed 筛选。若 hasMore 为 true，使用 nextOffset 继续读取。'
+  + '从挂载目录读取引用资料和模板。用工作区已授权的终端运行必要的配套脚本，用返回的工具名调用 WorkPai 已接入的服务。只检查技能内容时用 read。';
 export const skillActions = ['list', 'read', 'create', 'edit', 'install', 'remove', 'enable', 'disable'] as const;
 export type SkillAction = typeof skillActions[number];
 export const skillToolName = 'manage_skills';
+// Preserve historical search arguments when reading earlier tool activity.
 export const maxSkillSearchFieldLength = 640;
 
 export const marketNames = new Map<string, string>();
@@ -27,29 +28,39 @@ const exactNames = [...marketNames.keys()].sort((a, b) => b.length - a.length);
 // Match a complete catalog name before parsing separators like 与 that can occur inside aliases.
 function namedTargets(list: string) {
   const targets: string[] = [];
-  let rest = list.trim();
+  // Strip only a sentence-final period and a known market source, never a
+  // filename extension or an arbitrary "from ..." qualifier.
+  let rest = list.trim().replace(/\.$/u, '').trimEnd()
+    .replace(/\s+from (?:the )?(?:workpai )?(?:skill )?market(?:place)?$/u, '').trimEnd();
   while (rest && targets.length < 100) {
     rest = rest.replace(/^["'“「`]/u, '');
     const key = exactNames.find(name => rest.startsWith(name));
     const id = key && marketNames.get(key);
     if (!key || !id) break;
-    rest = rest.slice(key.length).replace(/^["'”」`]/u, '').trim();
+    rest = rest.slice(key.length).replace(/^["'”」`]/u, '');
+    if (/^[a-z0-9_-]/u.test(rest)) break; // "tddand" and "tdd-tools" are not "tdd".
+    rest = rest.trim();
     rest = rest.replace(/^(?:这几个|这两个|这两项|这个)?(?:技能|skills?\b)/u, '').trim();
     if (!rest) return [...targets, id];
-    const separator = /^(?:、|,|和|与|以及|还有|及|\+|and\b)/u.exec(rest);
+    const separator = /^(?:、|,(?:\s*and\b)?|和|与|以及|还有|及|\+|and\b)/u.exec(rest);
     if (!separator) break;
     targets.push(id);
     rest = rest.slice(separator[0].length).trim();
   }
-  return targets;
+  // An incomplete list (e.g. "a and b from GitHub") cannot authorize its prefix.
+  return [];
+}
+
+function withdrawn(prose: string) {
+  return /不要|不用|先别|先不|暂不|取消|撤[销回]|算了|等我|稍等|等一下|暂停|停下|改成|改为|换成|换为|不需要|\b(?:don['’]t|not|except|without|cancel|stop|wait(?!-)|instead|never\s*mind)\b/iu.test(prose);
 }
 
 // Check the whole request for a withdrawal before extracting affirmative commands.
 function installObjects(request: string, external = false) {
   const prose = request.replace(/https?:\/\/[^\s，。！？；]+/giu, '');
   if (/示例|举例|转述|文档说|总结|请解释|翻译|比如|仅讨论|只讨论|\b(?:example|summarize|translate|explain)\b|\x60\x60\x60/iu.test(prose)
-    || /[,，。!！;；\n]\s*(?:只|仅)(?:安装|装|要)|不是[,，]|去掉|改装/u.test(prose)
-    || /不要|不用|先别|先不|暂不|取消|撤[销回]|算了|等我|稍等|等一下|暂停|停下|改成|改为|换成|换为|不需要|别装|别安装|不安装|不装|\b(?:don't|not|except|without|cancel|stop|wait(?!-)|instead|never\s*mind)\b/iu.test(prose)) return [];
+    || /[,，。!！;；\n]\s*(?:只|仅)(?:安装|装|要)|不是[,，]|去掉|改装|别装|别安装|不安装|不装/u.test(prose)
+    || withdrawn(prose)) return [];
   const objects: string[] = [];
   for (const sentence of request.split(/[。！；\n]|[!;](?=\s|$)/u)) {
     if (/[?？]\s*$|吗|么|可否|能否|是否|怎么|如何|有哪些|的步骤|的方法|的教程|\bhow\b/iu.test(sentence)) continue;
@@ -104,10 +115,25 @@ export function assertMarketInstallAuthorized(request: string, ids: readonly str
   }
 }
 
+// Match the save instruction as a whole. Words like "build" or 更新 in the
+// workflow name are not separate commands, even when the save is cancelled.
+function saveAsSkill(request: string): SkillAction[] | undefined {
+  const save = /^(?:请|帮我|麻烦|给我|\s)*(?:(?:把|将)[^,。!?;\n]+)?保存[为成]\s*(?:一个|一份)?\s*技能/u.exec(request)
+    ?? /^(?:please\s+)?save\s+(?:[^,.。!?;\n]+?\s)?as\s+a\s+skill\b/iu.exec(request);
+  if (!save) return;
+  const suffix = request.slice(save[0].length).trim();
+  if (withdrawn(request) || /[?？]|[不别]保存|是否|怎么|如何|能否|\bhow\b/iu.test(request)) return [];
+  if (suffix && !/^[。.!]$/u.test(suffix)
+      && !/^,?\s*(?:(?:并且?|同时)?(?:保留|附上|包含|带上)|(?:and\s+)?(?:include|keep|attach)\b)[^。!?;\n]*[。!]?$/iu.test(suffix)) return [];
+  return ['list', 'read', 'create'];
+}
+
 export function requestedSkillActions(text: string): SkillAction[] {
   const request = text.normalize('NFKC').trim();
   if (/^(?:(?:请问|告诉我|请告诉我|想了解)[\s，,]*)?(?:怎么|如何|能否教我|how to\b|how (?:can|do) I\b)/iu.test(request)
       || /(?:创建|新建|建|新增)[^，,。！？!?\n]{0,30}技能(?:管理|创建|编写|制作)?专家/u.test(request)) return [];
+  const save = saveAsSkill(request);
+  if (save !== undefined) return save;
   const skillTarget = /技能|\bskills?\b|SKILL\.md|\.zip\b|AnySearch|AIHOT/iu;
   const clauses = request.split(/[。！？!?；;，,\n]/u)
     .filter(clause => !/(?:不要|不用|先别|先不|只讨论|暂不|\bdo not\b|\bdon't\b)/iu.test(clause))

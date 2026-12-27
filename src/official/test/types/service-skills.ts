@@ -20,6 +20,14 @@ void market;
 const options = { request: 'Install the demo skill', workspace: 'project', configDir: 'config', signal };
 void skills.manageSkills({ action: 'install', source: 'demo.zip' }, options);
 void skills.listSkills({ offset: 0, limit: 5 }, { enabledOnly: true });
+void skills.availableWorkerSkills(signal).then(entries => {
+  for (const { id, name, source, description } of entries) {
+    const row: [string, string, 'personal' | 'external', string] = [id, name, source, description];
+    void row;
+  }
+  // @ts-expect-error the model-facing catalog must not include skill bodies
+  void entries[0]?.markdown;
+});
 void skills.findWorkerSkills('test', { rankCategory: false, ids: ['demo'] });
 void collectSkillImport('demo.zip', options, signal).then(skill => installPersonalSkill(options.configDir, skill, signal));
 void authoring.publishPersonalSkill('config', { id: 'demo', description: 'Sample', body: 'Test' }, signal);

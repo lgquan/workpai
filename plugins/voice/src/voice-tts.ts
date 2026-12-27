@@ -4,12 +4,32 @@ import { credentialRef } from '@deepseek-ai/dsh-credentials';
 import WebSocket, { type ClientOptions, type RawData } from 'ws';
 import { DASHSCOPE_API_KEY_REF, normalizeRealtimeWebSocketUrl } from './settings.js';
 import { TTS_MODEL } from './tts-voices.js';
+import type { VoiceTtsFailureCode } from './voice-types.js';
 
 const START_TIMEOUT_MS = 10_000;
 const RESPONSE_TIMEOUT_MS = 20_000;
 const MAX_TEXT_CHUNK = 20_000;
 const MAX_TASK_TEXT = 200_000;
 const DEFAULT_SPEAKING_INSTRUCTION = '保持原文语言、措辞和顺序。用自然、清楚的语调朗读。按标点自然停顿，语调随内容轻微变化。';
+
+const failureMessages: Record<VoiceTtsFailureCode, string> = {
+  FREE_TIER_ONLY: '百炼语音合成的免费额度已用完。请在百炼控制台查看「免费额度用完即停」设置。',
+  NO_AUDIO: '百炼语音合成未返回音频，请重试。',
+  UNAVAILABLE: '语音朗读暂不可用，请稍后重试。',
+  NOT_CONFIGURED: '请先在「设置 → 语音」中配置百炼地址和 API Key。',
+};
+
+/** Only fixed, local classifications may reach the client and shareable diagnostics. */
+export class VoiceTtsError extends Error {
+  constructor(readonly code: VoiceTtsFailureCode) {
+    super(failureMessages[code]);
+    this.name = 'VoiceTtsError';
+  }
+}
+
+export function voiceTtsFailure(error: unknown): VoiceTtsError {
+  return error instanceof VoiceTtsError ? error : new VoiceTtsError('UNAVAILABLE');
+}
 
 export interface VoiceTtsOptions {
   websocketUrl: string;
@@ -53,6 +73,7 @@ export function startVoiceTts(options: VoiceTtsOptions): VoiceTtsStream {
   let socket: WebSocket | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let acceptedLength = 0;
+  let audioBytes = 0;
   let finishing = false;
   let finishSent = false;
 
@@ -130,7 +151,10 @@ export function startVoiceTts(options: VoiceTtsOptions): VoiceTtsStream {
       if (taskState !== 'streaming') return;
       resetDeadline(RESPONSE_TIMEOUT_MS, '语音合成等待响应超时。');
       try {
-        options.onAudio(bytes(data));
+        const pcm = bytes(data);
+        if (!pcm.byteLength) return;
+        audioBytes += pcm.byteLength;
+        options.onAudio(pcm);
       } catch {
         settle(new Error('无法接收语音合成音频。'));
       }
@@ -157,13 +181,13 @@ export function startVoiceTts(options: VoiceTtsOptions): VoiceTtsStream {
         sendFinish();
         return;
       case 'task-finished':
-        settle(finishSent ? undefined : new Error('语音合成服务提前结束了任务。'));
+        if (!finishSent) settle(new Error('语音合成服务提前结束了任务。'));
+        else if (audioBytes < 2) settle(new VoiceTtsError('NO_AUDIO'));
+        else settle();
         return;
-      case 'task-failed': {
-        const code = typeof header.error_code === 'string' && /^[A-Za-z0-9_.-]{1,60}$/.test(header.error_code)
-          ? '（' + header.error_code + '）' : '';
-        settle(new Error('语音合成失败' + code + '。'));
-      }
+      case 'task-failed':
+        settle(new VoiceTtsError(header.error_code === 'AllocationQuota.FreeTierOnly' ? 'FREE_TIER_ONLY' : 'UNAVAILABLE'));
+        return;
     }
   }
 

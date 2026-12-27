@@ -3,7 +3,7 @@ import { isAbsolute, relative } from 'node:path';
 import { permitsWorkerAccess, workerAccessModes } from './access.js';
 import { WorkerError } from './errors.js';
 import { objectRecord } from './gateway-values.js';
-import { resolveWorkerReasoning } from './models.js';
+import { resolveWorkerReasoning, type WorkerModelSelection } from './models.js';
 import { optionalText, requiredText, taskTitle } from './service-values.js';
 import type { Conversation, HistoryOptions, PersonalWorker, Phase, RosterWorker, SessionRead, SessionScope,
   SessionSettingsInput, Settings, SettingsPatch, TemporaryWorker, ViewInput, ViewState, ViewTask, ViewWorker,
@@ -12,6 +12,7 @@ import { mergeWorkerUsage, type WorkerUsage } from './usage.js';
 import { inheritedRowId, planMarkdown, projectMemoryHistory, readWorkerEntries, snapshotHistory,
   type WorkerHistoryRow, type WorkerMessageRow } from './worker-history.js';
 import { groupSubagentProgress, latestWorkerChecklist } from './worker-progress.js';
+import { panelActivities } from './panel-activities.js';
 import { eligibleForFollowUp, waitingFollowUp } from './worker-scheduler.js';
 import { assistantEntryId, interruptedProjectTurn, latestNativeRecord, latestSessionContext, pendingStatuses,
   projectWorkerId, sameModel, trackedTask, unsharedSessionIds, workerSessionId } from './worker-session.js';
@@ -433,6 +434,10 @@ export function createWorkerViews(deps: WorkerViewDependencies) {
     },
     sessionWorkers: (conversationId: string, cwd: string, tasks?: readonly { workerId: string }[]) => sessionWorkerRoster(conversationId, cwd, tasks).workers,
     sessionMembers: (conversationId: string, cwd: string) => sessionWorkerRoster(conversationId, cwd).members,
+    async validateWorkerModel(selection: WorkerModelSelection) {
+      requireOpen();
+      await models.select(selection);
+    },
     projectWorkerModel(conversationId: string, cwd: string) {
       const latest = workerRecords(getState(), conversationId, projectWorkerId, cwd).findLast(record => record.sessionId && record.model);
       if (!latest?.model) return;
@@ -481,7 +486,7 @@ export function createWorkerViews(deps: WorkerViewDependencies) {
       requireUnarchived(conversationId);
       return snapshotHistory(inherited, entries, messageId);
     },
-    async readWorkerSession({ conversationId, workerId, cwd, id, signal, transcriptCache, metadataOnly = false }: SessionRead) {
+    async readWorkerSession({ conversationId, workerId, cwd, id, signal, transcriptCache, metadataOnly = false, includePanel }: SessionRead) {
       // Archived transcripts are keyed by the registered session's original cwd, even after its folder is removed.
       const archived = workerId === projectWorkerId && workspaceRegistry?.archivedSessionIds?.includes(conversationId);
       const { worker, workspace, records, readOnly } = archived
@@ -519,8 +524,10 @@ export function createWorkerViews(deps: WorkerViewDependencies) {
       const toolMs = records.reduce((sum, record) => sum + (record.toolDurationMs ?? measuredWorkerToolTime(record.activity)), 0);
       const performance = measuredWorkerPerformance(turnMetrics.flatMap(turn => turn.requests ?? []), toolMs);
       const usedTokens = legacyCompact ? compactRecovery?.usedTokens : latestContext?.usedTokens;
+      const currentWindow = usedTokens !== undefined && latestContext?.contextWindow && focused.model
+        ? await models?.contextWindow?.(focused.model, latestContext.contextWindow, signal) : undefined;
       const contextUsage = usedTokens === undefined || !latestContext?.contextWindow ? undefined
-        : { usedTokens, contextWindow: latestContext.contextWindow,
+        : { usedTokens, contextWindow: currentWindow ?? latestContext.contextWindow,
           ...(!legacyCompact && latestContext.breakdown && { breakdown: latestContext.breakdown }) };
       const checklist = latestWorkerChecklist(records, session.sessionId)?.items ?? [];
       const current = getTask(getState(), focused.id);
@@ -529,7 +536,9 @@ export function createWorkerViews(deps: WorkerViewDependencies) {
       const mode = !readOnly && workerId === projectWorkerId && planState(getState(), conversationId);
       const review = mode && relative(mode.workspace, workspace) === '' && planReview(records, mode);
       const callId = review && entries.find(row => row.type === 'tool' && row.planReviewId === review.id)?.id;
+      const panelProject = includePanel && workerId === projectWorkerId && !readOnly && !archived && projectWorkerWorkspace(workspace);
       return { session, entries: [...inheritedRows, ...entries], task, usage, turnMetrics, performance, contextUsage, model: focused.model, workerName: worker.name,
+        ...(panelProject && !deps.isStandalone?.(panelProject) && { panelActivities: panelActivities(records) }),
         checklist, ...(approvals.length && { approvals }), ...(questions.length && { questions }),
         ...(review && { planReview: { id: review.id, markdown: planMarkdown(review.markdown),
           ...(callId && { callId }) } }),

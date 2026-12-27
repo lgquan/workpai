@@ -108,6 +108,10 @@ SOFTWARE.
 
 知识库的 Markdown 编辑使用 CodeMirror 6 与 Lezer。构建脚本将编辑器分块所包含各 npm 包的许可原文写入分块文件，随应用一同分发。 [CodeMirror](https://codemirror.net/) · [Lezer](https://lezer.codemirror.net/) · [许可声明构建](./scripts/build-knowledge-editor.mjs)
 
+## jsdiff
+
+会话面板用 `diff` 9.0.0 计算文件差异。该组件采用 BSD 3-Clause 许可证，版权归 Kevin Decker 所有。安装包在 `resources/app/node_modules/diff/LICENSE` 保留完整版权声明、许可条件和免责声明。
+
 ## 安装包分发
 
 技能市场随应用分发 Liquid Glass UI 的 `SKILL.md`、组件手册和布局指南。`skill-market/liquid-glass.zip` 与安装副本均保留上述作者的 MIT 许可证。 [上游技能目录](https://github.com/bilalgursen/liquid-glass/tree/eb79ea775ff7f099145a2731c4468dc756337fbf/skills/liquid-glass) · [原始许可证](https://github.com/bilalgursen/liquid-glass/blob/eb79ea775ff7f099145a2731c4468dc756337fbf/LICENSE)

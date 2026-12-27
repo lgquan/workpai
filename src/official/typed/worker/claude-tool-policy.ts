@@ -4,13 +4,13 @@ import type { createClaudeBackground } from './claude-background.js';
 import { askUserQuestionTool, writeTools, type ToolPolicy } from './claude-permissions.js';
 import { isProjectTool } from './claude-project-tools.js';
 import { serviceTool, type LocalServiceScope } from './claude-services.js';
-import { diagnoseAclTool, loadOfficeSkillTool, planSkillActions, readSkillResourceTool, type bindSkillTools } from './claude-skill-tools.js';
+import { diagnoseAclTool, loadOfficeSkillTool, readSkillResourceTool, skillToolActions, type bindSkillTools } from './claude-skill-tools.js';
 import {
   browserToolName, parallelJobs, parallelToolName, sourceHistoryTool, sourceImageTool, submitPlanTool,
   type bindBrowserCheck, type TaskToolOptions,
 } from './claude-task-tools.js';
 import {
-  backgroundTools, projectDirectoryTools, readTools, sharedTools, toolInput, toolsOutsideTask,
+  backgroundTools, projectDirectoryTools, readTools, sharedTools, skillNamespace, toolInput, toolsOutsideTask,
   unrestrictedExecutionTools, type bindActivityTarget,
 } from './claude-tool-access.js';
 import { clockToolName } from './clock.js';
@@ -57,6 +57,7 @@ export interface ToolPolicyOptions extends
   askFileApproval: boolean;
   canCheckBrowser: boolean;
   skills: readonly string[];
+  bundledSkills?: readonly string[];
   projectSkills?: AuthorOptions['projectSkills'];
   skillManager?: AuthorOptions['skillManager'];
   onHelpLookup?: (matched: boolean) => void;
@@ -88,12 +89,13 @@ export function bindToolPolicy({
 }: ToolPolicyBindings) {
   return function createToolPolicy({
     workspace, signal, access, projectWorker, proposeProjectInstructions, reviewPlan, canAskQuestions, askFileApproval,
-    skills, projectSkills, background, services, nativeTools, skillManager, onHelpLookup, projectTools, hasSkill, skillResources,
+    skills, bundledSkills, projectSkills, background, services, nativeTools, skillManager, onHelpLookup, projectTools, hasSkill, skillResources,
     handoffOpen, files, windowOperation, windowCheck, playwright, captureTestWindow, currentScreenshots, connectors,
     canCheckBrowser, siteCheck, sidebarBrowser, startParallelWork, continuation, history, workspaceTools,
     requestCommandAccess, officeNames, screenshots,
   }: ToolPolicyOptions) {
     const fullAccess = access === 'full-access' && !reviewPlan;
+    const allowedSkillActions = skillToolActions(reviewPlan, Boolean(projectSkills));
     const tools: NonNullable<Options['tools']> = proposeProjectInstructions || reviewPlan
       ? [...readTools, ...(canAskQuestions ? [askUserQuestionTool] : []), ...(reviewPlan && projectSkills ? ['Skill'] : [])]
       : fullAccess ? { type: 'preset', preset: 'claude_code' } : [
@@ -119,9 +121,14 @@ export function bindToolPolicy({
       ...(canAskQuestions ? [] : [askUserQuestionTool]),
     ];
 
+    // Re-evaluate plugin mounts for each request, including after manage_skills/use and on resume.
+    const prefix = skillNamespace + ':';
+    const canUseSkill = (skill: string) => !proposeProjectInstructions && (skill.startsWith(prefix)
+      ? hasSkill(skill.slice(prefix.length)) : !reviewPlan && Boolean(bundledSkills?.includes(skill)));
     const decisionFor: ToolPolicy['decide'] = async (name, input) => {
       if (projectWorker && projectDirectoryTools.includes(name)) return undefined;
       if (signal.aborted) return undefined;
+      if (name === 'Skill') return typeof input.skill === 'string' && canUseSkill(input.skill) ? input : undefined;
       if (name === helpTool) {
         if (!projectSkills) return undefined;
         if (!helpInput(input)) {
@@ -134,13 +141,15 @@ export function bindToolPolicy({
       if (name === loadOfficeSkillTool || name === diagnoseAclTool || name === readSkillResourceTool) {
         return nativeTools.inputFor(name, input);
       }
+      if (name === manageSkillTool) {
+        return skillManager && !proposeProjectInstructions && allowedSkillActions.some(action => action === input?.action) ? input : undefined;
+      }
       if (reviewPlan) {
-        if (name === manageSkillTool) return skillManager && planSkillActions.some(action => action === input?.action) ? input : undefined;
         if (projectTools.access.get(name) !== 'read' && !readTools.includes(name) && ![
-          submitPlanTool, readAttachmentToolName, sourceHistoryTool, sourceImageTool, clockToolName, helpTool, 'Skill',
+          submitPlanTool, readAttachmentToolName, sourceHistoryTool, sourceImageTool, clockToolName, helpTool,
         ].includes(name)) return undefined;
         if (name === submitPlanTool) return input;
-        if (name === 'Skill' || readTools.includes(name)) {
+        if (readTools.includes(name)) {
           return toolInput(workspace, hasSkill, skillResources, 'read-only', name, input).catch(() => undefined);
         }
       }
@@ -158,7 +167,6 @@ export function bindToolPolicy({
       if (name === browserToolName) return canCheckBrowser && normalizeBrowserCheck(input);
       if (name === playwrightTool) return siteCheck && playwrightInput(input);
       if (isSidebarBrowserTool(name)) return sidebarBrowser && input;
-      if (name === manageSkillTool) return skillManager && input;
       if (name === parallelToolName) return startParallelWork && parallelJobs.safeParse(input?.jobs).success && input;
       if (name === sourceHistoryTool) return continuation && input;
       if (name === sourceImageTool) return continuation?.image && input;
@@ -170,6 +178,6 @@ export function bindToolPolicy({
       if (name.startsWith(`mcp__${workspaceServerName}__`)) return officeToolInput(name, input, officeNames);
       return toolInput(workspace, hasSkill, skillResources, access, name, input).catch(() => undefined);
     };
-    return { tools, disallowedTools, decisionFor };
+    return { tools, disallowedTools, decisionFor, canUseSkill };
   };
 }

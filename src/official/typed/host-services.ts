@@ -34,6 +34,7 @@ interface ProjectView {
   handle(request: Request, pathname: string, forward: Forward): Promise<Response> | undefined;
 }
 interface ProjectWorktrees {
+  executionDirectory(id: string, workspace: string): Promise<string>;
   hasBinding(id: string): boolean;
   has(id: string): boolean;
   origin(id: string): string | undefined;
@@ -139,6 +140,9 @@ type SettingsSection = {
   ns: string; user: Record<string, unknown>; value?: { enabled?: boolean }; revision: unknown;
 };
 export interface DesktopContext {
+  typert: { lookups: { get(name: 'workspaceFileScope'): {
+    resolve(id: string): Promise<{ workspaceRoot: string } | undefined>;
+  } | undefined } };
   logger: Parameters<typeof connectCordisLogger>[0]['logger'] & { warn(message: string, detail: unknown): void };
   settings: {
     describe(): SettingsSection[];

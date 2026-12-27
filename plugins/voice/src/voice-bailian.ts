@@ -5,7 +5,7 @@ import { parseSpeechTags, SPEECH_TAG_GUIDANCE, SpeechTagParser, TripleBacktickFi
 import { classifyDecisionModel } from './decision-model.js';
 import { buildRealtimeWebSocketUrl, readCallSettings, type CallSettings } from './settings.js';
 import { createSileroVad, type SileroVad } from './silero-vad.js';
-import { readBailianApiKey, startVoiceTts, type VoiceTtsOptions, type VoiceTtsStream } from './voice-tts.js';
+import { readBailianApiKey, startVoiceTts, voiceTtsFailure, type VoiceTtsError, type VoiceTtsOptions, type VoiceTtsStream } from './voice-tts.js';
 import { bailianTranscriptionSettings } from './voice-transcription.js';
 import { AdaptiveVoiceVad, type VoiceVadEvent } from './voice-vad.js';
 import { completedSpeechLength } from './read-aloud.js';
@@ -342,7 +342,7 @@ export class BailianVoiceSession implements VoiceProviderSession {
     private worker = false,
     private waitForContinuation = false,
     private projectContinuation = false,
-    private reportReadAloudFailure = () => {},
+    private reportSynthesisFailure: (error: VoiceTtsError) => void = () => {},
     private readonly transcriptionOnly = false,
   ) {
     this.speakerEnabled = !transcriptionOnly;
@@ -1202,24 +1202,26 @@ export class BailianVoiceSession implements VoiceProviderSession {
     speech.stream = stream;
     void stream.done.then(
       () => this.finishSpeech(speech),
-      () => this.finishSpeech(speech, true),
+      error => this.finishSpeech(speech, voiceTtsFailure(error)),
     );
     for (const chunk of speech.pending) stream.appendText(chunk);
     speech.pending = [];
     if (speech.finished) stream.finish();
   }
 
-  private finishSpeech(speech: Playback, failed = false): void {
+  private finishSpeech(speech: Playback, failure?: VoiceTtsError): void {
     if (this.activeSpeech !== speech) return;
     this.activeSpeech = undefined;
     if (speech.kind === 'result') {
       this.taskSpeech.delete(speech.taskId);
-      if (failed) this.rememberTask(this.stoppedTaskSpeech, speech.taskId);
+      if (failure) this.rememberTask(this.stoppedTaskSpeech, speech.taskId);
     }
     if (this.playingSpeech === speech) this.emit({ type: 'output_audio.done', responseId: speech.responseId });
-    if (failed) {
-      if (speech.kind === 'result' && speech.automatic) this.reportReadAloudFailure();
-      else this.emit({ type: 'error', recoverable: true, message: '语音朗读暂不可用。' });
+    if (failure) {
+      this.reportSynthesisFailure(failure);
+      if (speech.kind !== 'result' || !speech.automatic) {
+        this.emit({ type: 'error', recoverable: true, ttsCode: failure.code, message: failure.message });
+      }
     }
     this.pump();
   }
@@ -1887,7 +1889,7 @@ export async function connectBailian(
   worker = false,
   waitForContinuation = false,
   projectContinuation = false,
-  reportReadAloudFailure?: () => void,
+  reportSynthesisFailure?: (error: VoiceTtsError) => void,
   transcriptionOnly = false,
 ): Promise<BailianVoiceSession> {
   signal?.throwIfAborted();
@@ -1918,7 +1920,7 @@ export async function connectBailian(
     session = new BailianVoiceSession(channels, settings, emit,
       { websocketUrl: settings.websocketUrl, apiKey: key, voice: settings.ttsVoice, createSocket },
       detector, decideBusyInput, decideBusyInput ? createRealtimeSocket : undefined, createRealtimeSocket, worker,
-      waitForContinuation && !worker, projectContinuation, reportReadAloudFailure, transcriptionOnly);
+      waitForContinuation && !worker, projectContinuation, reportSynthesisFailure, transcriptionOnly);
     signal?.addEventListener('abort', cancel, { once: true });
     signal?.throwIfAborted();
     await session.start();
@@ -1947,7 +1949,7 @@ export function apply(ctx: Context, { desktop = false } = {}): () => void {
         transcriptionOnly || (worker && !projectBusyRouting) ? undefined
           : (input, requestSignal) => classifyDecisionModel(settings.websocketUrl, apiKey, input, requestSignal),
         signal, worker, desktop && !transcriptionOnly, projectBusyRouting,
-        () => ctx.logger.warn('Automatic reply synthesis unavailable in the call.'), transcriptionOnly);
+        error => ctx.logger.warn(error), transcriptionOnly);
     },
   });
 }

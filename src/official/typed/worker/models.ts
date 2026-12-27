@@ -9,18 +9,19 @@ import type { LlmConfigurableProvider, LlmResolvedModelInfo } from '@deepseek-ai
 import { workerDataDirectory } from '../../data-directory.mjs';
 import { WorkerError } from './errors.js';
 import { isArkReasoningRoute, isXiaomiReasoningRoute } from './gateway-chat.js';
+import { responsesEndpoint } from './gateway-responses-endpoint.js';
+import { isResponsesEffort } from './gateway-responses-request.js';
 // @ts-expect-error This neighboring JavaScript utility has not been migrated yet.
 import { readLegacyAdaptiveReasoning } from '../../worker/reasoning-evidence.mjs';
 
-type SupportedProtocol = 'anthropic-messages' | 'openai-completions' | 'openai-responses';
-type WorkerProtocol = Exclude<SupportedProtocol, 'openai-responses'>;
+export type WorkerProtocol = 'anthropic-messages' | 'openai-completions' | 'openai-responses';
 type ReasoningEfforts = Record<string, string | null>;
 type ReasoningCatalog = {
   efforts: readonly { id: string; name?: string }[];
   defaultEffort?: string;
 };
 type ReasoningRoute = {
-  protocol?: SupportedProtocol;
+  protocol?: WorkerProtocol;
   model?: string;
   baseUrl?: string;
   reasoningDisabled?: boolean;
@@ -59,9 +60,10 @@ type ProviderProfile = {
 };
 type SettingsDescriptor = { ns: string; value: unknown };
 type WorkerModelsContext = {
+  on?(event: 'settings/document-updated' | 'llm/adapters-updated', listener: () => void): unknown;
   llm: {
     listConfigurableProviders(): LlmConfigurableProvider[];
-    resolveModelInfo(provider: string, model: string): Promise<LlmResolvedModelInfo>;
+    resolveModelInfo(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo>;
   };
   settings: { describe(options?: { redactSecrets?: boolean }): SettingsDescriptor[] };
   modelController: {
@@ -74,11 +76,11 @@ type WorkerModelsContext = {
     resolve(ref: string): Promise<{ value?: string } | undefined>;
   };
 };
-export type WorkerModelSelection = { provider: string; model: string };
+export type WorkerModelSelection = { provider: string; model: string; reasoningEffort?: string };
 export type WorkerModelBinding = WorkerModelSelection & {
   label: string;
   providerLabel: string;
-  protocol: SupportedProtocol;
+  protocol: WorkerProtocol;
   routeId: string;
 };
 export type ResolvedWorkerModel = WorkerModelBinding & {
@@ -123,11 +125,7 @@ type ConfiguredProvider = {
 type Target = 'worker' | 'desktop' | undefined;
 
 function isWorkerProtocol(protocol: string | undefined): protocol is WorkerProtocol {
-  return protocol === 'anthropic-messages' || protocol === 'openai-completions';
-}
-
-function isDesktopProtocol(protocol: string | undefined): protocol is SupportedProtocol {
-  return isWorkerProtocol(protocol) || protocol === 'openai-responses';
+  return protocol === 'anthropic-messages' || protocol === 'openai-completions' || protocol === 'openai-responses';
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -175,6 +173,20 @@ export function resolveWorkerReasoning(
   const claude = nativeClaude ? (route.adaptiveReasoning ? claudeEfforts : claudeModels.get(route.model ?? '')) : undefined;
   const catalog = route?.modelReasoning;
   const configured = route?.reasoningEfforts === false ? undefined : route?.reasoningEfforts;
+  if (route?.protocol === 'openai-responses' && configured && !route.reasoningDisabled) {
+    const efforts = ['off', ...declaredEfforts].filter(level => {
+      const wire = configured[level];
+      if (catalog?.efforts && !catalog.efforts.some(entry => entry.id === level)) return false;
+      return level === 'off' ? wire === 'none' : isResponsesEffort(wire) && wire !== 'none';
+    });
+    const defaultEffort = catalog?.defaultEffort && efforts.includes(catalog.defaultEffort) ? catalog.defaultEffort : 'default';
+    // DSH can store off: null, which omits effort without guaranteeing that reasoning stops.
+    const omit = requested === 'off' && configured.off === null;
+    const effort = requested === 'default' ? defaultEffort : efforts.includes(requested) ? requested : 'default';
+    const wire = effort === 'default' ? undefined : configured[effort];
+    return { efforts, defaultEffort, effort, ...(wire && { gateway: { effort: wire } }),
+      ...(omit && { acceptsLegacyEffort: true }) };
+  }
   if (route?.protocol === 'openai-completions' && endpoint && isXiaomiReasoningRoute(route.model ?? '', endpoint)) {
     const toggleConfigured = configured && !route.reasoningDisabled;
     const efforts = toggleConfigured ? [
@@ -272,14 +284,20 @@ function requireDesktopInputs(modalities: readonly string[] | undefined) {
   }
 }
 
+function requireWorkerInputs(info: LlmResolvedModelInfo | undefined): asserts info is LlmResolvedModelInfo {
+  if (!info) throw new WorkerError('所选模型暂不可用，请检查「设置 → 模型」。');
+  if (info.inputModalities && !info.inputModalities.includes('text')) {
+    throw new WorkerError('所选模型需要支持文本输入。');
+  }
+}
+
 function modelRoute(configured: ConfiguredProvider | undefined, { provider, model }: WorkerModelSelection, target: Target): Route {
   if (!configured) throw new WorkerError('请在「设置 → 模型」配置该模型的提供商。');
   const { entry, profile, installed, sharedProtocol } = configured;
   const builtin = installed.get(model);
   const protocol = profile.api ?? builtin?.api ?? sharedProtocol;
-  const protocolSupported = target === 'desktop' ? isDesktopProtocol(protocol) : isWorkerProtocol(protocol);
-  if (!protocolSupported) {
-    throw new WorkerError('当前会话支持 Anthropic Messages 和 OpenAI Chat Completions 协议。');
+  if (!isWorkerProtocol(protocol)) {
+    throw new WorkerError('请在「设置 → 模型」确认提供商协议。当前会话支持 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses。');
   }
 
   const usesCatalog = !profile.models?.length && builtin !== undefined;
@@ -298,7 +316,13 @@ function modelRoute(configured: ConfiguredProvider | undefined, { provider, mode
   if (typeof keyRef !== 'string' || !credentialReference.test(keyRef)) throw new WorkerError(keyMissing);
 
   const baseUrl = endpoint(profile.baseURL ?? builtin?.baseUrl ?? entry.defaultBaseURL, protocol);
-  const address = new URL(baseUrl);
+  let address: URL;
+  try {
+    address = protocol === 'openai-responses' ? responsesEndpoint(baseUrl) : new URL(baseUrl);
+  } catch (error) {
+    if (error instanceof TypeError) throw new WorkerError(error.message);
+    throw error;
+  }
   const xiaomi = protocol === 'openai-completions' && isXiaomiReasoningRoute(model, address);
   const chatCompat = protocol === 'openai-completions' && builtin?.api === protocol ? builtin.compat : undefined;
   if (chatCompat) {
@@ -319,7 +343,12 @@ function modelRoute(configured: ConfiguredProvider | undefined, { provider, mode
     provider, model, entry.settingsNs, entry.settingsPath, protocol, baseUrl, auth, keyRef, configuredModel.maxTokens,
   ])).digest('hex');
   const reasoningDisabled = configuredModel.reasoningEfforts === false;
-  const reasoningEfforts = configuredModel.reasoningEfforts;
+  // Null on a preset means unsupported. A user-declared off: null instead means omit the field.
+  const preset = target !== 'desktop' && protocol === 'openai-responses' && builtin?.api === protocol && builtin.reasoning
+    ? builtin.thinkingLevelMap : undefined;
+  const reasoningEfforts = configuredModel.reasoningEfforts ?? (preset
+    ? Object.fromEntries(Object.entries(preset).filter((pair): pair is [string, string] => typeof pair[1] === 'string'))
+    : undefined);
   const incompatibleChatEffort = !xiaomi && (chatCompat?.supportsReasoningEffort === false
     || (chatCompat?.thinkingFormat && chatCompat.thinkingFormat !== 'openai'));
   return { display, routeId, baseUrl, auth, keyRef, maxTokens, reasoningDisabled, reasoningEfforts, incompatibleChatEffort,
@@ -328,6 +357,10 @@ function modelRoute(configured: ConfiguredProvider | undefined, { provider, mode
 
 export function createWorkerModels(ctx: WorkerModelsContext, { dataRoot }: { dataRoot?: string } = {}) {
   const { llm, settings, modelController, credentials } = ctx;
+  // Display-only route checks can share one settings read across frequent streaming snapshots.
+  const meterRoutes = new Map<string, string>();
+  ctx.on?.('settings/document-updated', () => meterRoutes.clear());
+  ctx.on?.('llm/adapters-updated', () => meterRoutes.clear());
   const hasLegacyAdaptiveReasoning = readLegacyAdaptiveReasoning(dataRoot && join(workerDataDirectory(dataRoot), 'reasoning-evidence.json'));
 
   function readRoutes() {
@@ -387,11 +420,14 @@ export function createWorkerModels(ctx: WorkerModelsContext, { dataRoot }: { dat
         const adaptiveReasoning = await hasLegacyAdaptiveReasoning(route);
         const resolved: ReasoningRoute = { ...route, ...display, modelReasoning: model.reasoning, adaptiveReasoning };
         const { efforts, defaultEffort } = resolveWorkerReasoning(resolved);
+        const selectable = (id: string) => display.protocol !== 'openai-responses' || efforts.includes(id);
         const sessionDefaultEffort = model.reasoning?.defaultEffort;
-        const labels = Object.fromEntries((model.reasoning?.efforts ?? []).filter(level => level.name).map(level => [level.id, level.name]));
+        const labels = Object.fromEntries((model.reasoning?.efforts ?? []).filter(level => level.name && selectable(level.id))
+          .map(level => [level.id, level.name]));
         return { ...option,
           ...(efforts.length && { reasoning: { efforts, defaultEffort, routeId,
-            ...(sessionDefaultEffort && { sessionDefaultEffort }), ...(Object.keys(labels).length && { labels }) } }),
+            ...(sessionDefaultEffort && selectable(sessionDefaultEffort) && { sessionDefaultEffort }),
+            ...(Object.keys(labels).length && { labels }) } }),
         };
       } catch (error) {
         if (error instanceof WorkerError) return undefined;
@@ -409,6 +445,7 @@ export function createWorkerModels(ctx: WorkerModelsContext, { dataRoot }: { dat
     ]);
     const configured = pinned(binding, target);
     if (target === 'desktop') requireDesktopInputs(modelInfo?.inputModalities);
+    else requireWorkerInputs(modelInfo);
     const { reasoningDisabled, reasoningEfforts, incompatibleChatEffort } = configured;
     if (!credential?.value) throw new WorkerError(keyMissing);
     const key = typeof credential.value === 'string' && normalizeApiKey(credential.value);
@@ -437,18 +474,41 @@ export function createWorkerModels(ctx: WorkerModelsContext, { dataRoot }: { dat
     resolve: (binding: WorkerModelBinding): Promise<ResolvedWorkerModel> => resolve(binding, 'worker'),
     resolveDesktop: (binding: WorkerModelBinding): Promise<ResolvedWorkerModel> => resolve(binding, 'desktop'),
 
+    async contextWindow(binding: WorkerModelBinding, sampledWindow: number, signal?: AbortSignal): Promise<number | undefined> {
+      if (!binding.routeId) return;
+      try {
+        const info = await llm.resolveModelInfo(binding.provider, binding.model, signal);
+        const capacity = info.context?.contextWindow;
+        if (capacity === undefined || !Number.isSafeInteger(capacity) || capacity <= 0) return;
+        if (capacity !== sampledWindow) {
+          const key = JSON.stringify([binding.provider, binding.model]);
+          const routeId = meterRoutes.get(key) ?? current(binding, 'worker').routeId;
+          if (ctx.on) meterRoutes.set(key, routeId);
+          if (routeId !== binding.routeId) return;
+        }
+        return capacity;
+      } catch {
+        // A removed or reconfigured route must not prevent opening the recorded conversation.
+        return;
+      }
+    },
+
     async select(selection: WorkerModelSelection): Promise<WorkerModelBinding> {
       const { display, routeId, keyRef } = current(selection);
       const [modelInfo, key] = await Promise.all([
         llm.resolveModelInfo(display.provider, display.model).catch(() => undefined),
         credentials.describe(keyRef).catch(() => undefined),
       ]);
-      pinned({ ...display, routeId }, undefined);
-      if (!modelInfo) throw new WorkerError('所选模型暂不可用，请检查「设置 → 模型」。');
-      if (modelInfo.inputModalities && !modelInfo.inputModalities.includes('text')) {
-        throw new WorkerError('所选模型需要支持文本输入。');
-      }
+      const route = pinned({ ...display, routeId }, undefined);
+      requireWorkerInputs(modelInfo);
       if (!key?.configured) throw new WorkerError(keyMissing);
+      const requested = selection.reasoningEffort;
+      if (display.protocol === 'openai-responses' && requested && !['default', 'provider-default'].includes(requested)) {
+        const reasoning = resolveWorkerReasoning({ ...route, ...display, modelReasoning: modelInfo.reasoning }, requested);
+        if (reasoning.effort !== requested && !reasoning.acceptsLegacyEffort) {
+          throw new WorkerError('所选推理档位已不适用于当前模型，请重新选择默认或可用档位。');
+        }
+      }
       return { ...display, label: modelInfo.name, routeId };
     },
   };

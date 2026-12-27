@@ -39,8 +39,9 @@ safelyNotify(observe, 42);
 removeExcludedTools(body, new Set([0]));
 // @ts-expect-error The transport accepts the resolved URL.
 void fetchModel(options.baseUrl, { method: 'POST' });
-// @ts-expect-error The gateway does not support the Responses protocol.
 void startWorkerGateway({ ...options, protocol: 'openai-responses' });
+// @ts-expect-error Unknown protocols must never fall back to Chat.
+void startWorkerGateway({ ...options, protocol: 'unrecognized' });
 // @ts-expect-error The token limit must be numeric.
 void startWorkerGateway({ ...options, maxTokens: '100' });
 // @ts-expect-error A request scope is aborted by the gateway, not by its callers.

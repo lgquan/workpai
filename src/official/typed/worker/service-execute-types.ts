@@ -8,6 +8,7 @@ import type { createLocalServices } from './claude-services.js';
 import type { ClaudeWorkerEvent, ClaudeWorkerOptions } from './claude-worker.js';
 import type { ExecutionRuntime, RetryCandidate } from './execution-status.js';
 import type { startWorkerGateway, WorkerGatewayOptions } from './gateway.js';
+import type { StoredResponsesReplay } from './gateway-responses-replay.js';
 import type { GatewayRequestSample } from './gateway-activity.js';
 import type { bindHandoff } from './handoff.js';
 import type { ResolvedWorkerModel } from './models.js';
@@ -18,7 +19,7 @@ import type { InteractionRuntime, InteractionState, InteractionTask, Interaction
 import type { ServiceSkills, ServiceSkillState } from './service-skills.js';
 import type { SourceRequest, Task } from './service-task.js';
 import type { ProviderUsage, WorkerUsage } from './usage.js';
-import type { completedReplies, TranscriptRow, WorkerHistoryOptions, WorkerHistoryRecord,
+import type { AutoCompaction, completedReplies, TranscriptRow, WorkerHistoryOptions, WorkerHistoryRecord,
   WorkerHistoryRow, WorkerMessageRow, WorkerTurnMetric } from './worker-history.js';
 import type { WorkerProgressTask } from './worker-progress.js';
 import type { latestSessionContext, sessionFields } from './worker-session.js';
@@ -44,6 +45,7 @@ export interface ExecutionTask extends Omit<AdmissionTask, 'projectPlanning' | '
     | 'analysisOnly' | 'delegatedAccess' | 'attemptConversationId'> {
   chatInputs?: Input[];
   recovery?: Recovery;
+  responsesReplay?: StoredResponsesReplay;
   contextUsage?: ReturnType<typeof latestSessionContext>;
   projectReview?: boolean;
   continuationTaskId?: string;
@@ -107,6 +109,8 @@ export interface TaskRuntime extends Omit<InteractionRuntime, 'health'>, Omit<Ex
   reviewedPlan?: Input['reviewedPlan'];
   planModeId?: string;
   manualCompact?: true;
+  compactingSince?: string;
+  autoCompactions?: AutoCompaction[];
   imageAttachments?: readonly ImageAttachmentRef[];
   fileAttachments?: readonly FileAttachmentRef[];
   entries: NonNullable<WorkerHistoryOptions['runtime']>['entries'];
@@ -137,7 +141,7 @@ interface OutputBindings {
     onGatewayReasoning: NonNullable<WorkerGatewayOptions['onReasoning']>;
     onReasoningEnd: NonNullable<WorkerGatewayOptions['onReasoningEnd']>;
     onActivity(row: Activity): void;
-    onMessage(event: StreamMessage): void;
+    onMessage(event: StreamMessage | Extract<RunEvent, { type: 'chat-interrupted' }>): void;
     restoreReplay(records: ExecutionTask[], model: ExecutionTask['model'], sessionId: string): void;
     resetReplay(): void;
     persistReasoning(sessionId?: string): Promise<void>;
@@ -158,7 +162,7 @@ interface OutputBindings {
 type Tool<K extends keyof ClaudeWorkerOptions> = NonNullable<ClaudeWorkerOptions[K]>;
 export type SkillResult = Awaited<ReturnType<ServiceSkills['manageSkills']>>;
 type ProjectScope = { conversationId: string; workerId: string; cwd: string };
-interface SkillBindings extends Pick<ServiceSkills, 'skillEnabled' | 'findWorkerSkills' | 'listSkills' | 'skillDetails' | 'manageSkills' | 'resolveExternalSkill'> {
+interface SkillBindings extends Pick<ServiceSkills, 'skillEnabled' | 'availableWorkerSkills' | 'listSkills' | 'skillDetails' | 'manageSkills' | 'resolveExternalSkill'> {
   listProjectSkills?(scope: ProjectScope, cwd: string, signal: AbortSignal): Promise<readonly SkillSummary[]>;
   readProjectSkill?(scope: ProjectScope, cwd: string, name: string, signal: AbortSignal,
     options?: { model: true }): Promise<SkillDefinition | undefined>;

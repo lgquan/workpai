@@ -26,6 +26,8 @@ test('offline help finds versioned product topics without a private workspace', 
     ['where is the API key configured?', 'models', '密钥'],
     ['更新版本', 'updates', '设置 → 关于'],
     ['怎么查看上下文占用？', 'usage', '/compact'],
+    ['会话面板怎么看 Git 分支和增删行数？', 'conversations', '未提交'],
+    ['全部更改包含未推送的提交吗？', 'conversations', '已提交但未推送'],
     ['如何让它独立审查交付物？', 'assistants', '独立审查'],
     ['how to disable installed skills', 'skills', '停用'],
   ]) {

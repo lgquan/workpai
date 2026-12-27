@@ -33,6 +33,41 @@ async function fixture(t) {
   return { root, configDir, cwd, file, at, entry, read, write };
 }
 
+test('auto compaction survives a cached append and reopening without leaking summary reasoning into chat', async t => {
+  const { entry, at, configDir, cwd, write, file } = await fixture(t);
+  const task = { id: 'row-1', origin: 'direct', sessionId, prompt: 'question', createdAt: at(1),
+    chatInputs: [{ id: 'row-1', text: 'question', state: 'queued', at: at(1) }],
+    gatewayReasoning: [{ sessionId, rows: [
+      { id: 'assistant:before', at: at(2), reasoning: 'normal' },
+      { id: 'assistant:summary', at: at(4), reasoning: 'internal' },
+      { id: 'assistant:known', at: at(4), reasoning: 'real request' },
+    ] }], turnMetrics: [{ inputIds: ['row-1'], requests: [{ assistantId: 'known', finishedAt: at(4) }] }] };
+  const cache = new Map();
+  const runtime = { sessionId, entries: new Map(), compactingSince: at(3) };
+  const history = (options = {}) => readWorkerEntries([task], { configDir, workspace: cwd, readTranscript: readClaudeTranscript, ...options });
+  const boundary = { subtype: 'compact_boundary', compactMetadata: { trigger: 'auto', durationMs: 2000 } };
+  await write(entry(1, 'user', 'question'), entry(2, 'system', '', { ...boundary, isSidechain: true }),
+    entry(2, 'system', '', { ...boundary, cwd: dirname(file) }),
+    entry(2, 'system', '', { ...boundary, sessionId: otherSessionId }),
+    entry(2, 'system', '', { ...boundary, parentToolUseId: 'child' }), '');
+  const project = () => history({ runtime, transcriptCache: cache });
+  const compacts = rows => rows.filter(row => row.type === 'compaction').map(row => [row.at, row.finishedAt]);
+  assert.deepEqual(compacts(await project()), [[at(3), undefined]]);
+  const saved = entry(5, 'system', '', boundary);
+  await appendFile(file, [saved, saved, entry(6, 'user', 'internal summary', { isCompactSummary: true }),
+    entry(7, 'assistant', 'answer')].map(row => JSON.stringify(row) + '\n').join(''));
+  assert.deepEqual(compacts(await project()), [[at(3), at(5)]]);
+  runtime.compactingSince = undefined;
+  runtime.autoCompactions = [{ id: saved.uuid, at: at(3), finishedAt: at(5) }];
+  const reopened = await history();
+  assert.deepEqual(await project(), reopened);
+  assert.deepEqual(compacts(reopened), [[at(3), at(5)]]);
+  assert.deepEqual(reopened.filter(row => row.reasoning).map(row => row.reasoning), ['normal', 'real request']);
+  for (const view of ['memory', 'source', 'branch']) {
+    assert.deepEqual((await history({ view, runtime })).map(row => row.text), ['question', 'answer']);
+  }
+});
+
 test('original reply reading keeps whitespace and omits private and unrelated blocks', async t => {
   const { entry, read, write } = await fixture(t);
   const text = '  title\r\n' + 'x'.repeat(31_000) + '  \r\n';

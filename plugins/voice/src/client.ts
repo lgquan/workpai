@@ -1,4 +1,5 @@
 import { parseSpeechTags, SpeechTagParser } from './call-text.js';
+import type { VoiceTtsFailureCode } from './voice-types.js';
 
 window.__ModuleLoader__.load({
   id: 'voice',
@@ -905,7 +906,8 @@ window.__ModuleLoader__.load({
           this.publish({ approvals: this.snapshot.approvals.filter((item) => item.id !== event.approvalId) });
         }
         else if (event.type === 'error') {
-          this.publish({ error: String(event.message || uiText('语音服务发生错误', 'Voice service error')) }, event.recoverable === true);
+          const error = event.ttsCode ? ttsFailureMessage(event.ttsCode) : String(event.message || uiText('语音服务发生错误', 'Voice service error'));
+          this.publish({ error }, event.recoverable === true);
         }
       }
       queueAudio(bytes: ArrayBuffer) {
@@ -1399,6 +1401,20 @@ window.__ModuleLoader__.load({
       catch { window.alert(message); }
     }
 
+    function ttsFailureMessage(code: VoiceTtsFailureCode) {
+      switch (code) {
+        case 'FREE_TIER_ONLY':
+          return uiText('百炼语音合成的免费额度已用完。请在百炼控制台查看「免费额度用完即停」设置。',
+            'The free quota for speech synthesis has run out. Check the free-tier-only option in your Bailian billing settings.');
+        case 'NO_AUDIO':
+          return uiText('百炼语音合成未返回音频，请重试。', 'Bailian returned no audio. Please try again.');
+        case 'NOT_CONFIGURED':
+          return uiText('请先在「设置 → 语音」中配置百炼地址和 API Key。', 'Set the Bailian endpoint and API key in Settings → Voice.');
+        default:
+          return uiText('语音朗读暂不可用，请稍后重试。', 'Read-aloud is temporarily unavailable. Please try again later.');
+      }
+    }
+
     function notifyOpenFailure(ctx: ClientContext, sessionId: string, error: unknown) {
       const message = uiText('无法打开屏幕语音通话：{0}', 'Could not open voice call: {0}', String((error as { message?: unknown })?.message || error));
       showVoiceLaunchPopup(ctx, sessionId, message);
@@ -1427,7 +1443,7 @@ window.__ModuleLoader__.load({
       publishPlayback();
     }
 
-    async function playMessage(sessionId: string, messageId: string): Promise<void> {
+    async function playMessage(ctx: ClientContext, sessionId: string, messageId: string): Promise<void> {
       const alreadyPlaying = manual?.sessionId === sessionId && manual.messageId === messageId;
       stopManual();
       if (alreadyPlaying || callOpen || !desktop?.readMessage) return;
@@ -1437,6 +1453,7 @@ window.__ModuleLoader__.load({
 
       const { signal } = lifetime;
       let player: PcmPlayer | undefined;
+      let failure: VoiceTtsFailureCode | undefined;
       let playbackEnded!: () => void;
       const finished = new Promise<void>(resolve => { playbackEnded = resolve; });
       const stop = () => { player?.stop(); playbackEnded(); };
@@ -1444,6 +1461,7 @@ window.__ModuleLoader__.load({
       try {
         for await (const frame of desktop.readMessage(sessionId, messageId, signal)) {
           if (signal.aborted) break;
+          if (frame.type === 'error') { failure = frame.code; break; }
           if (frame.type === 'ready') {
             player = new PcmPlayer({ outputSampleRate: 24_000, playbackRate: frame.rate }, playbackEnded, audible => {
               if (manual?.lifetime !== lifetime || manual.audible === audible) return;
@@ -1456,12 +1474,16 @@ window.__ModuleLoader__.load({
           }
         }
         if (player && !signal.aborted) { player.finish(); await finished; }
-      } catch { /* Missing voice settings or synthesis failures leave the message available to read. */ }
-      finally {
+      } catch {
+        failure ??= 'UNAVAILABLE';
+      } finally {
         signal.removeEventListener('abort', stop);
         stop();
         void player?.context.close().catch(() => {});
-        if (manual?.lifetime === lifetime) stopManual();
+        if (manual?.lifetime === lifetime) {
+          stopManual();
+          if (failure) showVoiceLaunchPopup(ctx, sessionId, ttsFailureMessage(failure));
+        }
       }
     }
 
@@ -1492,7 +1514,7 @@ window.__ModuleLoader__.load({
       return sourceId && text.trim() ? React.createElement('div', { className: 'dsc-live-reply-actions',
         'data-reveal-on-hover': revealOnHover || undefined },
         React.createElement(LiveReplyCopy, { text }),
-        React.createElement(MessageReadAloud, { sessionId, messageId: sourceId, live: true })) : null;
+        React.createElement(MessageReadAloud, { sessionId, messageId: sourceId })) : null;
     }
 
     function LiveReplyCopy({ text }: { text: string }) {
@@ -1503,14 +1525,14 @@ window.__ModuleLoader__.load({
           React.createElement(copied ? IconCheckOutlineRegular : IconCopyOutlineRegular)));
     }
 
-    function MessageReadAloud({ sessionId, messageId, live = false }: { sessionId: string; messageId: string; live?: boolean }) {
+    function MessageReadAloud({ sessionId, messageId, onRead }: { sessionId: string; messageId: string; onRead?: () => void }) {
       useUiLocale();
       const auto = () => automatic?.sessionId === sessionId && matchesAssistant(messageId, automatic.messageId) ? automatic : undefined;
       const state = React.useSyncExternalStore(subscribePlayback, () => callOpen ? 'call'
         : manual?.sessionId === sessionId && manual.messageId === messageId ? manual.audible ? 'playing' : 'pending'
           : auto()?.started ? 'playing' : auto() ? 'pending' : 'idle');
       const active = state === 'playing' || state === 'pending';
-      if (live && !active) return null;
+      if (!onRead && !active) return null;
       const label = active ? uiText('停止朗读', 'Stop reading') : uiText('朗读', 'Read aloud');
       return React.createElement(Tooltip, { label: state === 'call' ? uiText('通话结束后可朗读', 'Available after the call') : label, side: 'bottom' },
         React.createElement('button', { type: 'button', className: 'dsc-reply-action dsc-read-message', 'aria-label': label,
@@ -1518,7 +1540,7 @@ window.__ModuleLoader__.load({
           onClick: () => {
             const current = auto();
             if (current) current.stop();
-            else if (!live) void playMessage(sessionId, messageId);
+            else onRead?.();
           } },
         state === 'playing' ? React.createElement('span', { className: 'dsc-read-wave', 'aria-hidden': true },
           React.createElement('span'), React.createElement('span'), React.createElement('span'), React.createElement('span')) : icons.speaker()));
@@ -2152,7 +2174,9 @@ window.__ModuleLoader__.load({
         if (desktop?.readMessage) {
           disposers.push(ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register({
             name: 'conversation.chat.assistant-actions', id: 'screen-voice.read-message', order: 10,
-          }, ({ sessionId, messageId }) => supportsReadAloud(sessionId) ? React.createElement(MessageReadAloud, { sessionId, messageId }) : null)));
+          }, ({ sessionId, messageId }) => supportsReadAloud(sessionId) ? React.createElement(MessageReadAloud, {
+            sessionId, messageId, onRead: () => void playMessage(ctx, sessionId, messageId),
+          }) : null)));
           const unsubscribe = desktop.onCallChanged?.(sessionId => {
             callOpen = sessionId !== null;
             if (callOpen) stopManual();

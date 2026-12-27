@@ -99,7 +99,7 @@ class VoiceRuntime extends Service {
 				begin: id => call.attached && call.speakerEnabled ? call.provider.beginReadAloud?.(id) : undefined,
 				cancel: () => call.provider.cancelReadAloud?.(),
 			};
-		}, undefined, undefined, () => ctx.logger.warn('Automatic reply synthesis unavailable.'));
+		}, undefined, undefined, error => ctx.logger.warn(error));
 		ctx.effect(() => async () => {
 			this.readAloud.close();
 			const settled = await Promise.allSettled([...this.sessions.keys()].map((id) => this.close(id)));

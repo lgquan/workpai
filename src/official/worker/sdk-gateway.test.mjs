@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { runClaudeWorker } from './claude.mjs';
+import { startWorkerGateway } from './gateway.mjs';
 import { createWorkerService } from './service.mjs';
 import { inspectWorkerState } from './worker-state-fixture.mjs';
 
@@ -116,4 +119,63 @@ test('the Claude SDK replays Xiaomi tool reasoning before and after restart', { 
 
   await dispatch('Continue with thinking off.', 'legacy-off', { ...route, reasoningEffort: 'off' });
   assert.deepEqual(requests[4].thinking, { type: 'disabled' });
+});
+
+test('project Worker sends one complete skill catalog and the same management actions on all routes', { timeout: 30_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-catalog-sdk-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const cwd = join(root, 'work');
+  await mkdir(cwd);
+  const model = 'claude-sonnet-4-6';
+  const catalog = Array.from({ length: 101 }, (_, index) => {
+    const id = 'report-' + String(index).padStart(3, '0');
+    return { id, name: id, source: 'personal', description: 'Summarize ' + id };
+  });
+  catalog[50].description = '核对'.repeat(600) + ' "</skill_catalog>" tail-marker';
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const { hostname, pathname } = new URL(url);
+    assert.equal(hostname, 'catalog.test');
+    requests.push(JSON.parse(init.body));
+    if (pathname.endsWith('/responses')) {
+      return Response.json({ id: 'resp_fixture', status: 'completed', output: [
+        { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'OK', annotations: [] }] },
+      ] });
+    }
+    const frames = pathname.endsWith('/chat/completions') ? [
+      { choices: [{ index: 0, delta: { content: 'OK' }, finish_reason: 'stop' }] },
+    ] : [
+      { type: 'message_start', message: { id: 'msg_fixture', type: 'message', role: 'assistant', model, content: [],
+        stop_reason: null, usage: { input_tokens: 20, output_tokens: 0 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'OK' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
+      { type: 'message_stop' },
+    ];
+    const stream = frames.map(frame => (frame.type ? 'event: ' + frame.type + '\n' : '') + 'data: ' + JSON.stringify(frame) + '\n\n').join('');
+    return new Response(stream + (frames[0].choices ? 'data: [DONE]\n\n' : ''), { headers: { 'content-type': 'text/event-stream' } });
+  });
+  for (const protocol of ['anthropic-messages', 'openai-completions', 'openai-responses']) {
+    const gateway = await startWorkerGateway({ baseUrl: 'https://catalog.test/v1', model, apiKey: 'fixture', protocol, signal: t.signal });
+    t.after(gateway.close);
+    const answer = await runClaudeWorker({ ...gateway, model, cwd, configDir: join(root, protocol), signal: t.signal,
+      gatewayMode: protocol !== 'anthropic-messages', projectWorker: true, prompt: 'Say OK.', promptId: randomUUID(),
+      projectSkills: { catalog, enabled: () => true, mount: () => assert.fail('unexpected mount') },
+      skillManager: () => assert.fail('unexpected skill lookup') });
+    assert.equal(answer.text, 'OK');
+    assert.equal(requests.length, 1, protocol);
+    const request = requests.pop();
+    const system = protocol === 'openai-responses' ? request.instructions : protocol === 'openai-completions'
+      ? request.messages.find(message => message.role === 'system')?.content : request.system.map(block => block.text).join('\n');
+    assert.equal(JSON.stringify(request).match(/tail-marker/gu)?.length, 1, protocol);
+    assert.equal(system.match(/<\/skill_catalog>/gu)?.length, 1, protocol);
+    const data = system.match(/<skill_catalog>\n(.+)\n<\/skill_catalog>/su);
+    assert.ok(data, protocol);
+    assert.deepEqual(data[1].split('\n').map(line => JSON.parse(line)), catalog, protocol);
+    const skill = request.tools.map(tool => tool.function ?? tool).find(tool => tool.name.endsWith('__manage_skills'));
+    const fields = (skill.input_schema ?? skill.parameters).properties;
+    assert.deepEqual([...fields.action.enum].sort(), ['create', 'disable', 'edit', 'enable', 'install', 'list', 'read', 'remove', 'use'], protocol);
+    assert.ok(fields.query && !fields.nextStep, protocol);
+  }
 });

@@ -50,8 +50,21 @@ async function clientFixture({ react = React, primitives = {}, globals = {}, ski
     chunks.push(path.slice(2));
     return load(path.slice(2));
   };
-  const plugin = await load('client.js');
+  const module = await load('client.js');
+  // The Cordis host owns the lifetime of injected services and their effects.
+  const effects = [];
+  const plugin = { ...module, async apply(ctx) {
+    const stop = await module.apply(ctx);
+    return () => {
+      stop();
+      for (const dispose of effects.splice(0).reverse()) dispose();
+    };
+  } };
   const context = {
+    inject(names, fn) { if (names.every(name => this[name])) fn(this); },
+    effect(setup) { effects.push(setup()); },
+    sidebarRightTabs: { register },
+    sessionPanelActivities: { register },
     slots: { inject: (_name, fn) => fn(), register: (meta, component) => register({ meta, component }),
       entriesOfSlot: () => [], subscribe: register },
     locale: { resolveText: text => text.zh, bind: () => () => '' },
@@ -59,7 +72,7 @@ async function clientFixture({ react = React, primitives = {}, globals = {}, ski
     workspaces: { list: createSnapshotStore([]) },
     layout: { panelInfo: createSnapshotStore({ activePanelId: null }) },
     sidebarRight: { mounted: createSnapshotStore('fixture'), openTabs: createSnapshotStore([]) },
-    uiConversation: { events: { register } },
+    uiConversation: { events: { register, entries: () => [], subscribe: register } },
     connection: { generation: createSnapshotStore(0), reconnect() { reconnections++; } },
   };
   return { plugin, context, window, chunks, registrations, load, restart() { onRestart?.(); }, count: () => reconnections };
@@ -322,6 +335,8 @@ async function nativeRenderer(source, copied) {
     if (name === '@deepseek-ai/dsh-client-ui-primitives/client') return {
       Tooltip: ({ children }) => children, IconCopyOutlineRegular: () => null, IconQueueOutlineRegular: () => null,
       IconEditOutlineRegular: () => null, IconTrashOutlineRegular: () => null, IconSendOutlineRegular: () => null,
+      TextShimmer: ({ children }) => children, IconBrowseOutlineRegular: () => null,
+      IconThinkOutlineRegular: () => null, IconChevronDownOutlineRegular: () => null,
       useClipboardCopy(text) { copied.push(text); return {}; },
     };
     return require(name);
@@ -402,6 +417,81 @@ test('reopening a Worker turn shows its recorded duration in the native process 
   assert.match(render(undefined), /用时1秒/u);
   assert.doesNotMatch(render(null), /用时/u);
   assert.doesNotMatch(render(timing, 0, 'interrupted'), /用时/u);
+});
+
+test('automatic compaction replaces Processing and folds with the completed turn between tool calls', async t => {
+  const { ChatFlow } = await nativeRenderer('@deepseek-ai/dsh-client-ui-chat/src/client/chat/ChatFlow.tsx');
+  const { compactionDefinition } = await nativeRenderer('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/compaction.ts');
+  const { ProcessState } = await nativeRenderer('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/process-groups.ts');
+  const original = compactionDefinition.buildViewNode;
+  const flow = { options: {}, component: ChatFlow };
+  const marker = { options: { key: 'compaction' }, component: () => 'native' };
+  const { plugin, context } = await clientFixture({ react: {
+    ...React, useSyncExternalStore: (subscribe, read) => React.useSyncExternalStore(subscribe, read, read),
+  } });
+  context.locale.getSnapshot = () => ({ active: 'zh' });
+  context.slots.entriesOfSlot = slot => ({
+    'conversation.chat.flow': [flow], 'conversation.chat.node': [marker],
+  })[slot] ?? [];
+  context.uiConversation.events.entries = () => [compactionDefinition];
+  const dispose = await plugin.apply(context);
+  t.after(() => { dispose(); assert.equal(compactionDefinition.buildViewNode, original); });
+  function render(ended, closed, { health = null, expanded = false } = {}) {
+    const turn = { turn: 1, start: { time: 100 }, status: closed ? 'closed' : 'open',
+      end: closed ? { data: { reason: { kind: 'completed' } } } : undefined };
+    const location = { kind: 'turn', turn };
+    const data = { turn: 1, compactionId: 'workpai-auto-compact:1' };
+    const start = { event: { type: 'compaction/start', seq: 2, data }, location };
+    const end = { event: { type: 'compaction/end', seq: 3, data }, location };
+    const options = { key: 'auto', id: data.compactionId, start, matches: ended ? [start, end] : [start] };
+    const node = compactionDefinition.buildViewNode(options);
+    assert.equal(compactionDefinition.buildViewNode({ ...options, id: 'other' }).groupTree, undefined);
+    const tool = (key, anchorSeq) => ({ key, kind: 'tool-call', anchorSeq, location,
+      data: { root: { kind: 'tool-result', callId: key, call: { name: 'read' }, subCalls: [] } } });
+    const nodes = new Map([['before', tool('before', 1)], [node.key, node]]);
+    if (ended) nodes.set('after', tool('after', 4));
+    if (closed) nodes.set('reply', { key: 'reply', kind: 'assistant-step', anchorSeq: 5, location,
+      data: { step: 3, blocks: [{ kind: 'text', text: 'reply' }] } });
+    const order = [...nodes.keys()];
+    const state = new ProcessState();
+    state.accept({
+      kind: 'replace', order, timeline: { turns: new Map([[1, turn]]) },
+      readTurn: () => order, readNode: key => nodes.get(key),
+      readPosition(key) {
+        const index = order.indexOf(key);
+        return { turn: 1, previous: order[index - 1], next: order[index + 1] };
+      },
+    });
+    const { entries, groups } = state.output();
+    const sessionId = 'workpai-claude-test';
+    const process = { turn: 1, turnClosed: closed, turnStarted: true,
+      spec: { turn: 1, processStartSeq: 1, answerAnchorSeq: 5, answerStep: 3 } };
+    return renderToStaticMarkup(React.createElement(flow.component, {
+      sessionId, entries, pendingInputs: [], t: key => key,
+      useSession: select => select({ running: !closed }), useConnectionState: select => select('connected'),
+      useChat: select => select({ nodes, navigation: { items: () => [{ anchorKey: node.key }] } }),
+      useChatNode: (key, select = value => value) => select(nodes.get(key)),
+      useChatNodeBottom: () => false, useChatNodeProcess: () => process,
+      useChatGroup: (key, select) => select(groups.snapshots.find(group => group.key === key)),
+      useGroupAction: () => ({ current: null }), useGroupHeaderAction: () => {},
+      useStore: select => select({ turnProcesses: expanded ? [{ turn: 1, answerStep: 3 }] : [] }),
+      usePresentation: select => select({ foldCompletedTurns: true, stepGrouping: 'collapsed' }),
+      useProjection: key => key === 'workPaiRunHealth' ? health : null,
+      renderSlot: (_name, props) => props.node.kind === 'compaction'
+        ? React.createElement(marker.component, { ...props, sessionId }) : props.node.key,
+    }));
+  }
+  const running = render(false, false);
+  assert.match(running, /正在压缩上下文/u);
+  assert.doesNotMatch(running, /data-turn-process-hidden|Processing/u);
+  assert.match(render(false, false, { health: 'compacting' }), /压缩长时间没有新进展/u);
+  assert.match(render(true, false), /上下文已自动压缩.*>after<.*Processing/u);
+  const closed = render(true, true);
+  assert.match(closed, /data-chat-flow-kind="compaction"[^>]*data-turn-process-hidden="true"/u);
+  assert.doesNotMatch(closed, /data-chat-flow-kind="assistant-step"[^>]*data-turn-process-hidden|Processing/u);
+  const expanded = render(true, true, { expanded: true });
+  assert.match(expanded, />before<.*上下文已自动压缩.*>after<.*>reply</u);
+  assert.doesNotMatch(expanded, /data-turn-process-hidden|Processing/u);
 });
 
 test('external skill names are visible and copyable on the first local and inbox echoes before history arrives', async t => {
@@ -528,31 +618,45 @@ test('Entering Installed discovers changes to external skills automatically and 
   assert.doesNotMatch(await click('已安装'), /启用 draw/u);
 });
 
-test('all eight system skills show as auto-loaded in both languages with read-only instructions', async t => {
+test('System shows loaded WorkPai skills and available SDK skills with read-only details in both languages', async t => {
   const ids = ['skill-creator', 'skill-installer', 'office', 'diagnose-windows-sandbox-acl',
     'computer-use', 'workpai-help', 'task-settings', 'independent-review'];
-  const systemSkills = ids.map(id => ({
+  const sdk = ['run', 'dataviz', 'code-review', 'simplify'];
+  const systemSkills = [...ids, ...sdk].map(id => ({
     id, name: '旧名称', description: id + ' 说明', markdown: id + ' instructions',
+    ...(sdk.includes(id) && { source: 'claude-sdk' }),
     // Older catalogs marked two skills as optional.
     onDemand: id === 'task-settings' || id === 'independent-review',
   }));
-  const { render, open, tabs, locale } = await skillMarketFixture(t, { systemSkills });
+  const skills = [{ id: 'code-review', name: 'Personal reviewer', enabled: true, installed: true }];
+  const { render, open, tabs, locale, click } = await skillMarketFixture(t, { systemSkills, skills });
   tabs.setSearch('no-match');
   tabs.selectTab('system');
   const system = render();
-  assert.match(system, /市场.*已安装.*系统<span class="workpai-connector-count">8</u);
-  assert.deepEqual([...system.matchAll(/<strong[^>]*>([^<]+)<\/strong>/gu)].map(match => match[1]), ids);
+  assert.match(system, /市场.*已安装<span class="workpai-connector-count">1<.*系统<span class="workpai-connector-count">12</u);
+  assert.deepEqual([...system.matchAll(/<strong[^>]*>([^<]+)<\/strong>/gu)].map(match => match[1]), [...ids, ...sdk]);
   assert.equal(system.match(/data-available="true">默认加载</gu)?.length, 8);
+  assert.equal(system.match(/data-available="true">默认可用</gu)?.length, 4);
+  assert.match(system, /无需安装/u);
   assert.doesNotMatch(system, /按需加载|旧名称|workpai-connector-subtitle|type="search"|workpai-connector-categories|workpai-connector-card-action/u);
   open.get('independent-review')();
   const details = render();
-  assert.match(details, /技能说明.*independent-review instructions/u);
+  assert.match(details, /independent-review <span>WorkPai<\/span>.*技能说明.*independent-review instructions/u);
   assert.doesNotMatch(details, /workpai-skill-dialog-footer|workpai-connector-switch/u);
+  await click('关闭详情');
+  open.get('code-review')();
+  const sdkDetails = render();
+  assert.match(sdkDetails, /code-review <span>Claude Agent SDK<\/span>.*技能说明.*code-review instructions/u);
+  assert.doesNotMatch(sdkDetails, /Personal reviewer|workpai-skill-dialog-footer|role="switch"/u);
   locale.resolveText = text => text.en;
   const english = render();
   assert.equal(english.match(/data-available="true">Auto-loaded</gu)?.length, 8);
-  assert.match(english, /Skill instructions.*independent-review instructions/u);
-  assert.doesNotMatch(english, /on demand/iu);
+  assert.equal(english.match(/data-available="true">Available</gu)?.length, 4);
+  assert.match(english, /Claude Agent SDK.*Skill instructions/u);
+  assert.doesNotMatch(english, /旧名称|说明|默认加载|默认可用/u);
+  await click('Close details');
+  open.get('independent-review')();
+  assert.match(render(), /Skill instructions.*independent-review instructions/u);
 });
 
 test('connectors omit the system tab and the skill catalog shares card dimensions across tabs', async () => {
@@ -682,6 +786,9 @@ test('built UI requests the model catalog, loads the registered chunks in order 
   assert.deepEqual(chunks, ['session-controls', 'catalog', 'composer-menu', 'connectors', 'memory', 'project-tasks',
     'wechat', 'about', 'diagnostics'].map(name => 'client.' + name + '.js'));
   assert.ok([...registrations].some(({ entry }) => entry.meta?.id === 'workpai-robots'));
+  for (const id of ['workpai-changes', 'workpai.workspace-changes', 'workpai-subagents', 'workpai-background']) {
+    assert.ok([...registrations].some(({ entry }) => (entry.meta?.id ?? entry.id) === id), id);
+  }
   fixture.restart();
   assert.equal(fixture.count(), 1);
   context.connection.generation.set(1);

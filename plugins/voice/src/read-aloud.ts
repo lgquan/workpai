@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { MarkdownFenceFilter } from './call-text.js';
 import { readCallSettings, type CallSettings } from './settings.js';
-import { startVoiceTts } from './voice-tts.js';
-import type { ReadAloudOutput } from './voice-types.js';
+import { startVoiceTts, VoiceTtsError, voiceTtsFailure } from './voice-tts.js';
+import type { ReadAloudOutput, VoiceTtsFailureCode } from './voice-types.js';
 
 export type ProjectReadAloudEvent = { requestId: string } & (
   { type: 'start'; planning?: true }
@@ -14,6 +14,7 @@ export type ReadAloudFrame = ({ type: 'ready'; rate: number } & ({
   playbackId: string; messageId: string; location?: { turn: number; step: number }; textFinished?: true; planning?: true;
 }
   | { playbackId?: never; messageId?: never })) | { type: 'audio'; audio: string }
+  | { type: 'error'; code: VoiceTtsFailureCode }
   | { type: 'flush' | 'stop' } | { type: 'bind'; id: string; messageId: string }
   | { type: 'text-finished'; playbackId: string };
 
@@ -103,7 +104,7 @@ export class ProjectReadAloud {
     private activeCall: (sessionId: string) => CallTarget,
     private loadSettings = readCallSettings,
     private synthesize = startVoiceTts,
-    private reportFailure = () => {},
+    private reportFailure: (error: VoiceTtsError) => void = () => {},
   ) {}
 
   open(conversationId: string, sessionId: string, signal: AbortSignal): ReadableStream<ReadAloudFrame> {
@@ -140,9 +141,11 @@ export class ProjectReadAloud {
           this.stopStandalone();
           this.manual = lifetime;
           const settings = await this.loadSettings();
-          if (!settings.websocketUrl || playbackSignal.aborted) return;
+          if (playbackSignal.aborted) return;
+          if (!settings.websocketUrl) throw new VoiceTtsError('NOT_CONFIGURED');
           const apiKey = (await this.loadKey()).trim();
-          if (!apiKey || playbackSignal.aborted) return;
+          if (playbackSignal.aborted) return;
+          if (!apiKey) throw new VoiceTtsError('NOT_CONFIGURED');
           controller.enqueue({ type: 'ready', rate: settings.rateMultiplier });
           const synthesis = this.synthesize({ websocketUrl: settings.websocketUrl, voice: settings.ttsVoice, apiKey,
             signal: playbackSignal, onAudio: pcm => {
@@ -153,8 +156,12 @@ export class ProjectReadAloud {
           synthesis.appendText(text);
           synthesis.finish();
           await synthesis.done;
-        } catch {
-          if (!playbackSignal.aborted) this.reportFailure();
+        } catch (error) {
+          if (!playbackSignal.aborted) {
+            const failure = voiceTtsFailure(error);
+            this.reportFailure(failure);
+            controller.enqueue({ type: 'error', code: failure.code });
+          }
         } finally {
           if (this.manual === lifetime) this.manual = undefined;
           if (!cancelled) controller.close();
@@ -208,7 +215,7 @@ class ReadAloudSubscription {
     private loadSettings: () => Promise<CallSettings>,
     private loadKey: () => Promise<string>,
     private synthesize: typeof startVoiceTts,
-    private reportFailure: () => void,
+    private reportFailure: (error: VoiceTtsError) => void,
   ) {}
 
   private send(frame: ReadAloudFrame): void {
@@ -285,8 +292,8 @@ class ReadAloudSubscription {
     };
     const run = async () => {
       try { await open(); }
-      catch {
-        if (!signal.aborted) this.reportFailure();
+      catch (error) {
+        if (!signal.aborted) this.reportFailure(voiceTtsFailure(error));
       }
       finally {
         if (this.playing?.lifetime === lifetime) {

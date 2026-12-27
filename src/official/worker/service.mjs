@@ -318,7 +318,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
   }
 
   const {
-    skillEnabled, skillCatalog, findWorkerSkills, marketSkills, listSkills, skillDetails, manageSkills,
+    skillEnabled, skillCatalog, availableWorkerSkills, findWorkerSkills, marketSkills, listSkills, skillDetails, manageSkills,
     marketSkillDetails, repairMarketSkill, removeMarketSkill, setMarketSkill,
     externalSources, restoreExternalSkill, resolveExternalSkill, desktopSkillFile,
   } = createServiceSkills({ configDir, externalSkillDirectory, getState: () => state, requireOpen, usableWorkspace, transaction, listClaudeWorkerSkills });
@@ -354,7 +354,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     running, waitingForAction, publicTask, liveFileApprovals, liveQuestions, liveInteractions,
     requireOpen, requireUnarchived, transaction, stopRevokedAccess, workerOnly, knowledge, permanentWorkers,
     workerOverride, sessionWorker, workerInScope, workerAccess, projectWorker, projectWorkerWorkspace, projectAccess,
-    registeredWorkspace, usableWorkspace, workspaces, validateWorkspace, workspaceRegistry, workerRecords,
+    registeredWorkspace, usableWorkspace, workspaces, validateWorkspace, workspaceRegistry, workerRecords, isStandalone,
     configDir, readTranscript, deleteHistory, worktrees, localServices, store, activityTimes,
     models, skillFile, skillEnabled, skillAuthorId, knowledgeAdministratorId, builtinWorkerIds, normalizeCapability,
     listClaudeWorkerSkills, skillCatalog, measuredWorkerPerformance, measuredWorkerToolTime, getTask, getDelegatedTask,
@@ -370,7 +370,7 @@ export async function createWorkerService({ dataRoot, credentials, workspaceRegi
     localServices, workspaceTools, beginFileChanges, officeKit, presentFiles, officePython, openConnectors,
     openProjectLedger, lookupMemory, profilePrompt, projectKnowledgeGuidance, knowledge, knowledgeAdministratorId,
     projectKnowledgeIds, prepareKnowledgeOperation, managePersonalKnowledge, readPersonalKnowledge,
-    skillEnabled, findWorkerSkills, resolveExternalSkill,
+    skillEnabled, availableWorkerSkills, resolveExternalSkill,
     listSkills, skillDetails, manageSkills, listProjectSkills, readProjectSkill, slashSkillNames,
     windowsDiagnosisApproval, prepareWindowsDiagnosis, runWindowsDiagnosis,
     initializeProjectInstructions, prepareProjectInstructions, temporaryWorkerPrompt, analysisScope,

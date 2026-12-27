@@ -1,5 +1,9 @@
 import { createRuntime, type UiContext } from './runtime.js';
 import { createViews } from './views.js';
+import { createChangesStore } from './session-panel-store.js';
+import { registerChangesSection } from './session-panel.js';
+import { registerChangesTab } from './workspace-changes-tab.js';
+import { registerPanelActivities } from './session-panel-activities.js';
 
 function registerConversationNavigation(ctx: UiContext) {
   const onOpen = window.officialDesktop?.onOpenConversation;
@@ -61,7 +65,8 @@ window.__ModuleLoader__.load({
   id: 'ui',
   factory: require => {
     const runtime = createRuntime(require, window);
-    const views = createViews(require, window, runtime);
+    const changes = createChangesStore(window.document, window, (url, options) => window.fetch(url, options));
+    const views = createViews(require, window, runtime, changes);
     return {
       inject: ['slots', 'uiConversation', 'conversation', 'uiWorkspace', 'workspaces', 'sessions', 'sidebarRight', 'layout',
         'commandUi', 'inputTriggers', 'locale', 'remote', 'remote.models', 'connection'],
@@ -70,6 +75,11 @@ window.__ModuleLoader__.load({
         if (new URLSearchParams(location.hash.slice(1)).has('screenVoiceNative')) return;
         globalThis.workPaiModelProviderOrder?.setLocaleResolver?.(copy => ctx.locale.resolveText(copy));
         const disposeViews = views.mount(ctx, await runtime.loadChunks());
+        ctx.inject(['sidebarRightTabs'], (scope: UiContext) => {
+          const openChanges = registerChangesTab(scope, runtime, require, changes);
+          registerChangesSection(scope, runtime, require, views.DirectProjectContext, changes, openChanges);
+        });
+        registerPanelActivities(ctx, runtime, require);
         const stopNavigation = registerConversationNavigation(ctx);
         const stopReconnect = window.officialDesktop?.onHostRestarted?.(() => {
           if (!ctx.connection.generation.getSnapshot()) ctx.connection.reconnect();

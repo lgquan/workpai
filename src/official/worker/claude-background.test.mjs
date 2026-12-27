@@ -63,6 +63,38 @@ test('replaced runs cannot end or charge a new turn, even when the delayed resul
   assert.equal(settled.usage.complete, true);
 });
 
+test('a folded notification covers only its own run and waits for other background work', async () => {
+  const work = createClaudeBackground(() => {});
+  await work.observe(started(second));
+  await work.observe(started(child));
+  await work.observe(notified(second));
+  await work.observe({ type: 'user', isReplay: true, parent_tool_use_id: null,
+    origin: { kind: 'task-notification', producer: 'session-task', runId: second.run_id } });
+  assert.equal(work.result(parent), undefined);
+  await work.observe(notified(child));
+  const final = work.result(reply(child.run_id, 'Both checks finished.'));
+  assert.equal(final.message.result, 'Both checks finished.');
+  assert.deepEqual(final.message.user_message_uuids, ['human']);
+  assert.ok(work.result(reply(second.run_id)).ignored);
+});
+
+test('unrelated, premature and child replays cannot turn a progress reply into a final answer', async () => {
+  const work = createClaudeBackground(() => {});
+  const origin = { kind: 'task-notification', producer: 'session-task', runId: second.run_id };
+  const replay = { type: 'user', isReplay: true, parent_tool_use_id: null, origin };
+  await work.observe(started(second));
+  await work.observe(replay);
+  await work.observe(notified(second));
+  await work.observe({ ...replay, origin: { ...origin, runId: 'old-run' } });
+  await work.observe({ ...replay, origin: { ...origin, producer: 'external' } });
+  await work.observe({ ...replay, origin: { ...origin, subkind: 'scheduled-trigger' } });
+  await work.observe({ ...replay, origin: { kind: 'human' } });
+  await work.observe({ ...replay, parent_tool_use_id: 'agent' });
+  await work.observe({ ...replay, isReplay: false });
+  assert.equal(work.result(parent), undefined);
+  assert.equal(work.result(reply(second.run_id)).message.result, 'Done');
+});
+
 test('a missing parent cannot stand in for the actual background reply', async () => {
   const work = createClaudeBackground(() => {});
   await work.observe(started({ ...child, parent_task_id: 'no-longer-tracked' }));

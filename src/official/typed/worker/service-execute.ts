@@ -4,15 +4,17 @@ import type { SkillDefinition, SkillSummary } from '@deepseek-ai/dsh-skill';
 import { limitWorkerAccess } from './access.js';
 import { taskFileAccess } from './attachments.js';
 import { createChatInput } from './chat-input.js';
+import { ClaudeContextWindowError } from './claude-failures.js';
 import { helpTool } from './claude-help.js';
 import type { WorkerImage } from './claude-inputs.js';
-import { diagnoseAclTool, loadOfficeSkillTool, readSkillResourceTool } from './claude-skill-tools.js';
+import { diagnoseAclTool, loadOfficeSkillTool, readSkillResourceTool, skillToolActions } from './claude-skill-tools.js';
 import type { ProjectSkills } from './claude-skills.js';
 import type { ClaudeWorkerOptions } from './claude-worker.js';
 import type { MeasuredRequestContext } from './context-usage.js';
 import { WorkerError } from './errors.js';
 import { createExecutionStatus } from './execution-status.js';
 import type { WorkerGateway } from './gateway.js';
+import { createResponsesReplay } from './gateway-responses-replay.js';
 import { reasoningRejectionMessage } from './gateway-errors.js';
 import { resolveWorkerReasoning } from './models.js';
 import { officeToolNames } from './office.js';
@@ -21,7 +23,7 @@ import { completedSourceEvidence, openingPrompt, promptWithSourceEvidence, promp
 import type { ExecutionTask, Knowledge, KnowledgeChange, KnowledgeScope, ProjectReply, RequestSample, RunOutput,
   SkillResult, Speech, TaskExecutorDependencies, TaskMetrics, TaskRuntime, TaskUpdate, WindowCheck } from './service-execute-types.js';
 import { boundedText, executionMessage } from './service-values.js';
-import { hasInstallCommand, marketInstallTargets, marketNames, maxSkillSearchFieldLength, requestedSkillActions, skillAuthorId } from './skill-authoring.js';
+import { hasInstallCommand, marketInstallTargets, marketNames, requestedSkillActions, skillAuthorId } from './skill-authoring.js';
 import { skillFile } from './skill-files.js';
 import { isExternalSkillId, projectSkillReferences } from './external-skills.js';
 import { skillTurnReceipts } from './skill-receipts.js';
@@ -54,7 +56,7 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
     localServices, workspaceTools, beginFileChanges, officeKit, presentFiles, officePython, openConnectors,
     openProjectLedger, lookupMemory, profilePrompt, projectKnowledgeGuidance, knowledge, knowledgeAdministratorId,
     projectKnowledgeIds, prepareKnowledgeOperation, managePersonalKnowledge, readPersonalKnowledge,
-    skillEnabled, findWorkerSkills, resolveExternalSkill,
+    skillEnabled, availableWorkerSkills, resolveExternalSkill,
     listSkills, skillDetails, manageSkills, listProjectSkills, readProjectSkill, slashSkillNames,
     windowsDiagnosisApproval, prepareWindowsDiagnosis, runWindowsDiagnosis,
     initializeProjectInstructions, prepareProjectInstructions, temporaryWorkerPrompt, analysisScope,
@@ -185,6 +187,7 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
     const verifySkillInstall = collectHandoff && !projectChat && skillActions.includes('install');
     let selectedMarketIds: string[] | undefined;
     const skillReceipts = skillTurnReceipts();
+    let catalog: ProjectSkills['catalog'] = null;
     const installs: SkillResult[] = [];
     let skillNotice: string | undefined;
     runtime.skillAuthorization = new AbortController();
@@ -242,6 +245,9 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
         return reservation.then(() => toolSignal.throwIfAborted());
       };
       const { manualCompact } = runtime;
+      const summarizing = () => manualCompact || runtime.compactingSince !== undefined;
+      // SDK 0.3.332 can emit status:null just before the actual compact_boundary.
+      let pendingCompactStart: string | undefined;
       const records = workerRecords(getState(), task.conversationId, task.workerId, workspace);
       const source = task.chatInputs?.[0];
       const resumeFrom = source?.resumeFrom;
@@ -268,6 +274,31 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
       }
       const resume = resumeSessionId(task, records);
       if (resume) messages.restoreReplay(records, task.model, resume);
+      const responsesReplay = route.protocol === 'openai-responses' ? createResponsesReplay(
+        records.flatMap(record => resume && sameModel(record.model, task.model)
+          && record.responsesReplay?.sessionId === resume ? [record.responsesReplay] : []),
+        change => transaction(draft => {
+          signal.throwIfAborted();
+          const sessionId = runtime.sessionId;
+          if (!sessionId) throw new WorkerError('当前会话尚未建立。');
+          if (change.kind === 'prune') {
+            for (const record of workerRecords(draft, task.conversationId, task.workerId, workspace)) {
+              const replay = record.responsesReplay;
+              if (replay?.sessionId !== sessionId || !sameModel(record.model, task.model)) continue;
+              replay.groups = replay.groups.filter(group => group.agent || !change.discarded.has(group.assistant));
+              delete replay.compacted;
+              if (!replay.groups.length) delete record.responsesReplay;
+            }
+            return;
+          }
+          const current = getTask(draft, task.id);
+          if (current.responsesReplay?.sessionId !== sessionId) {
+            current.responsesReplay = { version: 1, sessionId, groups: [] };
+          }
+          if (change.kind === 'compact') current.responsesReplay.compacted = true;
+          else current.responsesReplay.groups.push(change.group);
+        }),
+      ) : undefined;
       let continuation: ClaudeWorkerOptions['continuation'];
       if (inherited?.rows.length && !manualCompact) {
         const inheritedImages = uniqueAttachments(inherited.rows.flatMap(row => row.imageAttachments ?? []));
@@ -439,13 +470,14 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
         return windowCheck.run(input, toolSignal);
       };
       const usesOfficeSkill = toolSkills.some(isOfficeSkill);
-      translated = route.protocol === 'openai-completions';
+      // The SDK reports synthetic Messages usage for translated protocols. Only count the upstream receipts.
+      translated = route.protocol === 'openai-completions' || route.protocol === 'openai-responses';
       if (route.baseUrl) {
         // Claude resume may advertise previous MCP schemas even when the SDK now denies those tools.
         const officeNames = manualCompact ? [] : officeToolNames({ officeKit: restrictedTurn || initializeInstructions ? undefined : officeKit,
           access, acceptsImages: route.acceptsImages, presentFiles: restrictedTurn ? undefined : presentFiles });
         gateway = await startGateway({
-          ...route, signal, onReceipt, onModelActivity: execution.onModelActivity, reasoning: reasoning.gateway, reasoningReplay: messages.reasoningReplay,
+          ...route, signal, onReceipt, responsesReplay, onModelActivity: execution.onModelActivity, reasoning: reasoning.gateway, reasoningReplay: messages.reasoningReplay,
           excludedTools: new Set([...unavailableOfficeTools(officeNames),
             ...(!useProjectSkills ? [helpTool] : []),
             ...(canTestWindow ? [] : [windowCheckTool]),
@@ -459,8 +491,14 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
               ? [readSkillResourceTool] : []),
           ]),
           onReasoningRejection(message = reasoningRejectionMessage) { execution.onReasoningRejection(message); },
-          onReasoning: messages.onGatewayReasoning,
-          onReasoningEnd: messages.onReasoningEnd,
+          onReasoning(event) {
+            if (!summarizing()) return messages.onGatewayReasoning(event);
+          },
+          onReasoningEnd(event) {
+            if (!summarizing()) return messages.onReasoningEnd(event);
+            // Tool replay is protocol data, independent of the text displayed in the chat.
+            if (event.replay) return messages.onReasoningEnd({ ...event, text: '' });
+          },
           onRequest({ context, ...sample }) {
             if (context && sample.assistantId) requestContexts.set(sample.assistantId, context);
             requestSamples.set(sample.requestId, sample);
@@ -477,8 +515,13 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
       started = true;
       const rememberedSkills = (draft = getState()) => Object.hasOwn(draft.projectSkills ?? {}, task.conversationId)
         ? draft.projectSkills?.[task.conversationId] ?? [] : [];
-      const availableSkills = projectChat && !manualCompact ? (await Promise.all(rememberedSkills().map(async id =>
-        !isExternalSkillId(id) && skillEnabled(id) && await skillFile(configDir, id) ? id : undefined))).filter(id => id !== undefined) : [];
+      // Build once per turn, including a possible fresh-session retry. Visibility never grants a mount.
+      if (useProjectSkills) catalog = await availableWorkerSkills(signal).catch(() => {
+        signal.throwIfAborted();
+        return null;
+      });
+      const personalIds = new Set(catalog?.filter(skill => skill.source === 'personal').map(skill => skill.id));
+      const availableSkills = useProjectSkills ? rememberedSkills().filter(id => personalIds.has(id) && skillEnabled(id)) : [];
       const mountProjectSkill: ProjectSkills['mount'] = async (id, prepare) => {
         signal.throwIfAborted();
         if (!id || !skillEnabled(id) || (!isExternalSkillId(id) && !await skillFile(configDir, id))) {
@@ -626,8 +669,11 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
           skillManager: async input => {
             const targets = input.ids ?? (input.id ? [input.id] : []);
             try {
-              if (independentReview && !['list', 'search', 'read', 'use'].includes(input.action)) {
-                throw new WorkerError('独立审查期间只读，不能修改技能。', 403);
+              // A resumed client can still send an action from the previous tool contract.
+              if (!skillToolActions(restrictedTurn, projectChat).some(action => action === input.action)) {
+                if (independentReview) throw new WorkerError('独立审查期间只读，不能修改技能。', 403);
+                if (reviewPlan) throw new WorkerError('计划模式只允许查找和加载技能。', 403);
+                throw new WorkerError('技能操作无效或已停用，请使用当前工具提供的操作。');
               }
               if (projectChat && input.action === 'list' && input.scope === 'market') {
                 if (input.ids || input.source !== undefined || input.resources || input.id !== undefined) {
@@ -639,28 +685,9 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
               if (input.action === 'install' && input.ids && !projectChat) {
                 throw new WorkerError('委托只支持单项安装。请在项目会话或临时聊天中批量安装。');
               }
-              if (projectChat && input.action === 'search') {
-                const topic = input.query?.trim();
-                const nextStep = input.nextStep?.trim();
-                if (!topic || !nextStep) throw new WorkerError('搜索技能需要同时提供用户目标（query）和下一步动作（nextStep）。');
-                const [topicTerms, nextStepTerms] = [topic, nextStep].map(value => {
-                  if (value.length > maxSkillSearchFieldLength) {
-                    throw new WorkerError(`搜索技能的每个字段最多允许 ${maxSkillSearchFieldLength} 个字符。`);
-                  }
-                  const terms = new Set(value.normalize('NFKC').toLowerCase().split(/[,、]/u)
-                    .map(term => term.trim().replace(/\s+/gu, ' ')).filter(Boolean));
-                  if (terms.size < 10 || terms.size > 20) {
-                    throw new WorkerError('用户目标（query）和下一步动作（nextStep）各需填写 10～20 个不同的相关词组，用逗号分隔。');
-                  }
-                  return [...terms].join(' ');
-                });
-                const query = `${topicTerms} ${nextStepTerms}`;
-                const skills = await findWorkerSkills(query, { rankCategory: false, maxDescriptionMatches: Infinity, limit: 10 });
-                return { skills, scope: 'library' };
-              }
               if (projectChat && input.action === 'list' && (restrictedTurn || !skillActions.includes('list'))) {
                 if (input.query?.trim() && !skillActions.includes('list')) {
-                  throw new WorkerError('按当前任务匹配技能请用 search，并提供 query 和 nextStep。');
+                  throw new WorkerError('仅在用户要求查询技能清单时才可按关键词筛选个人库。');
                 }
                 return { ...await listSkills(input, { enabledOnly: restrictedTurn }), scope: 'library' };
               }
@@ -700,7 +727,7 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
         }),
         ...(useProjectSkills && {
           onHelpLookup: skillReceipts.onHelpLookup,
-          projectSkills: { enabled: skillEnabled, requested: requestedSkills, async mount(id, prepare) {
+          projectSkills: { catalog, enabled: skillEnabled, requested: requestedSkills, async mount(id, prepare) {
             try {
               const skill = await mountProjectSkill(id, prepare);
               skillReceipts.mounted(id, true);
@@ -715,6 +742,7 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
           : restrictedTurn ? [] : (worker.builtin ? worker.skills : task.config.skills).filter(name => skillEnabled(name)),
         access: initializeInstructions ? 'read-only' : access, cwd, configDir, apiKey: gateway?.apiKey ?? route.apiKey,
         baseUrl: gateway?.baseUrl,
+        setSkillFilter: gateway?.setSkillFilter,
         gatewayMode: translated, model: route.model, sessionId, signal, contextWindow: route.contextWindow, requestContexts,
         subscribeModelActivity: execution.subscribeModelActivity,
         reasoning: reasoning.claude,
@@ -815,8 +843,8 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
             await saveBackground(task.id, event);
             return;
           }
-          if (event.type === 'chat-text' || event.type === 'chat-reasoning') {
-            messages.onMessage(event);
+          if (event.type === 'chat-text' || event.type === 'chat-reasoning' || event.type === 'chat-interrupted') {
+            if (event.type !== 'chat-reasoning' || !summarizing()) messages.onMessage(event);
             return;
           }
           if (event.type === 'chat-input' || event.type === 'chat-turn') {
@@ -881,7 +909,29 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
             return;
           }
           if (event.type === 'execution') {
+            if (!manualCompact && !signal.aborted) {
+              pendingCompactStart = event.stage === null ? runtime.compactingSince : undefined;
+              if (event.stage === 'compacting') runtime.compactingSince ??= new Date().toISOString();
+              else if (event.stage !== 'retrying-model') runtime.compactingSince = undefined;
+            }
             execution.onExecution(event);
+            return;
+          }
+          if (event.type === 'auto-compact') {
+            if (manualCompact || signal.aborted || runtime.autoCompactions?.some(row => row.id === event.id)) return;
+            const finishedAt = new Date().toISOString();
+            const at = runtime.compactingSince ?? pendingCompactStart ?? finishedAt;
+            (runtime.autoCompactions ??= []).push({ id: event.id, at, finishedAt });
+            pendingCompactStart = runtime.compactingSince = undefined;
+            await responsesReplay?.compact(signal);
+            // Replace the full pre-compaction sample while the next model request runs.
+            // Its eventual sample will supply a fresh token breakdown.
+            const { sessionId } = runtime;
+            const previous = latestSessionContext(workerRecords(getState(), task.conversationId, task.workerId, workspace), sessionId, task.model);
+            const contextWindow = route.contextWindow ?? previous?.contextWindow;
+            if (sessionId && event.usedTokens !== undefined && contextWindow && (!previous || previous.sampledAt < finishedAt)) {
+              await updateTask(task.id, { contextUsage: { sessionId, sampledAt: finishedAt, usedTokens: event.usedTokens, contextWindow } });
+            } else publishWorker(task);
             return;
           }
           if (event.type === 'usage') {
@@ -960,6 +1010,7 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
       try {
         signal.throwIfAborted();
         output = await runWorker(resume, prompt);
+        if (manualCompact) await responsesReplay?.compact(signal);
       } catch (error) {
         const recoverable = canRetryFreshSession(error) && !runtime.hasAdditionalInput && !runtime.entries.size;
         if (!resume || manualCompact || !recoverable || signal.aborted) throw error;
@@ -970,7 +1021,10 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
         runtime.input = createChatInput({ id: runtime.promptId }, [], controller.signal);
         progressInputId = undefined;
         runtime.primaryOutcome = undefined;
+        pendingCompactStart = runtime.compactingSince = undefined;
+        runtime.autoCompactions = undefined;
         messages.resetReplay();
+        responsesReplay?.reset();
         requestSamples.clear();
         requestContexts.clear();
         runtime.requestSamples.clear();
@@ -1034,9 +1088,12 @@ export function createTaskExecutor(deps: TaskExecutorDependencies) {
           return updateTask(task.id, { ...metrics, recovery, progress: '模型暂时不可用，正在等待重试。' });
         }
       }
+      const message = runError instanceof ClaudeContextWindowError && catalog?.length
+        ? runError.message + '可切换到支持更大上下文的模型，或在「技能 → 已安装」中停用暂时不用的技能后重试。'
+        : executionMessage(runError);
       await updateTask(task.id, { ...terminal,
         status: 'failed', progress: '任务执行失败。',
-        error: modelError?.error ?? executionMessage(runError), errorCode: modelError?.errorCode,
+        error: modelError?.error ?? message, errorCode: modelError?.errorCode,
       }, { delegatedOutcome });
     } else if (!output && !skillInstallReceipt) {
       throw new TypeError('Worker 未返回运行结果。');

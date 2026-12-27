@@ -33,6 +33,8 @@ type InputReceipt = Timestamped & Attachments & {
 type UserRow = InputReceipt & { type: 'user'; text: string; displayText?: string };
 type ResumeRow = InputReceipt & { type: 'resume' };
 type CommandRow = Timestamped & { type: 'command'; name: 'compact'; status: WorkerTaskStatus; error?: string; finishedAt?: string };
+export type AutoCompaction = Timestamped & { finishedAt: string };
+type CompactionRow = Timestamped & { type: 'compaction'; finishedAt?: string };
 interface AssistantRow extends Timestamped, Attachments {
   type: 'assistant';
   text?: string;
@@ -40,6 +42,7 @@ interface AssistantRow extends Timestamped, Attachments {
   reasoning?: string;
   reasoningPartial?: boolean;
   reasoningInterrupted?: boolean;
+  streamInterrupted?: boolean;
 }
 
 type QuestionPolicy = NonNullable<ToolPolicy['questions']>;
@@ -86,7 +89,7 @@ type ChecklistRow = ProgressRow & { type: 'checklist'; updatedAt: string; items:
 export type TranscriptRow = (Timestamped & { type: 'user'; text: string })
   | (Timestamped & { type: 'assistant'; text?: string; reasoning?: string })
   | Pick<ToolRow, 'type' | 'id' | 'at' | 'tool' | 'state' | 'target' | 'displayArgs' | 'assistantId' | 'finishedAt' | 'questions' | 'text'>;
-export type WorkerHistoryRow = UserRow | AssistantRow | ToolRow | ResumeRow | CommandRow | SubagentRow | ChecklistRow;
+export type WorkerHistoryRow = UserRow | AssistantRow | ToolRow | ResumeRow | CommandRow | CompactionRow | SubagentRow | ChecklistRow;
 export type WorkerMessageRow = UserRow | (AssistantRow & { text: string });
 type SnapshotRow = Timestamped & Attachments & { type: 'user' | 'assistant'; text: string };
 type HistoryRows = Map<string, WorkerHistoryRow>;
@@ -114,7 +117,7 @@ export interface WorkerHistoryRecord extends WorkerSessionRecord, Attachments {
   activity?: readonly StoredActivity[];
   subagents?: readonly SubagentRow[];
   checklists?: readonly ChecklistRow[];
-  turnMetrics?: readonly WorkerTurnMetric[];
+  turnMetrics?: readonly (WorkerTurnMetric & { requests?: readonly { assistantId?: string; finishedAt: string }[] })[];
   userQuestions?: readonly QuestionReceipt[];
   planProposal?: string;
   result?: string;
@@ -130,13 +133,19 @@ export interface WorkerHistoryOptions<Cache = unknown> {
   workspace: string;
   signal?: AbortSignal;
   live?: WorkerHistoryRecord;
-  runtime?: { sessionId?: string; entries: ReadonlyMap<string, LiveRow> };
+  runtime?: {
+    sessionId?: string;
+    entries: ReadonlyMap<string, LiveRow>;
+    compactingSince?: string;
+    autoCompactions?: readonly AutoCompaction[];
+  };
   view?: 'chat' | MessageView;
   compactRecovery?: { sessionId: string; attemptCreatedAt: string; updatedAt: string; usedTokens?: number };
   transcriptCache?: Cache;
   readTranscript(options: {
     configDir: string; workspace: string; sessionId: string; signal?: AbortSignal;
     onManualCompact: false | ((sample: CompactSample) => void);
+    onAutoCompact?: (sample: AutoCompaction) => void;
     messagesOnly: boolean; forMemory: boolean; forSource: boolean; cache?: Cache;
   }): Promise<readonly TranscriptRow[]>;
 }
@@ -167,6 +176,13 @@ export async function readWorkerEntries<Cache>(records: readonly WorkerHistoryRe
   const messagesOnly = forMemory || forSource || view === 'branch';
   const liveEntries = forMemory || forSource ? [] : [...(runtime?.entries.values() ?? [])];
   const liveSession = runtime?.sessionId ?? live?.sessionId ?? live?.id;
+  const compactingSince = !messagesOnly && runtime?.compactingSince;
+  // The SDK live event and its persisted boundary share a UUID. Prefer the
+  // transcript's measured interval if it arrived before this read completed.
+  const compactions = new Map<string, Map<string, AutoCompaction>>();
+  if (!messagesOnly && liveSession && runtime?.autoCompactions?.length) {
+    compactions.set(liveSession, new Map(runtime.autoCompactions.map(row => [row.id, row])));
+  }
   const rows: HistoryRows = new Map();
   const histories = new Map<string, readonly TranscriptRow[]>();
   for (const sessionId of nativeSessionIds(records)) {
@@ -175,7 +191,12 @@ export async function readWorkerEntries<Cache>(records: readonly WorkerHistoryRe
         compactRecovery.usedTokens = sample.usedTokens;
       }
     });
-    const history = await readTranscript({ configDir, workspace, sessionId, signal, onManualCompact, messagesOnly, forMemory, forSource,
+    const onAutoCompact = messagesOnly ? undefined : (sample: AutoCompaction) => {
+      const segment = compactions.get(sessionId) ?? new Map<string, AutoCompaction>();
+      segment.set(sample.id, sample);
+      compactions.set(sessionId, segment);
+    };
+    const history = await readTranscript({ configDir, workspace, sessionId, signal, onManualCompact, onAutoCompact, messagesOnly, forMemory, forSource,
       cache: transcriptCache });
     histories.set(sessionId, history);
     for (const row of history) {
@@ -183,7 +204,17 @@ export async function readWorkerEntries<Cache>(records: readonly WorkerHistoryRe
       rows.set(id, { ...row, id, ...(row.type === 'tool' && { toolUseId: row.id.slice('tool:'.length), sessionId }) });
     }
   }
-  for (const task of records) mergeTask(rows, task, histories.get(task.sessionId ?? '') ?? [], live, externalSkillName);
+  for (const task of records) mergeTask(rows, task, histories.get(task.sessionId ?? '') ?? [], compactions, live, externalSkillName);
+  for (const [sessionId, segment] of compactions) {
+    for (const sample of segment.values()) {
+      const id = `compact:${sample.id}:${sessionId}`;
+      rows.set(id, { type: 'compaction', id, at: sample.at, finishedAt: sample.finishedAt });
+    }
+  }
+  if (compactingSince && liveSession && ![...compactions.get(liveSession)?.values() ?? []].some(row => row.finishedAt >= compactingSince)) {
+    const id = `compacting:${compactingSince}:${liveSession}`;
+    rows.set(id, { type: 'compaction', id, at: compactingSince });
+  }
   for (const row of liveEntries) mergeLiveEntry(rows, row, liveSession);
   for (const task of records) {
     for (const metric of task.turnMetrics ?? []) {
@@ -200,7 +231,9 @@ export async function readWorkerEntries<Cache>(records: readonly WorkerHistoryRe
   for (const row of rows.values()) {
     (row.type === 'subagent' || row.type === 'checklist' ? progress : ordinary).push(row);
   }
-  const byTime = (left: Timestamped, right: Timestamped) => left.at.localeCompare(right.at);
+  // A measured start can precede the input receipt by a few milliseconds.
+  const orderAt = (row: WorkerHistoryRow) => row.type === 'compaction' ? row.finishedAt ?? row.at : row.at;
+  const byTime = (left: WorkerHistoryRow, right: WorkerHistoryRow) => orderAt(left).localeCompare(orderAt(right));
   if (messagesOnly) {
     return ordinary.filter((row): row is WorkerMessageRow =>
       (row.type === 'user' && row.state === 'accepted') || (row.type === 'assistant' && Boolean(row.text))).sort(byTime);
@@ -209,7 +242,8 @@ export async function readWorkerEntries<Cache>(records: readonly WorkerHistoryRe
   return [...ordinary, ...progress].sort(byTime);
 }
 
-function mergeTask(rows: HistoryRows, task: WorkerHistoryRecord, history: readonly TranscriptRow[], live?: WorkerHistoryRecord,
+function mergeTask(rows: HistoryRows, task: WorkerHistoryRecord, history: readonly TranscriptRow[],
+  compactions: ReadonlyMap<string, ReadonlyMap<string, AutoCompaction>>, live?: WorkerHistoryRecord,
   externalSkillName?: WorkerHistoryOptions['externalSkillName']) {
   if (task.recovery?.attemptId) rows.delete('user:' + task.recovery.attemptId);
   const sessionKey = task.sessionId ?? task.id;
@@ -223,9 +257,17 @@ function mergeTask(rows: HistoryRows, task: WorkerHistoryRecord, history: readon
     ...(task.fileAttachments?.length && { fileAttachments: task.fileAttachments }),
   };
   for (const { sessionId, rows: storedRows } of task.gatewayReasoning ?? []) {
+    const windows = [...compactions.get(sessionId)?.values() ?? []];
     for (const row of storedRows) {
       const id = entryId({ ...row, type: 'assistant' }, sessionId);
       const previous = rows.get(id);
+      // Older versions saved summary-only gateway reasoning as a normal reply.
+      // Keep any row backed by a transcript, tool or measured model request.
+      if (!previous && windows.some(window => row.at >= window.at && row.at < window.finishedAt)) {
+        const matches = (key?: string) => key !== undefined && (key === id || key === row.id || row.id === `assistant:${key}`);
+        if (!task.turnMetrics?.some(metric => matches(metric.assistantId) || metric.requests?.some(request => matches(request.assistantId)))
+          && !task.activity?.some(tool => matches(tool.assistantId))) continue;
+      }
       rows.set(id, { type: 'assistant', text: '', ...(previous?.type === 'assistant' && previous), ...row, id });
     }
   }

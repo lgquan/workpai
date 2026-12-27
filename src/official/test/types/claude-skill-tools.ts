@@ -9,9 +9,13 @@ const { skillGuidance, createSkillAuthorServer, createNativeSkillTools } = bindS
 const author = createSkillAuthorServer({
   reviewPlan: true, projectSkills: { enabled: () => true },
   skillManager(input) {
-    const nextStep: string | undefined = input.nextStep;
+    const query: string | undefined = input.query;
     const offset: number | undefined = input.offset;
-    return { nextStep, offset };
+    // @ts-expect-error The retired search input is not a management filter.
+    void input.nextStep;
+    // @ts-expect-error Search is no longer a skill manager action.
+    input.action === 'search';
+    return { query, offset };
   },
   useSkill: id => id?.trim(),
 });

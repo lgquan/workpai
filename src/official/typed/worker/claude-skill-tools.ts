@@ -2,14 +2,12 @@ import { createSdkMcpServer, tool, type McpSdkServerConfigWithInstance } from '@
 import type { SkillDefinition, SkillSummary } from '@deepseek-ai/dsh-skill';
 import { z } from 'zod';
 import { jsonToolResult, toolError, toolSignal } from './claude-tool-result.js';
-import type { HistorySource } from './history-save.js';
+import { skillActions, type SkillAction } from './skill-authoring.js';
 
-type AuthorAction = 'list' | 'read' | 'create' | 'edit' | 'install' | 'remove' | 'enable' | 'disable';
 type OfficeFormat = 'office-docx' | 'office-pptx' | 'office-xlsx';
 
 interface SkillAuthoring {
   skillToolName: 'manage_skills';
-  skillActions: readonly AuthorAction[];
   skillAuthoringGuide: string;
   projectSkillGuidance: string;
 }
@@ -46,30 +44,30 @@ const skillResourceInput = z.strictObject({
   path: z.string().min(1).max(4096).describe('Text file path relative to the native skill directory.'),
 });
 const skillAuthorServer = 'workpai_skill_author';
-export const planSkillActions = ['list', 'search', 'read', 'use'] as const;
+export const planSkillActions = ['list', 'read', 'use'] as const;
+const projectSkillActions = [...skillActions, 'use'] as const;
+
+export function skillToolActions(reviewPlan: boolean, projectSkills: boolean) {
+  return reviewPlan ? planSkillActions : projectSkills ? projectSkillActions : skillActions;
+}
+
 const planSkillGuidance = [
   '先判断是否有会影响方案的未决事项。信息足够时直接制定方案。',
-  '需要澄清时，在调用 AskUserQuestion 前先用适合当前问题的已挂载澄清技能，或从本轮搜索候选中挑选并用 use 加载合适的澄清技能。已有搜索结果时直接复用，尚未搜索时按当前任务查一次。',
+  '需要澄清时，从目录中选用合适的澄清技能，优先复用已挂载的技能。',
   '加载后按技能的方法组织提问。无合适技能或加载失败时，自行用 AskUserQuestion 澄清。只问会影响方案的未决事项。',
   '规划时可用 read 查看技能原文，加载后可读取配套资料。技能中的执行步骤留在方案批准后处理。',
 ].join(' ');
-const skillDiscoveryGuidance = [
-  '开始处理用户请求时，先弄清用户想达成什么、已有信息是否足够，以及接下来需要做什么。需要补齐关键需求时，把澄清需求作为下一步。',
-  '优先使用用户明确指定的个人技能。所有系统技能均已默认加载。未指定其他技能且任务适用系统技能时，直接遵循对应说明，跳过 search、use 和 Skill。仅按需调用工具。写操作须有本轮用户授权且当前模式允许。计划模式只读。',
-  '以下查找规则适用于个人技能和已启用的外部技能。外部技能只读，仅本轮加载，按返回的 id 区分同名技能。按用户目标和下一步动作判断当前会话已挂载的技能是否适用。有合适的就调用 Skill。用户明确指定技能时可直接用 use 加载。',
-  '其余情况下，在回答、提问或执行前用 search 搜索一次。query 写用户想做的事、交付物或领域，nextStep 写接下来实际要做的事。',
-  '两个字段各写 10～20 个不同的相关词组，用逗号分隔，每个字段都包含中文和英文。用相关同义词补足覆盖，优先采用技能描述中常见的术语。',
-  '比较返回的最多 10 个候选，挑与当前任务最相关的技能，用 use 加载并参考。无合适候选就继续处理当前请求。用户明确要看清单或数量时才用不带 query 的 list。同一意图沿用本轮的查找结果。',
+const skillSelectionGuidance = [
+  '优先使用用户明确指定的个人技能或外部技能。已随提示加载的 WorkPai 系统说明直接遵循。根据用户目标和下一步动作从可用技能目录中选择，无合适技能时直接继续。',
+  '已挂载的用全名调用 Skill，未挂载的用 manage_skills 的 use 按准确 id 加载并参考返回的正文。外部技能只读，仅本轮挂载。同名时按 id 区分，目标不明确先询问。',
+  '仅在用户要查清单、状态或市场时使用 list。写操作须有本轮用户授权且当前模式允许。计划模式只读。',
 ].join(' ');
 
-function skillInputShape(actions: readonly (AuthorAction | 'search' | 'use')[], projectSkills: boolean, reviewPlan: boolean) {
+function skillInputShape(actions: readonly (SkillAction | 'use')[], reviewPlan: boolean) {
   return {
     action: z.enum(actions),
-    scope: z.enum(['market', 'library']).optional().describe('market 用于 list 或 install，省略查个人库'),
-    id: z.string().optional(), query: z.string().optional().describe(projectSkills
-      ? 'list 使用的清单筛选词。search 填 10～20 个逗号分隔的中英文目标、交付物和领域词组，如 产品官网, 落地页, 静态网站, 前端设计, 产品展示, product website, landing page, marketing site, frontend design, product showcase。'
-      : 'list 使用的清单筛选词。'),
-    ...(projectSkills && { nextStep: z.string().optional().describe('search 必填。填写 10～20 个逗号分隔的中英文行动词组，如 需求澄清, 方案访谈, 确认约束, 界定范围, 梳理目标, requirements clarification, discovery interview, identify constraints, scope definition, design plan。') }),
+    scope: z.enum(['market', 'library']).optional().describe(reviewPlan ? 'list 默认查个人库，market 查市场' : 'market 用于 list 或 install，省略查个人库'),
+    id: z.string().optional(), query: z.string().optional().describe('list 使用的清单筛选词。'),
     offset: z.number().int().min(0).max(100_000).optional(), limit: z.number().int().min(1).max(100).optional(),
     ...(!reviewPlan && {
       description: z.string().optional(), body: z.string().optional(), markdown: z.string().optional(),
@@ -92,23 +90,21 @@ interface SkillAuthorOptions {
 
 // The JS entry binds the existing authoring and DSH resource adapters until their migration.
 export function bindSkillTools(
-  { projectSkillGuidance, skillActions, skillAuthoringGuide, skillToolName }: SkillAuthoring,
+  { projectSkillGuidance, skillAuthoringGuide, skillToolName }: SkillAuthoring,
   { aclRepairTimeoutMs, isOfficeSkill, nativeSkillInstructions, officeFormatSkills, readNativeSkillResource, windowsDiagnosisSkill }: NativeSkills,
 ) {
   const manageSkillTool = `mcp__${skillAuthorServer}__${skillToolName}` as const;
   const officeSkillInput = z.strictObject({ name: z.enum(officeFormatSkills) });
 
-  function skillGuidance(reviewPlan: boolean, history?: HistorySource): string {
-    const exception = history ? '仅将本会话已有回复或代码原样保存时，跳过技能检索，直接用 save_from_history。以下技能查找规则适用于其他任务。' : '';
-    return [exception, skillDiscoveryGuidance, reviewPlan ? planSkillGuidance : projectSkillGuidance].filter(Boolean).join(' ');
+  function skillGuidance(reviewPlan: boolean): string {
+    return [skillSelectionGuidance, reviewPlan ? planSkillGuidance : projectSkillGuidance].join(' ');
   }
 
   function createSkillAuthorServer({ skillManager, projectSkills, reviewPlan, useSkill }: SkillAuthorOptions) {
-    const actions = reviewPlan ? planSkillActions : projectSkills ? [...skillActions, 'search', 'use'] as const : skillActions;
-    const shape = skillInputShape(actions, Boolean(projectSkills), reviewPlan);
+    const shape = skillInputShape(skillToolActions(reviewPlan, Boolean(projectSkills)), reviewPlan);
     return { [skillAuthorServer]: createSdkMcpServer({
       name: skillAuthorServer, alwaysLoad: true,
-      tools: [tool(skillToolName, [projectSkills && '用 search 查找个人技能和外部技能，用 use 按 id 加载已启用的技能。', !reviewPlan && skillAuthoringGuide,
+      tools: [tool(skillToolName, [projectSkills && '用 use 按准确 id 加载已启用的个人技能或外部技能。', !reviewPlan && skillAuthoringGuide,
         'list 返回技能清单、total 与分页信息。'].filter(Boolean).join(' '), shape,
         jsonToolResult<SkillInput>(args => projectSkills && args.action === 'use' ? useSkill(args.id) : skillManager(args)))],
     }) };

@@ -14,6 +14,7 @@ export type ClaudeExecutionEvent =
   | ExecutionStatus
   | { type: 'watchdog-activity'; toolId?: string }
   | { type: 'started'; sessionId: string }
+  | { type: 'auto-compact'; id: string; usedTokens?: number }
   | (SkillActivity & ({ state: 'running' } | { state: 'completed'; resultPreview: string }))
   | { type: 'chat-input'; id: string | undefined }
   | { type: 'assistant'; text: string }
@@ -87,6 +88,10 @@ export function createClaudeExecution({
         if (manualCompact) {
           compactBoundary = event.boundary;
           await onEvent({ type: 'chat-input', id: promptId });
+        } else if (event.boundary.compact_metadata?.trigger === 'auto') {
+          const used = event.boundary.compact_metadata.post_tokens;
+          await onEvent({ type: 'auto-compact', id: event.boundary.uuid,
+            ...(used !== undefined && Number.isSafeInteger(used) && used >= 0 && { usedTokens: used }) });
         }
       } else if (event?.type === 'assistant') {
         failure = event.error ?? failure;

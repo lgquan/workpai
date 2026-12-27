@@ -8,6 +8,7 @@ declare const run: Query | undefined;
 const { createClaudeSkills, listClaudeWorkerSkills } = bindClaudeSkills(files);
 const available: string[] = await listClaudeWorkerSkills('config');
 const projectSkills: ProjectSkills = {
+  catalog: [{ id: 'layout', name: 'layout', source: 'personal', description: 'Check the layout' }],
   requested: ['layout'],
   enabled: id => available.includes(id),
   async mount(id, prepare) {

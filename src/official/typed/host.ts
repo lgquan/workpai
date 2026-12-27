@@ -9,9 +9,13 @@ import { WorkerError } from './worker/errors.js';
 import { defaultSkillDirectory } from './worker/external-skills.js';
 import { prepareStartupMarker } from './data-directory.js';
 import { adaptDocumentPreviewClient } from './document-preview.js';
+import { adaptDraftPermissionClient } from './draft-permission.js';
 import { adaptLocaleClient } from './locale.js';
 import { adaptPreviewSettingsClient, createPreviewPreferences } from './preview-settings.js';
 import { workerSubagentProjection, workerTodoProjection } from './worker/native-progress.js';
+import { workerPanelActivitiesProjection } from './worker/panel-activities.js';
+import { createWorkspaceChanges } from './workspace-changes.js';
+import { serveProjectChanges } from './project-changes-route.js';
 import { workerTrajectoryTimingProjection } from './worker/native-trajectory.js';
 import { searchTokens } from './search-text.js';
 import { observeModelUsage, openDailyUsage } from './daily-usage.js';
@@ -210,6 +214,7 @@ export function bindHost({
     let workerWorkspaceTools!: HostService<'createWorkerWorkspaceTools'>;
     let projectRouter!: HostService<'createProjectRouter'>;
     let projectWorktrees!: HostService<'createProjectWorktrees'>;
+    const workspaceChanges = createWorkspaceChanges();
     let memoryPlugin!: Plugin;
     let taskLedgerPlugin!: Plugin;
     let connectors!: Plugin;
@@ -310,6 +315,7 @@ export function bindHost({
       await ctx.sessionProjections.register(modelRetryProjection);
       await ctx.sessionProjections.register(runHealthProjection);
       await ctx.sessionProjections.register(workerSubagentProjection);
+      await ctx.sessionProjections.register(workerPanelActivitiesProjection);
       await ctx.sessionProjections.register(workerTrajectoryTimingProjection);
       await ctx.sessionProjections.register(workerTodoProjection);
       await ctx.sessionProjections.register(workspaceWriteWaitProjection);
@@ -570,6 +576,9 @@ export function bindHost({
         if (global) return global;
         const project = workspaceProjects.handle(request, pathname, request => connection.fetch(request, peer));
         if (project) return project;
+        if (pathname.startsWith('/api/workspace/changes/')) {
+          return serveProjectChanges(request, ctx, workspaceProjects, projectWorktrees, workspaceChanges);
+        }
         if (pathname === '/api/workspace/chat-branch' && ['GET', 'POST'].includes(request.method)) {
           if (request.headers.get('sec-fetch-site') === 'cross-site') return new Response(null, { status: 403 });
           const source = searchParams.get('sessionId');
@@ -723,7 +732,8 @@ export function bindHost({
           const adaptWorkspace = bundle.includes('@deepseek-ai/dsh-client-ui-workspace/client.js') && withPinnedWorkspaceTree;
           const adaptProjectDialog = bundle.includes('@deepseek-ai/dsh-client-ui-directory-picker-native/client.js') && withProjectDialog;
           const adaptComposer = workerComposerAdapter(bundle);
-          const adaptations = [adaptWorkspace, adaptProjectDialog, adaptComposer, previewNoticeAdapter(bundle), modelSettingsAdapter(bundle),
+          const adaptations = [adaptDraftPermissionClient(bundle), adaptWorkspace, adaptProjectDialog, adaptComposer,
+            previewNoticeAdapter(bundle), modelSettingsAdapter(bundle),
             globalRouterClientAdapter(bundle), adaptFileChangesClient(bundle), adaptDocumentPreviewClient(bundle),
             adaptLocaleClient(bundle), adaptPreviewSettingsClient(bundle), adaptModelProviderOrderClient(bundle),
             sidebarGuideAdapter(bundle), worktreeFileSidebarAdapter(bundle),
@@ -754,9 +764,13 @@ export function bindHost({
           if (envelope?.type === 'client-request' && envelope.method === 'session/create') {
             const workspace = typeof create?.workspaceId === 'string' && create.workspaceId ? ctx.workspaceRegistry.get(create.workspaceId) : undefined;
             const standalone = workspaceProjects.isStandalone(workspace);
-            if (!standalone && typeof create?.sessionId === 'string' && hasSessionHistory(create.sessionId)) {
-              // DSH sees only main-chat turns. Protect existing worker and project state from draft reuse.
-              delete create.sessionId;
+            const explicitNew = create?.workPaiNewChat === true;
+            const existingDraft = typeof create?.sessionId === 'string' && workspace?.sessionIds.includes(create.sessionId);
+            // Strip the desktop-only intent and protect Worker history invisible to DSH.
+            const hasHistory = !standalone && typeof create?.sessionId === 'string' && hasSessionHistory(create.sessionId);
+            if (create && ('workPaiNewChat' in create || hasHistory)) {
+              delete create.workPaiNewChat;
+              if (hasHistory) delete create.sessionId;
               request = new Request(request, { body: JSON.stringify(envelope) });
             }
             const forward = () => connection.fetch(request, peer);
@@ -764,9 +778,10 @@ export function bindHost({
             if (!response.ok) return response;
             const result = objectRecord(objectRecord(await response.clone().json().catch(() => undefined))?.result);
             const id = result?.ok && objectRecord(result.value)?.sessionId;
-            // DSH's startup restore names its recorded preset when reopening a saved blank session.
-            const restored = typeof create?.agentPreset === 'string' && id === create.sessionId;
-            if (typeof id === 'string' && !restored) await initializeProjectChat(id, undefined, workspace?.id, id === create?.sessionId);
+            const reused = existingDraft && id === create?.sessionId;
+            if (typeof id === 'string' && (!reused || explicitNew)) {
+              await initializeProjectChat(id, undefined, workspace?.id, Boolean(reused && explicitNew));
+            }
             return response;
           }
         }

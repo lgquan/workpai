@@ -40,6 +40,21 @@ async function fixture(t) {
     lookup: async () => (await service.marketSkills()).find(skill => skill.id === id) };
 }
 
+test('save as a skill authorizes only the requested package creation and template in an isolated library', async t => {
+  const { folder, manage } = await fixture(t);
+  const input = { ...draft, resources: resources.slice(0, 2) };
+  const request = 'Save this weekly report workflow as a skill and include the template.';
+  await assert.rejects(manage(request + ' Never mind.', input), { status: 403 });
+  await assert.rejects(manage('把周报流程和模板保存为技能。先别保存。', input), { status: 403 });
+  await assert.rejects(stat(folder), { code: 'ENOENT' });
+  const receipt = await manage(request, input);
+  assert.equal(receipt.verified, true);
+  assert.deepEqual(receipt.resources, input.resources);
+  assert.deepEqual(await readFile(join(folder, resources[0])), template);
+  await assert.rejects(stat(join(folder, resources[2])), { code: 'ENOENT' });
+  await assert.rejects(stat(join(folder, 'personal.txt')), { code: 'ENOENT' });
+});
+
 test('a created package keeps only the declared resources, mounts after restart and supports a clean uninstall', async t => {
   const { config, folder, from, create, manage, restart, lookup, remove } = await fixture(t);
   const receipt = await create();

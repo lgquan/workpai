@@ -5,6 +5,8 @@ import { expandAssistantStream } from '@deepseek-ai/dsh-llm';
 import { createTestSession } from '../test/session-fixture.mjs';
 import { deriveTurnTokenUsage } from '@deepseek-ai/dsh-token-meter/client';
 import { createNativeWorkerHistory, omitPresentedFileChanges } from './native-history.mjs';
+import { createSdkChatTranscript } from './claude-stream.mjs';
+import { createWorkerOutput } from './worker-output.mjs';
 import { readWorkerEntries } from './worker-history.mjs';
 import { workerSubagentEvent, workerSubagentProjection, workerTodoProjection } from './native-progress.mjs';
 import { recordTrajectoryTiming, workerTrajectoryTimingProjection } from './native-trajectory.mjs';
@@ -15,6 +17,70 @@ const tool = { id: 'tool:call-a:claude-a', type: 'tool', tool: 'Read', target: '
 const assistant = { id: 'assistant:msg-a:claude-a', type: 'assistant', text: 'It is a desktop assistant.', at: '2026-12-01T10:00:02.000Z' };
 const model = { provider: 'fixture', model: 'test-model' };
 const entriesFor = session => session.snapshotEvents().filter(event => event.type !== 'session/end-seed');
+
+test('auto compaction finishes once inside the current turn before the next reply in live chat and replay', () => {
+  const progress = { type: 'compaction', id: 'pending', at: tool.at };
+  const complete = { ...progress, id: 'boundary', finishedAt: assistant.at };
+  for (const live of [true, false]) {
+    const session = createTestSession('auto-compact-' + live);
+    const history = createNativeWorkerHistory({ session, model });
+    const sync = (rows, status = 'running') => history.sync({ entries: [user, ...rows], session: { status } });
+    const compactEvents = () => entriesFor(session).filter(event => event.type.startsWith('compaction/'));
+    if (live) {
+      sync([progress]);
+      sync([progress]);
+      sync([]); // The SDK clears its status just before publishing the boundary.
+      assert.deepEqual(compactEvents().map(event => event.type), ['compaction/start']);
+      sync([complete]);
+      assert.deepEqual(compactEvents().map(event => event.type), ['compaction/start', 'compaction/end']);
+    }
+    const rows = [complete, { ...complete, id: 'another' }, assistant];
+    sync(rows, 'completed');
+    sync(rows, 'completed');
+    const events = entriesFor(session);
+    assert.deepEqual(events.filter(event => !event.type.startsWith('plugin:')).map(event => event.type), [
+      'turn/start', 'step/start', 'user/message', 'compaction/start', 'compaction/end',
+      'compaction/start', 'compaction/end', 'assistant/message', 'step/end', 'turn/end',
+    ]);
+    const [start, end, next, last] = compactEvents();
+    assert.equal(start.data.turn, 1);
+    assert.match(start.data.compactionId, /^workpai-auto-compact:/u);
+    assert.deepEqual(start.data, end.data);
+    assert.deepEqual(next.data, last.data);
+    assert.notEqual(start.data.compactionId, next.data.compactionId);
+    const timing = events.findLast(event => event.type === 'plugin:workpai-worker/trajectory-timing' && event.data.seq === start.seq);
+    assert.deepEqual(timing.data.sample, { startedAt: Date.parse(progress.at), finishedAt: Date.parse(assistant.at) });
+  }
+});
+
+test('auto compaction between tool steps stays after the preceding assistant output in the same turn', () => {
+  const session = createTestSession('compact-after-tool');
+  const history = createNativeWorkerHistory({ session, model });
+  const call = { ...tool, at: assistant.at, assistantId: assistant.id, state: 'completed', text: 'result' };
+  const compact = { type: 'compaction', id: 'boundary', at: '2026-12-01T10:00:03.000Z', finishedAt: '2026-12-01T10:00:05.000Z' };
+  const final = { ...assistant, id: 'assistant:msg-b:claude-a', at: '2026-12-01T10:00:06.000Z', text: 'Done' };
+  history.sync({ entries: [user, assistant, call, compact, final], session: { status: 'completed' } });
+  const timeline = entriesFor(session).filter(event => ['turn/start', 'assistant/message', 'compaction/start',
+    'compaction/end', 'turn/end'].includes(event.type));
+  assert.deepEqual(timeline.map(event => event.data.message?.id ?? event.type), [
+    'turn/start', assistant.id, 'compaction/start', 'compaction/end', final.id, 'turn/end',
+  ]);
+});
+
+test('auto compaction without a boundary cannot report success on failure, fallback or closure', () => {
+  for (const status of ['failed', 'cancelled', 'closed', 'fallback']) {
+    const session = createTestSession('unfinished-' + status);
+    const history = createNativeWorkerHistory({ session, model });
+    history.sync({ entries: [user, { type: 'compaction', id: 'pending', at: tool.at }], session: { status: 'running' } });
+    if (status === 'closed') history.close();
+    else if (status === 'fallback') history.sync({ entries: [user, { ...assistant, partial: true }], task: { status: 'running' } });
+    else history.sync({ entries: [user], task: { status } });
+    const ends = entriesFor(session).filter(event => event.type === 'compaction/end');
+    assert.equal(ends.length, 1);
+    assert.ok(ends[0].data.error);
+    history.close();
+  }
+});
 
 test('external skill names replace IDs in sent bubbles and replay but keep editable queue references', async () => {
   const text = '@技能:ext_0123456789abcdef-ego-browser  查天气 @技能:anysearch\n保留 @技能:ext_example';
@@ -199,6 +265,31 @@ test('materializes Claude progress in DSH Session events and settles the same na
   });
   assert.equal(unassignedUsage.data.turn, 0);
   assert.equal(unassignedUsage.data.step, 0);
+});
+
+test('an unfinished stream cannot block the next reply while a retry is running', async t => {
+  for (const retry of [true, false]) {
+    const session = createTestSession('retry-' + retry);
+    const frames = [];
+    const history = createNativeWorkerHistory({ session, model, publishAssistantStream: frame => frames.push(frame) });
+    const runtime = { entries: new Map() };
+    const sync = (status = 'running') => history.sync({ entries: [user, ...runtime.entries.values()], session: { status } });
+    const output = createWorkerOutput({ runtime, signal: t.signal, publish: sync });
+    const observe = createSdkChatTranscript(new Set(), event => output.onMessage(event));
+    const send = event => observe({ type: 'stream_event', event });
+    await send({ type: 'message_start', message: { id: 'msg_old' } });
+    output.onGatewayReasoning({ id: 'msg_old', text: 'Checking' });
+    await send({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'Old' } });
+    if (retry) await observe({ type: 'system', subtype: 'api_retry' });
+    await send({ type: 'message_start', message: { id: 'msg_new' } });
+    await send({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'New' } });
+    assert.deepEqual(frames.filter(frame => frame.chunk?.type === 'text-delta').map(frame => frame.chunk.text), ['Old', 'New']);
+    await send({ type: 'message_stop' });
+    sync('completed');
+    const replies = entriesFor(session).filter(event => event.type === 'assistant/message');
+    assert.deepEqual(replies.map(event => [event.data.message.id, Boolean(event.data.interrupted)]),
+      [['assistant:msg_old', true], ['assistant:msg_new', false]]);
+  }
 });
 
 test('renders reasoning before tools and settles reasoning and text in a shared reply', () => {

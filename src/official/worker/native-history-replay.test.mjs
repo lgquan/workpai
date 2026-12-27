@@ -102,6 +102,45 @@ test('replayed interrupted reasoning keeps its aborted finish and cannot become 
   assert.equal(history.turnForMessage(reply.id), undefined);
 });
 
+test('a successful empty Read has a result before the live step closes and is never shown as interrupted', () => {
+  const session = createTestSession('history-empty-read');
+  const history = createNativeWorkerHistory({ session, projectQueue: true });
+  const read = { id: 'tool:read:native', type: 'tool', tool: 'Read', displayArgs: { limit: 58 },
+    assistantId: 'assistant:checking:native', state: 'completed', at: at(2), finishedAt: at(3) };
+  const next = { id: 'assistant:next:native', type: 'assistant', reasoning: 'Checking the full result', at: at(4) };
+  const live = { status: 'running' };
+  history.sync({ entries: [user, { ...read, state: 'running', finishedAt: undefined }], session: live });
+  history.sync({ entries: [user, read], session: live });
+  const entries = [user, read, next];
+  history.sync({ entries, session: live });
+  const step = events(session, 'step/end')[0];
+  assert.ok(step);
+  const result = events(session, 'tool/result').find(event => event.data.message.toolCallId === read.id);
+  assert.ok(result && result.seq < step.seq, 'closing a step without its Read result shows Interrupted: interrupted');
+  assert.equal(result.data.message.isError, false);
+  assert.deepEqual(result.data.message.content, []);
+  history.sync({ entries, session: { status: 'completed' } });
+  assert.equal(events(session, 'tool/result').length, 1);
+});
+
+test('steering preserves late tool output, empty failures and parallel calls still running', () => {
+  const session = createTestSession('history-steered-results');
+  const history = createNativeWorkerHistory({ session, projectQueue: true });
+  const read = { id: 'tool:read:native', type: 'tool', tool: 'Read', state: 'completed', at: at(3), finishedAt: at(4) };
+  const failure = { ...read, id: 'tool:failed:native', state: 'failed' };
+  const parallel = { ...read, id: 'tool:pending:native', state: 'running', finishedAt: undefined };
+  const live = { status: 'running' };
+  history.sync({ entries: [user, read, failure, parallel], session: live });
+  const followup = { ...user, id: 'user:more', steeredAfter: 'ask', at: at(2), text: 'Also check the logs' };
+  const entries = [user, followup, { ...read, text: 'Project notes' }, failure];
+  history.sync({ entries: [...entries, parallel], session: live });
+  const results = () => events(session, 'tool/result').map(({ data: { message } }) =>
+    [message.toolCallId, message.isError, message.content[0]?.text]);
+  assert.deepEqual(results(), [[read.id, false, 'Project notes'], [failure.id, true, undefined]]);
+  history.sync({ entries: [...entries, { ...parallel, state: 'completed', text: 'Done' }], session: live });
+  assert.deepEqual(results().at(-1), [parallel.id, false, 'Done']);
+});
+
 test('a tool interruption is final when explicitly reported or when the turn stops without a result', () => {
   const session = createTestSession('history-tool-stop');
   const history = createNativeWorkerHistory({ session });

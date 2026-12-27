@@ -2,19 +2,24 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage } from 'node:http';
 import { listenFetchCompatiblePort } from '../fetch-port.js';
 import { isXiaomiReasoningRoute, usesChatReasoningReplay } from './gateway-chat.js';
+import type { WorkerProtocol } from './models.js';
+import { createResponsesReplay, type ResponsesReplay } from './gateway-responses-replay.js';
+import { responsesEndpoint } from './gateway-responses-endpoint.js';
+import { forwardResponses } from './gateway-forward-responses.js';
 import { apiError, json } from './gateway-errors.js';
 import { forwardChat, type ChatForwardOptions } from './gateway-forward-chat.js';
 import { forwardMessages, type MessagesForwardOptions } from './gateway-forward-messages.js';
 import type { GatewayForwardOptions } from './gateway-http.js';
 
-export interface WorkerGatewayOptions extends Omit<GatewayForwardOptions, 'upstream' | 'scope'> {
+export interface WorkerGatewayOptions extends Omit<GatewayForwardOptions, 'upstream' | 'scope' | 'canUseSkill'> {
   baseUrl: string;
-  protocol?: 'openai-completions' | 'anthropic-messages';
+  protocol?: WorkerProtocol;
   auth?: MessagesForwardOptions['auth'];
   acceptsImages?: boolean;
   signal?: AbortSignal;
   captureNativeUsage?: boolean;
   reasoning?: string | { effort: string };
+  responsesReplay?: ResponsesReplay;
   reasoningReplay?: Map<string, string>;
   onReasoning?: ChatForwardOptions['onReasoning'];
   onReasoningEnd?: (event: { id: string | undefined; text: string; replay?: Map<string, string> }) => unknown;
@@ -23,6 +28,7 @@ export interface WorkerGatewayOptions extends Omit<GatewayForwardOptions, 'upstr
 export interface WorkerGateway {
   baseUrl: string;
   apiKey: string;
+  setSkillFilter(filter: (name: string) => boolean): void;
   close(): Promise<void>;
 }
 
@@ -57,18 +63,20 @@ function authenticated(request: IncomingMessage, secret: Buffer): boolean {
 export async function startWorkerGateway({
   baseUrl, apiKey, model, maxTokens, acceptsImages = false, signal, onUsage, onModelActivity, onRequest, onReceipt,
   protocol = 'openai-completions', auth = 'api-key', captureNativeUsage = false, reasoning,
-  reasoningReplay = new Map<string, string>(), onReasoning, onReasoningEnd, onReasoningRejection, excludedTools,
+  responsesReplay, reasoningReplay = new Map<string, string>(), onReasoning, onReasoningEnd, onReasoningRejection, excludedTools,
 }: WorkerGatewayOptions): Promise<WorkerGateway> {
   const messages = protocol === 'anthropic-messages';
-  if (!messages && protocol !== 'openai-completions') throw new TypeError('模型协议无效。');
-  const upstream = modelEndpoint(baseUrl);
-  if (!messages) {
+  const chat = protocol === 'openai-completions';
+  if (!messages && !chat && protocol !== 'openai-responses') throw new TypeError('模型协议无效。');
+  const endpoint = modelEndpoint(baseUrl);
+  const upstream = protocol === 'openai-responses' ? responsesEndpoint(endpoint.href) : endpoint;
+  if (!messages && (typeof model !== 'string' || !model.trim())) throw new TypeError('模型不能为空。');
+  if (chat) {
     const path = upstream.pathname.replace(/\/+$/, '');
     if (!path.endsWith('/chat/completions')) upstream.pathname = `${path}/chat/completions`;
-    if (typeof model !== 'string' || !model.trim()) throw new TypeError('模型不能为空。');
   }
-  const xiaomi = !messages && isXiaomiReasoningRoute(model, upstream);
-  const replayThinking = !messages && usesChatReasoningReplay(model, upstream, reasoning);
+  const xiaomi = chat && isXiaomiReasoningRoute(model, upstream);
+  const replayThinking = chat && usesChatReasoningReplay(model, upstream, reasoning);
   if (maxTokens !== undefined && (!Number.isSafeInteger(maxTokens) || maxTokens < 1)) {
     throw new TypeError('模型的输出 Token 上限无效。');
   }
@@ -79,7 +87,9 @@ export async function startWorkerGateway({
   const expected = Buffer.from(secret);
   const active = new Set<Promise<void>>();
   const chatFormat = { singleSystem: false };
+  if (protocol === 'openai-responses') responsesReplay ??= createResponsesReplay();
   let pendingReplay = Promise.resolve();
+  let canUseSkill: GatewayForwardOptions['canUseSkill'];
 
   const finishReasoning: NonNullable<ChatForwardOptions['finishReasoning']> = (id, text, toolIds, replayText, requestSignal) => {
     if (replayText === undefined || !toolIds.length) {
@@ -116,14 +126,24 @@ export async function startWorkerGateway({
     }
     const shared: GatewayForwardOptions = {
       upstream, model, apiKey, maxTokens, scope: scope.signal, onUsage, onModelActivity, onRequest, onReceipt,
-      onReasoningRejection, excludedTools,
+      onReasoningRejection, excludedTools, canUseSkill,
     };
-    const operation = messages
-      ? forwardMessages(request, response, { ...shared, captureNativeUsage, auth, path })
-      : forwardChat(request, response, {
+    let operation: Promise<void>;
+    if (messages) {
+      operation = forwardMessages(request, response, { ...shared, captureNativeUsage, auth, path });
+    } else if (chat) {
+      operation = forwardChat(request, response, {
         ...shared, acceptsImages, reasoning, reasoningReplay, onReasoning, chatFormat,
         finishReasoning: onReasoningEnd || replayThinking ? finishReasoning : undefined,
       });
+    } else if (responsesReplay) {
+      operation = forwardResponses(request, response, {
+        ...shared, acceptsImages, reasoning, onReasoning, onReasoningEnd, responsesReplay,
+      });
+    } else {
+      json(response, 400, apiError('invalid_request_error', '模型协议无效。'));
+      return;
+    }
     active.add(operation);
     operation.then(() => active.delete(operation), () => active.delete(operation));
   });
@@ -144,5 +164,6 @@ export async function startWorkerGateway({
     await close();
     signal.throwIfAborted();
   }
-  return { baseUrl: `http://${host}:${port}`, apiKey: secret, close };
+  return { baseUrl: `http://${host}:${port}`, apiKey: secret, close,
+    setSkillFilter(filter) { canUseSkill = filter; } };
 }

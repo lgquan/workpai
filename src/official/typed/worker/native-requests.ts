@@ -38,6 +38,7 @@ export interface WorkerRequestAdapters<View extends WorkerRequestView> {
     sessions: { get(id: string): Session | undefined; flush(session: Session): Promise<boolean> };
   };
   workers: {
+    validateWorkerModel(selection: ModelSelection): Promise<void>;
     updateProjectQueue(input: Scope & { itemId: string; action: QueueAction }): Promise<unknown>;
     createWorkerSession(input: Scope & {
       id: string; resumeFrom: string; resumeLanguage?: string; fromProjectComposer: true;
@@ -48,6 +49,7 @@ export interface WorkerRequestAdapters<View extends WorkerRequestView> {
   resolveModel: ResolveModel;
   projectClaudeSessionPrefix: string;
   isWorker(id: string): boolean;
+  isProjectSession(id: string, signal: AbortSignal): Promise<boolean>;
   requireActiveView(id: string): View;
   schedule(view: View): void;
   setModel(view: View, model: ModelSelection): void;
@@ -91,7 +93,9 @@ export async function handleWorkerRequest<View extends WorkerRequestView>(
   const input = command ? args : objectRecord(args.request ?? args);
   if (!input) return;
   const id = command ? args.agentId : subagent ? input.childSessionId : input.sessionId;
-  if (typeof id !== 'string' || !adapters.isWorker(id)) return;
+  if (typeof id !== 'string') return;
+  const worker = adapters.isWorker(id);
+  if (!worker && method !== selectModelMethod) return;
   if (command && !id.startsWith(adapters.projectClaudeSessionPrefix)) return;
   const line = args.line;
   if (method === executeCommandMethod && (typeof line !== 'string' || !/^\/plan(?:\s|$)/u.test(line))) return;
@@ -103,6 +107,24 @@ export async function handleWorkerRequest<View extends WorkerRequestView>(
   const { ctx, workers, requireActiveView, schedule, setModel, submitPrompt, resolveModel } = adapters;
   try {
     if (request.headers.get('sec-fetch-site')?.toLowerCase() === 'cross-site') throw new WorkerError('请求来源无效。', 403);
+    if (method === selectModelMethod) {
+      // The DSH picker may address either the transient Worker view or the original project session.
+      if (!worker && !await adapters.isProjectSession(id, request.signal)) return;
+      const view = worker ? requireActiveView(id) : undefined;
+      if (view && !view.direct) throw new WorkerError('请在主会话选择模型。');
+      if (!isModelSelection(input)) throw new Error('Invalid model selection.');
+      const { provider, model, reasoningEffort } = input;
+      const selection = { provider, model, ...(reasoningEffort !== undefined && { reasoningEffort }) };
+      await workers.validateWorkerModel(selection);
+      request.signal.throwIfAborted();
+      if (!view) return; // Let DSH apply its usual selection and persistence to the original session.
+      if (requireActiveView(id) !== view) throw new WorkerError('此会话入口已失效，请重新打开。', 404);
+      const result = await ctx.sessionController.selectModel({ ...selection, sessionId: view.scope.conversationId });
+      const parent = ctx.sessions.get(view.scope.conversationId);
+      if (!parent || !await ctx.sessions.flush(parent)) throw new WorkerError('项目会话的模型选择尚未保存。', 503);
+      setModel(view, result.selected);
+      return accepted(result);
+    }
     const view = requireActiveView(id);
     if (method === listCommandsMethod) {
       schedule(view);
@@ -117,15 +139,6 @@ export async function handleWorkerRequest<View extends WorkerRequestView>(
       const commandId = randomUUID();
       await submitPrompt(view, [...args.submittedAttachments, { type: 'text', text: line }], commandId, request.signal);
       return accepted({ commandId, result: { kind: 'success' } });
-    }
-    if (method === selectModelMethod) {
-      if (!view.direct) throw new WorkerError('请在主会话选择模型。');
-      if (!isModelSelection(input)) throw new Error('Invalid model selection.');
-      const result = await ctx.sessionController.selectModel({ ...input, sessionId: view.scope.conversationId });
-      const parent = ctx.sessions.get(view.scope.conversationId);
-      if (!parent || !await ctx.sessions.flush(parent)) throw new WorkerError('项目会话的模型选择尚未保存。', 503);
-      setModel(view, result.selected);
-      return accepted(result);
     }
     if (method === updateQueueMethod) {
       if (!view.direct) return;

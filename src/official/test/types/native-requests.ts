@@ -17,6 +17,9 @@ const nativeServices: WorkerRequestAdapters<WorkerRequestView & { agent: Agent }
 const response: Response | undefined = await handleWorkerRequest(request, 'session/prompt', adapters);
 void [nativeServices, response];
 adapters.setModel(view, { ...model, reasoningEffort: 'high' });
+adapters.workers.validateWorkerModel({ ...model, reasoningEffort: 'high' });
+// @ts-expect-error Native preflight requires the model ID as well as a provider.
+adapters.workers.validateWorkerModel({ provider: 'responses' });
 adapters.submitPrompt(view, [], 'id', request.signal, 'steer');
 const item = { ...view.scope, itemId: 'user:id' };
 adapters.workers.updateProjectQueue({ ...item, action: { kind: 'edit', content: [{ type: 'text', text: 'updated' }] } });

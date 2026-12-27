@@ -28,6 +28,21 @@ test('skill publishing is admitted only for an explicit current user request', (
   assert.equal(forwardedSkillRequest({ ...message('给我做个技能'), source: { kind: 'user', rpcId: 'screen-voice-123' } }), '');
 });
 
+test('save as a skill admits explicit Chinese and English requests but not file saves or withdrawals', () => {
+  for (const text of ['把周报流程和模板保存为技能', '请帮我把这个流程保存为一个技能。', '请把周报总结流程保存为技能。',
+    '把更新检查流程保存为技能，保留这份模板。', 'Save the build and deploy workflow as a skill.',
+    'Save this weekly report workflow as a skill and include the template.', 'Please save it as a skill.']) {
+    assert.deepEqual(requestedSkillActions(text), ['list', 'read', 'create'], text);
+  }
+  for (const text of ['不要把周报保存为技能', '把周报保存为技能。算了，先不保存。', '如何把这个流程保存为技能？',
+    '把流程保存为技能说明.md', '把这个技能保存为文件', '请解释“把周报保存为技能”', '保存为 SKILL.md',
+    'Save this skill as a file.', 'Save it as a skill.md', 'Save the report as a skill?', 'Do not save it as a skill.',
+    '把周报生成流程保存为技能。算了，先不保存。', 'Save this build workflow as a skill.md',
+    'Save this build workflow as a skill. Never mind.', 'The example says: Save it as a skill.']) {
+    assert.equal(requestedSkillActions(text).includes('create'), false, text);
+  }
+});
+
 test('delegated installs complete only with an actual receipt for the user-selected skill', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'workpai-skill-install-receipt-')));
   const workspace = join(root, 'workspace');

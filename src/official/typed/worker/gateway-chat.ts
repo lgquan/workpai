@@ -99,6 +99,7 @@ export type ChatStreamEventName = ChatStreamEvent[0];
 export type ChatStreamOutputKind = 'text' | 'tool' | 'reasoning';
 export interface ChatReasoningSink {
   fragment(id: string | undefined, content: string): unknown;
+  flush?(): void;
   complete(id: string | undefined, toolIds: string[]): unknown;
 }
 export type ChatStreamSend = (...args: ChatStreamEvent) => void | Promise<void>;
@@ -545,8 +546,9 @@ export async function streamChatResponse(
     });
     const outputKind: ChatStreamOutputKind | undefined = fragment ? 'text'
       : hasToolOutput ? 'tool' : thinking ? 'reasoning' : undefined;
-    if (outputKind) onOutput?.(arrivedAt, outputKind);
     if (thinking) reasoning?.fragment(id, thinking);
+    if (fragment || hasToolOutput) reasoning?.flush?.();
+    if (outputKind) onOutput?.(arrivedAt, outputKind);
     if (fragment) {
       if (!textStarted) {
         textStarted = true;

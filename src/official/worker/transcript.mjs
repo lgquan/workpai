@@ -155,7 +155,7 @@ function conversationEntry(row, sessionId, workspace) {
 }
 
 function displayRows(bytes, sessionId, workspace, signal, messagesOnly, state) {
-  const { rows, seen, shownBlocks, manualCompactions } = state;
+  const { rows, seen, shownBlocks, manualCompactions, autoCompactions } = state;
   let offset = 0;
   while (offset < bytes.length) {
     signal?.throwIfAborted();
@@ -169,12 +169,21 @@ function displayRows(bytes, sessionId, workspace, signal, messagesOnly, state) {
     }
     let row;
     try { row = JSON.parse(bytes.toString('utf8', start, end)); } catch { continue; }
-    if (manualCompactions && row?.type === 'system' && row.subtype === 'compact_boundary'
+    if ((manualCompactions || autoCompactions) && row?.type === 'system' && row.subtype === 'compact_boundary'
         && row.sessionId === sessionId && typeof row.cwd === 'string' && isAbsolute(row.cwd)
-        && relative(workspace, row.cwd) === '' && !row.isSidechain && row.compactMetadata?.trigger === 'manual') {
-      const { postTokens } = row.compactMetadata;
-      const at = timestamp(row.timestamp);
-      if (at && Number.isSafeInteger(postTokens) && postTokens >= 0) manualCompactions.push({ at, usedTokens: postTokens });
+        && relative(workspace, row.cwd) === '' && !row.isSidechain && !row.parentToolUseId) {
+      const { trigger, postTokens, durationMs } = row.compactMetadata ?? {};
+      const finishedAt = timestamp(row.timestamp);
+      if (!finishedAt) continue;
+      if (trigger === 'manual' && Number.isSafeInteger(postTokens) && postTokens >= 0) {
+        manualCompactions?.push({ at: finishedAt, usedTokens: postTokens });
+      } else if (autoCompactions && trigger === 'auto' && isId(row.uuid)) {
+        const end = Date.parse(finishedAt);
+        const at = Number.isSafeInteger(durationMs) && durationMs > 0 && durationMs <= end
+          ? new Date(end - durationMs).toISOString() : finishedAt;
+        autoCompactions.set(row.uuid, { id: row.uuid, at, finishedAt });
+      }
+      continue;
     }
     if (!conversationEntry(row, sessionId, workspace) || seen.has(row.uuid)) continue;
     const at = timestamp(row.timestamp);
@@ -298,7 +307,8 @@ async function boundary(file, offset) {
   return bytes.subarray(0, bytesRead);
 }
 
-export async function readClaudeTranscript({ configDir, workspace, sessionId, signal, onManualCompact, messagesOnly = false, forMemory, forSource, cache, recoveryInputId }) {
+export async function readClaudeTranscript({ configDir, workspace, sessionId, signal, onManualCompact, onAutoCompact,
+  messagesOnly = false, forMemory, forSource, cache, recoveryInputId }) {
   signal?.throwIfAborted();
   if (forSource) messagesOnly = true;
   if (typeof sessionId !== 'string' || !sessionIdPattern.test(sessionId)
@@ -329,7 +339,8 @@ export async function readClaudeTranscript({ configDir, workspace, sessionId, si
       && (previous.offset < entry.size || previous.mtimeMs === entry.mtimeMs)
       && (await boundary(file, previous.offset)).equals(previous.boundary);
     const state = matches ? previous : { forSource, offset: 0, rows: new Map(), seen: new Set(), shownBlocks: new Set(),
-      remainder: Buffer.alloc(0), skipping: false, manualCompactions: views || onManualCompact ? [] : undefined };
+      remainder: Buffer.alloc(0), skipping: false, manualCompactions: views || onManualCompact ? [] : undefined,
+      autoCompactions: views || onAutoCompact ? new Map() : undefined };
     await scanTranscript(file, entry.size, sessionId, cwd, signal, messagesOnly || forMemory, state);
     signal?.throwIfAborted();
     // Claude normally appends complete newline-terminated records. Preserve the
@@ -346,6 +357,7 @@ export async function readClaudeTranscript({ configDir, workspace, sessionId, si
       views.set(path, state);
     }
     if (!forMemory && onManualCompact) for (const sample of state.manualCompactions) onManualCompact(sample);
+    if (!messagesOnly && !forMemory && onAutoCompact) for (const sample of state.autoCompactions.values()) onAutoCompact(sample);
     return [...state.rows.values()];
   } catch (error) {
     if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error?.code)) return [];

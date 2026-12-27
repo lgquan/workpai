@@ -71,6 +71,7 @@ export function createExecutionStatus({
   let modelError: ModelFailure | undefined;
   let modelRequest: ModelRequest | undefined;
   let sawOutput = false;
+  let interruptedBeforeOutput = false;
   let transient: string | undefined;
   let requests = 0;
   let sdkRetries = 0;
@@ -84,10 +85,11 @@ export function createExecutionStatus({
     runtime.lastActivityAt = at;
     if (runtime.waitingForWrite && stage !== 'stopping') stage = 'waiting-workspace-write';
     const previous = runtime.execution;
+    const reason = details.retryReason ?? modelRequest?.retryReason ?? modelError?.diagnostic;
     runtime.execution = stage ? {
       stage, since: previous?.stage === stage ? previous.since : at,
       updatedAt: at, ...(details.attempt !== undefined && { attempt: details.attempt, maxAttempts: details.maxAttempts, retryAt: details.retryAt }),
-      ...(stage === 'retrying-model' && { retryReason: details.retryReason ?? modelRequest?.retryReason ?? modelError?.diagnostic }),
+      ...(stage === 'retrying-model' && { retryReason: reason === 'stream-interrupted' && interruptedBeforeOutput ? 'retry' : reason }),
       ...(modelRequest?.stage === stage && { requestStartedAt: modelRequest.startedAt }),
     } : undefined;
     publish();
@@ -122,6 +124,11 @@ export function createExecutionStatus({
       if (event.type === 'end') {
         const fallbackRejected = modelRequest.nonStreaming && event.httpStatus === 400 && !modelError;
         const diagnostic = event.diagnostic ?? (fallbackRejected ? modelRequest.retryReason : undefined);
+        // The retry label concerns this request. Keep the turn-wide output guard and original diagnostic intact.
+        if (event.diagnostic || !fallbackRejected) {
+          interruptedBeforeOutput = diagnostic === 'stream-interrupted'
+            && (modelRequest.stage === 'waiting-model' || modelRequest.stage === 'retrying-model');
+        }
         modelRequest = undefined;
         if (diagnostic && Object.hasOwn(modelFailures, diagnostic)) modelError = { ...modelFailures[diagnostic], diagnostic };
         if (event.httpStatus === 402) modelError = {

@@ -4,9 +4,10 @@ import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { parseSpeechTags } from 'voice/call-text';
 
 import { createTestSession } from '../test/session-fixture.mjs';
@@ -184,7 +185,8 @@ function bundledProjectSkill(name) {
   };
   if (name === windowsDiagnosisSkill && process.platform === 'win32') return {
     name, provider: 'dsh-windows-acl', source: 'bundled', invocation, content: 'Windows diagnosis instructions',
-    resourceBase: { kind: 'directory', path: resolve('node_modules/@deepseek-ai/dsh-sandbox-windows-acl/assets', name) },
+    resourceBase: { kind: 'directory', path: fileURLToPath(new URL(`./assets/${name}`,
+      import.meta.resolve('@deepseek-ai/dsh-sandbox-windows-acl/package.json'))) },
   };
 }
 
@@ -255,28 +257,34 @@ test('project defaults ignore namesakes and do not enable Windows diagnosis in r
 
 test('the default Windows diagnostic requires approval even with full access and returns a report',
   { skip: process.platform !== 'win32', timeout: 15_000 }, async t => {
-    const ready = Promise.withResolvers();
-    const outcome = Promise.withResolvers();
+    let result, failure;
     const fixture = await workerFixture(t, async input => {
-      ready.resolve(typeof input.diagnoseWindows);
-      await input.onEvent({ type: 'started', sessionId: sdkSession });
-      await assert.rejects(input.diagnoseWindows('../other', input.signal), /当前工作区内/u);
-      await assert.rejects(input.diagnoseWindows('declined', input.signal), /未获批准/u);
-      outcome.resolve(await input.diagnoseWindows('approved', input.signal));
-      return { sessionId: sdkSession, text: 'Done' };
+      try {
+        assert.equal(typeof input.diagnoseWindows, 'function');
+        await input.onEvent({ type: 'started', sessionId: sdkSession });
+        await assert.rejects(input.diagnoseWindows('../other', input.signal), /当前工作区内/u);
+        await assert.rejects(input.diagnoseWindows('declined', input.signal), /未获批准/u);
+        result = await input.diagnoseWindows('approved', input.signal);
+        return { sessionId: sdkSession, text: 'Done' };
+      } catch (error) {
+        // The user-facing Worker failure hides the original assertion or script error.
+        failure = error;
+        throw error;
+      }
     }, { listProjectSkills: bundledSummaries });
     const scope = { conversationId: 'session-main', workerId: projectWorkerId, cwd: fixture.workspace };
     await mkdir(join(fixture.workspace, 'declined'));
     await mkdir(join(fixture.workspace, 'approved'));
     await fixture.service.saveSessionWorker(scope.conversationId, scope.workerId, scope.cwd, { access: 'full-access' }, true);
     const id = randomUUID();
-    await fixture.service.createWorkerSession({ ...scope, id, text: '请诊断 Windows 工作区意外拒绝写入的问题',
-      fromProjectComposer: true, resolveModel: () => selectedModel });
-    assert.equal(await ready.promise, 'function');
+    const task = fixture.service.runProjectWorker({ ...scope, id, text: '请诊断 Windows 工作区意外拒绝写入的问题',
+      fromProjectComposer: true, resolveModel: () => selectedModel, signal: t.signal });
     for (const [directory, decision] of [['declined', 'deny'], ['approved', 'allow']]) {
       let approval;
       while (!approval) {
-        approval = (await fixture.service.snapshot(scope.conversationId, scope.cwd)).workerApprovals?.[projectWorkerId]?.[0];
+        const view = await Promise.race([task, fixture.service.snapshot(scope.conversationId, scope.cwd)]);
+        if ('status' in view) assert.fail(failure ?? `Worker ended before the ${directory} approval: ${view.message ?? view.status}`);
+        approval = view.workerApprovals?.[projectWorkerId]?.[0];
         if (!approval) await delay(20, undefined, { signal: t.signal });
       }
       assert.equal(approval.tool, 'WindowsSandboxDiagnosis');
@@ -284,7 +292,9 @@ test('the default Windows diagnostic requires approval even with full access and
       assert.equal(approval.scope, scope.cwd);
       await fixture.service.decideFileApproval({ id: approval.id, conversationId: scope.conversationId, cwd: scope.cwd, decision });
     }
-    const result = await outcome.promise;
+    const reply = await task;
+    assert.ifError(failure);
+    assert.equal(reply.status, 'completed', reply.message);
     assert.ok(result.report.startsWith(result.reportDirectory));
     assert.match(await readFile(result.report, 'utf8'), /"kind":"summary"/u);
     await workerStatus(fixture.request, `${sessionPath(scope.conversationId, scope.workerId)}/${id}`, 'completed');
@@ -402,6 +412,28 @@ test('project continuation targets the last stopped turn once and hands off evid
       ['aborted', 'error', 'completed']);
   }
   await assert.rejects(resume(randomUUID(), second), { status: 409 });
+});
+
+test('an oversized project request keeps its entire catalog on the one fresh session retry and explains the limit', async t => {
+  const requests = [];
+  const f = await workerFixture(t, async input => {
+    requests.push({ sessionId: input.sessionId, catalog: input.projectSkills.catalog });
+    if (requests.length > 1) throw new ClaudeContextWindowError(true);
+    await input.onEvent({ type: 'started', sessionId: sdkSession });
+    return { text: 'OK', sessionId: sdkSession };
+  }, { workerOnly: true });
+  const path = join(f.dataRoot, 'workers', 'claude', 'skills', 'summary');
+  const description = 'Long '.repeat(600).trim();
+  await mkdir(path, { recursive: true });
+  await writeFile(join(path, 'SKILL.md'), `---\nname: summary\ndescription: ${description}\n---\nRead later.`);
+  const send = text => f.service.runProjectWorker({ conversationId: 'session-main', cwd: f.workspace,
+    resolveModel: () => selectedModel, id: randomUUID(), text });
+  assert.equal((await send('Hello')).status, 'completed');
+  const rejected = await send('Continue');
+  assert.equal(rejected.status, 'failed');
+  assert.deepEqual(requests.map(call => call.sessionId), [undefined, sdkSession, undefined]);
+  for (const call of requests) assert.deepEqual(call.catalog, [{ id: 'summary', name: 'summary', source: 'personal', description }]);
+  assert.match(rejected.message, /更大.*上下文.*停用.*技能/u);
 });
 
 test('project continuation retains the request and accepted steering when the SDK rejects its prior session', { timeout: 5000 }, async t => {
@@ -1095,10 +1127,7 @@ test('WorkPai Worker inspects and updates disabled skills on request without mak
     } else if (input.prompt === '卸载这个技能') {
       await manage({ action: 'remove', id });
     } else {
-      assert.deepEqual((await manage({
-        action: 'search', query: `${id}, 项目, 交付, 变更, 工程, project, delivery, changes, engineering, release`,
-        nextStep: '项目验证, 验收, 回归, 核对, 确认, verification, acceptance, regression, inspection, confirmation',
-      })).skills, []);
+      assert.deepEqual(input.projectSkills.catalog, []);
       await assert.rejects(manage({ action: 'read', id }), { status: 404 });
     }
     return { text: '已核对', sessionId: sdkSession };
@@ -1276,6 +1305,27 @@ test('a repeated failure clears on successful edits, and only observed delivery 
   });
   assert.equal(read().verification, before.verification);
   assert.equal((await fixture.service.readWorkerSession(scope)).task.verification, before.verification);
+});
+
+test('only the registered project conversation exposes Worker panel rows, including settled agents', async t => {
+  let standalone = false;
+  const fixture = await workerFixture(t, async input => {
+    await input.onEvent({ type: 'started', sessionId: sdkSession });
+    await input.onEvent({ type: 'chat-input', id: input.promptId });
+    await input.onEvent({ type: 'subagent', id: 'child', state: 'completed', label: 'Check worktree' });
+    return { sessionId: sdkSession, text: 'done' };
+  }, { isStandalone: () => standalone });
+  const scope = { cwd: fixture.workspace, conversationId: 'session-main', workerId: projectWorkerId };
+  const id = randomUUID();
+  await fixture.service.createWorkerSession({ ...scope, id, text: 'Check', resolveModel: () => selectedModel });
+  for (let i = 0; i < 100 && !fixture.service.projectRun(scope.cwd, scope.conversationId, id)?.reply; i++) await delay(10);
+  const read = extra => fixture.service.readWorkerSession({ ...scope, includePanel: true, ...extra });
+  assert.deepEqual((await read()).panelActivities.map(row => [row.label, row.state]), [['Check worktree', 'completed']]);
+  assert.equal((await read({ conversationId: 'session-unused' })).panelActivities, undefined);
+  assert.equal((await read({ metadataOnly: true })).panelActivities, undefined);
+  assert.equal((await fixture.service.readWorkerSession(scope)).panelActivities, undefined);
+  standalone = true;
+  assert.equal((await read()).panelActivities, undefined);
 });
 
 test('a project stays active until dependent background runs settle, persisting each run and only one reply', async t => {
@@ -1884,6 +1934,37 @@ test('settings advice uses only available model choices and independent review g
   }
 });
 
+test('an install receipt allows immediate use and a later catalog cannot override revocation', async t => {
+  const fixture = await workerFixture(t, async input => {
+    const skills = bindClaudeSkills(skillFiles).createClaudeSkills({
+      configRoot: input.configDir, skills: input.skills, projectSkills: input.projectSkills,
+      signal: input.signal, reloadSkills: () => undefined,
+    });
+    try {
+      await skills.mount();
+      if (input.prompt.startsWith('从市场安装')) {
+        assert.deepEqual(input.projectSkills.catalog, []);
+        const receipt = await input.skillManager({ action: 'install', scope: 'market', id: 'tdd' });
+        assert.equal(receipt.status, 'installed');
+        assert.equal((await skills.useSkill(receipt.id)).id, 'tdd');
+        assert.equal(skills.hasSkill('tdd'), true);
+      } else {
+        assert.deepEqual(input.projectSkills.catalog.map(row => row.id), ['tdd']);
+        assert.equal(skills.hasSkill('tdd'), true);
+        await fixture.service.setMarketSkill(false, 'tdd');
+        assert.equal(skills.hasSkill('tdd'), false);
+        await assert.rejects(skills.useSkill('tdd'), /未启用/u);
+      }
+    } finally { await skills.close(); }
+    return { text: '已核对' };
+  }, { workerOnly: true });
+  for (const text of ['从市场安装 tdd。安装后立即使用它。', '核对当前技能']) {
+    const result = await fixture.service.runProjectWorker({ conversationId: 'session-main', cwd: fixture.workspace,
+      resolveModel: () => selectedModel, id: randomUUID(), text });
+    assert.equal(result.status, 'completed', JSON.stringify(result));
+  }
+});
+
 test('a market choice authorizes only the selected ID for the current turn', async t => {
   const fixture = await workerFixture(t, async ({ prompt, promptId, signal, requestUserQuestions, skillManager }) => {
     const install = id => skillManager({ action: 'install', scope: 'market', id });
@@ -2219,14 +2300,11 @@ test('external skills mount for the requested turn even when listed tools are ab
       const session = await skills.mount();
       calls.push(input.skills);
       assert.deepEqual(session.mountedCatalog, []);
-      const result = await input.skillManager({
-        action: 'search', query: 'subtitles, 字幕, 断句, 编辑, 播放器, 字幕轴, caption, transcript, timeline, translation',
-        nextStep: '翻译, 时间轴, 验证, 校对, 修复, translate, inspect, check, proofread, export',
-      });
+      assert.deepEqual(input.projectSkills.catalog, input.prompt === '已停用' ? [] : [
+        { id, name: 'subtitles', source: 'external', description: 'Check subtitles' },
+      ]);
       const inventory = await input.skillManager({ action: 'list' });
       if (input.prompt === '启用后使用') {
-        assert.deepEqual(result.skills.map(row => [row.id, row.name]), [[id, 'subtitles']]);
-        assert.equal(result.skills[0].path, undefined);
         assert.equal(inventory.skills.find(row => row.id === id).enabled, true);
         assert.equal(inventory.skills.find(row => row.id === id).external, true);
         assert.match((await input.skillManager({ action: 'read', id })).markdown, /External instructions/u);
@@ -2238,7 +2316,6 @@ test('external skills mount for the requested turn even when listed tools are ab
         assert.equal(await readFile(join(previousPath, 'references', 'example.md'), 'utf8'), 'Examples');
         assert.ok((await readFile(join(previousPath, 'SKILL.md'), 'utf8')).includes('name: ' + id));
       } else if (input.prompt === '已停用') {
-        assert.deepEqual(result.skills, []);
         assert.ok(!inventory.skills.some(row => row.id === id));
         await assert.rejects(input.skillManager({ action: 'read', id }));
         await assert.rejects(skills.useSkill(id));
@@ -2311,21 +2388,21 @@ test('external skill grants pin the reviewed version across junction and metadat
 
 test('the system skills tab is read-only and independent of personal skills, including namesakes', async t => {
   const fixture = await workerFixture(t, async input => {
-    const matches = await input.skillManager({
-      action: 'search', query: 'skill-creator, skill-installer, 创建技能, 安装技能, 技能包, skill, install, create, import, author, office, diagnose-windows-sandbox-acl',
-      nextStep: '下载, 导入, 安装, 创建, 编写, download, import, install, create, write',
-    });
-    assert.deepEqual(matches.skills, []);
+    assert.deepEqual(input.projectSkills.catalog, []);
     return { text: '已核对', sessionId: sdkSession };
   }, { workerOnly: true });
   const catalog = async () => (await fixture.request('/skill-market')).json();
   const { systemSkills, skills } = await catalog();
   assert.deepEqual(systemSkills.map(skill => skill.id),
-    ['skill-creator', 'skill-installer', 'office', windowsDiagnosisSkill, 'computer-use', 'workpai-help', 'task-settings', 'independent-review']);
+    ['skill-creator', 'skill-installer', 'office', windowsDiagnosisSkill, 'computer-use', 'workpai-help', 'task-settings', 'independent-review',
+      'run', 'dataviz', 'code-review', 'simplify']);
+  const sdkSkills = systemSkills.filter(skill => skill.source === 'claude-sdk');
+  assert.deepEqual(sdkSkills.map(skill => skill.name), ['run', 'dataviz', 'code-review', 'simplify']);
   assert.ok(systemSkills.every(skill => !('onDemand' in skill)));
   assert.ok(systemSkills.every(skill => skill.name && skill.description && skill.markdown.trim()));
   assert.ok(systemSkills.slice(0, 2).every(skill => skill.markdown.includes('manage_skills')));
-  assert.ok(!skills.some(skill => skill.installed || systemSkills.some(system => system.id === skill.id)));
+  assert.ok(!skills.some(skill => skill.installed || skill.source === 'claude-sdk'));
+  assert.deepEqual(skills.filter(skill => systemSkills.some(system => system.id === skill.id)).map(skill => skill.id), ['code-review']);
   assert.equal((await fixture.request('/skill-market?id=skill-creator', 'DELETE')).status, 404);
   const result = await fixture.service.runProjectWorker({ conversationId: 'session-main', cwd: fixture.workspace,
     resolveModel: () => selectedModel, id: randomUUID(), text: '查找个人技能' });
@@ -2342,17 +2419,13 @@ test('the system skills tab is read-only and independent of personal skills, inc
 test('a project remembers used skills only for that conversation, across restart and global toggles', async t => {
   const calls = [];
   const id = 'layout-check';
-  const layoutSearch = {
-    action: 'search', query: `${id}, 页面布局, 前端, 窄屏, 响应式, page layout, frontend, narrow viewport, responsive design, mobile UI`,
-    nextStep: '布局验收, 断点检查, 核对对齐, 确认溢出, 验证可读性, layout validation, breakpoint checks, alignment, overflow, readability',
-  };
   const longDescription = 'D'.repeat(903);
   const fixture = await workerFixture(t, async input => {
     calls.push(input.skills);
-    if (input.prompt === '搜索候选') {
-      const matches = await input.skillManager(layoutSearch);
-      assert.equal(matches.scope, 'library');
-      assert.deepEqual(matches.skills.map(skill => skill.id), [id]);
+    assert.deepEqual(input.projectSkills.catalog, input.prompt === '技能已关闭' ? [] : [
+      { id, name: id, source: 'personal', description: input.prompt === '相同名称重新安装' ? '新安装版本' : longDescription },
+    ]);
+    if (input.prompt === '检查布局') {
       assert.match((await input.skillManager({ action: 'read', id })).markdown, /验收流程/u);
     }
     if (input.prompt === '你知道我有几个技能吗？') {
@@ -2374,11 +2447,6 @@ test('a project remembers used skills only for that conversation, across restart
       assert.notEqual(firstPage.skills[0].id, secondPage.skills[0].id);
       assert.equal(secondPage.hasMore, false);
     }
-    if (input.prompt === '原会话续接') {
-      const matches = await input.skillManager(layoutSearch);
-      assert.equal(matches.scope, 'library');
-      assert.deepEqual(matches.skills.map(skill => skill.id), [id]);
-    }
     if (input.prompt === '使用技能') {
       await assert.rejects(input.projectSkills.mount(id, async () => { throw new Error('技能包加载失败'); }), /技能包加载失败/u);
       assert.deepEqual(await input.projectSkills.mount(id, async id => ({ id })), { id });
@@ -2393,14 +2461,15 @@ test('a project remembers used skills only for that conversation, across restart
   const skillDir = join(fixture.dataRoot, 'workers', 'claude', 'skills', id);
   await mkdir(skillDir);
   await writeFile(join(skillDir, 'SKILL.md'), `---\nname: layout-check\ndescription: ${longDescription}\n---\n验收流程\n`);
-  const run = (text, conversationId = 'session-main') => fixture.service.runProjectWorker({
-    id: randomUUID(), text, conversationId, cwd: fixture.workspace, resolveModel: () => selectedModel,
-  });
-  const inventoryResult = await run('你知道我有几个技能吗？');
-  assert.equal(inventoryResult.status, 'completed', JSON.stringify(inventoryResult));
-  const discoveryResult = await run('你有啥技能？');
-  assert.equal(discoveryResult.status, 'completed', JSON.stringify(discoveryResult));
-  await run('搜索候选');
+  const run = async (text, conversationId = 'session-main') => {
+    const result = await fixture.service.runProjectWorker({
+      id: randomUUID(), text, conversationId, cwd: fixture.workspace, resolveModel: () => selectedModel,
+    });
+    assert.equal(result.status, 'completed', text + JSON.stringify(result));
+  };
+  await run('你知道我有几个技能吗？');
+  await run('你有啥技能？');
+  await run('检查布局');
   await run('使用技能');
   await fixture.restart();
   await run('原会话续接');
@@ -2416,28 +2485,37 @@ test('a project remembers used skills only for that conversation, across restart
   assert.deepEqual(calls, [[], [], [], [], [id], [], [], [id], []]);
 });
 
-test('Worker ranks ten skills across the library and counts extra description matches', async t => {
+test('Worker sees the whole enabled catalog before mounting and rejects retired search on resume', async t => {
   const mountedId = 'a-mounted';
   const bestId = 'z-best';
   const otherIds = Array.from({ length: 10 }, (_, index) => `candidate-${index}`);
+  const expected = [mountedId, ...otherIds, bestId];
+  const fullDescription = 'website '.repeat(160) + 'unique final words';
   const fixture = await workerFixture(t, async input => {
+    const catalog = input.projectSkills.catalog;
+    assert.deepEqual(catalog.map(skill => skill.id).sort(), expected);
+    assert.deepEqual(catalog.find(skill => skill.id === bestId),
+      { id: bestId, name: bestId, source: 'personal', description: fullDescription });
     if (input.prompt === '加载技能') {
+      assert.deepEqual(input.skills, []);
       await input.projectSkills.mount(mountedId, async id => ({ id }));
     } else {
       assert.deepEqual(input.skills, [mountedId]);
-      const { skills } = await input.skillManager({
+      await assert.rejects(input.skillManager({
         action: 'search',
         query: 'website, landing page, 官网, 落地页, 前端, 产品展示, frontend, product showcase, marketing site, static site',
         nextStep: 'requirements, clarification, interview, 需求分析, 澄清, 访谈, 界定范围, discovery, scope, constraints',
-      });
-      assert.deepEqual(skills.map(skill => skill.id), [bestId, mountedId, ...otherIds.slice(0, 8)]);
+      }), /已停用/u);
+      await assert.rejects(input.skillManager({ action: 'unknown', id: bestId }), /无效/u);
+      const inventory = await input.skillManager({ action: 'list', query: 'unique final words' });
+      assert.deepEqual(inventory.skills.map(skill => skill.id), [bestId]);
     }
     await input.onEvent({ type: 'started', sessionId: sdkSession });
     return { text: '已核对', sessionId: sdkSession };
   });
   await Promise.all([mountedId, bestId, ...otherIds].map(async id => {
     const dir = join(fixture.dataRoot, 'workers', 'claude', 'skills', id);
-    const description = id === bestId ? 'website landing page requirements clarification interview' : 'website landing page requirements';
+    const description = id === bestId ? fullDescription : 'website landing page requirements';
     await mkdir(dir);
     await writeFile(join(dir, 'SKILL.md'), `---\nname: ${id}\ndescription: ${description}\n---\nCheck the fixture.\n`);
   }));
@@ -3699,6 +3777,57 @@ test('reports an explicitly rejected or removed worker effort without silently c
   assert.equal(attempts.length, 1);
 });
 
+test('compaction reasoning stays out of live and reopened chats while ordinary reasoning and replay survive', { timeout: 10_000 }, async t => {
+  const model = { ...selectedModel, protocol: 'openai-completions', routeId: 'compact-fixture' };
+  const scope = { workerId: projectWorkerId, conversationId: 'session-main' };
+  const read = () => fixture.service.readWorkerSession({ ...scope, cwd: fixture.workspace });
+  const reasoning = snapshot => snapshot.entries.filter(row => row.reasoning).map(row => row.reasoning);
+  const compactions = snapshot => snapshot.entries.filter(row => row.type === 'compaction');
+  const boundary = { type: 'auto-compact', id: randomUUID(), usedTokens: 1400 };
+  let during;
+  let after;
+  let gateway;
+  const fixture = await workerFixture(t, async input => {
+    await input.onEvent({ type: 'started', sessionId: sdkSession });
+    await input.onEvent({ type: 'chat-input', id: input.promptId });
+    if (input.manualCompact) {
+      assert.equal(gateway.reasoningReplay.get('tool-1'), 'tool replay');
+      await gateway.onReasoningEnd({ id: 'msg_manual', text: 'Manual summary' });
+      return { sessionId: sdkSession, text: '会话已压缩。' };
+    }
+    await input.onEvent({ type: 'execution', stage: 'compacting' });
+    await input.onEvent({ type: 'chat-reasoning', id: 'msg_native_summary', text: 'Native summary', partial: true });
+    gateway.onReasoning({ id: 'msg_summary', text: 'Partial summary' });
+    during = await read();
+    await gateway.onReasoningEnd({ id: 'msg_summary', text: 'Summary', replay: new Map([['tool-1', 'tool replay']]) });
+    await input.onEvent({ type: 'execution', stage: null });
+    await input.onEvent(boundary);
+    await input.onEvent(boundary);
+    after = await read();
+    await gateway.onReasoningEnd({ id: 'msg_reply', text: 'Current question' });
+    await input.onEvent({ type: 'chat-text', id: 'msg_reply', text: 'Answer' });
+    await input.onEvent({ type: 'chat-turn', inputIds: [input.promptId], status: 'completed', output: 'Answer' });
+    return { sessionId: sdkSession, text: 'Answer' };
+  }, {
+    workerOnly: true,
+    models: { select: async () => model, resolve: async () => ({ ...model, baseUrl: 'http://localhost:7' }) },
+    async startGateway(options) {
+      gateway = options;
+      return { apiKey: 'fixture', baseUrl: 'http://localhost:6', async close() {} };
+    },
+  });
+  const send = text => fixture.service.runProjectWorker({ ...scope, cwd: fixture.workspace, text, id: randomUUID(), resolveModel: () => model });
+  assert.equal((await send('Resume')).status, 'completed');
+  assert.deepEqual(reasoning(during), []);
+  assert.deepEqual(compactions(during).map(row => Boolean(row.finishedAt)), [false]);
+  assert.deepEqual(compactions(after).map(row => Boolean(row.finishedAt)), [true]);
+  assert.equal(compactions(after)[0].at, compactions(during)[0].at);
+  assert.deepEqual(reasoning(await read()), ['Current question']);
+  await fixture.restart();
+  assert.equal((await send('/compact')).status, 'completed');
+  assert.deepEqual(reasoning(await read()), ['Current question']);
+});
+
 test('worker effort and gateway reasoning stay with the matching route and SDK session', { timeout: 10_000 }, async t => {
   const ark = { provider: 'ark', model: 'deepseek-v4-1-flash-economy-261017', protocol: 'openai-completions', routeId: 'ark-fixture' };
   const route = { ...ark, baseUrl: 'https://ark.cn-beijing.volces.com/api/v3' };
@@ -4499,6 +4628,46 @@ test('Worker context keeps the latest sample for the active SDK session and surv
   await responseJson(await request(`${detail}/messages`, 'POST', { id: randomUUID(), text: 'Third turn' }));
   assert.equal((await workerStatus(request, detail, 'completed')).contextUsage, undefined);
   assert.notEqual(sdkIds[4], sdkIds[3]);
+});
+
+test('auto compaction updates context before the reply and never overrides a later model sample', { timeout: 10_000 }, async t => {
+  const scope = { workerId: projectWorkerId, conversationId: 'session-main' };
+  const initial = { usedTokens: 311_888, contextWindow: 1_000_000,
+    breakdown: { systemTokens: 1000, toolsTokens: 2000, messageTokens: 308_888 } };
+  const measured = { usedTokens: 2130, contextWindow: 272_000 };
+  const boundary = { type: 'auto-compact', id: randomUUID(), usedTokens: 1687 };
+  const read = async () => (await fixture.service.readWorkerSession({ ...scope, cwd: fixture.workspace })).contextUsage;
+  const seen = [];
+  let capacity = initial.contextWindow;
+  const fixture = await workerFixture(t, async input => {
+    await input.onEvent({ type: 'started', sessionId: sdkSession });
+    await input.onEvent({ type: 'chat-input', id: input.promptId });
+    if (input.sessionId) {
+      await input.onEvent({ type: 'execution', stage: 'compacting' });
+      seen.push(await read());
+      await input.onEvent({ type: 'execution', stage: null });
+      await input.onEvent(boundary);
+      seen.push(await read());
+    }
+    await input.onEvent({ type: 'usage', complete: true, contextUsage: input.sessionId ? measured : initial });
+    if (input.sessionId) {
+      await input.onEvent(boundary);
+      seen.push(await read());
+    }
+    await input.onEvent({ type: 'chat-turn', inputIds: [input.promptId], status: 'completed', output: 'Reply' });
+    return { sessionId: sdkSession, text: 'Reply' };
+  }, {
+    workerOnly: true,
+    models: { select: async () => selectedModel, contextWindow: async () => capacity,
+      resolve: async () => ({ ...selectedModel, contextWindow: capacity }) },
+  });
+  const send = text => fixture.service.runProjectWorker({ ...scope, cwd: fixture.workspace, text, id: randomUUID(), resolveModel: () => selectedModel });
+  assert.equal((await send('First')).status, 'completed');
+  capacity = measured.contextWindow;
+  assert.equal((await send('Resume')).status, 'completed');
+  assert.deepEqual(seen, [{ ...initial, contextWindow: capacity }, { usedTokens: boundary.usedTokens, contextWindow: capacity }, measured]);
+  await fixture.restart();
+  assert.deepEqual(await read(), measured);
 });
 
 test('Worker recovers context from an older completed compact boundary', { timeout: 10_000 }, async t => {

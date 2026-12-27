@@ -19,6 +19,12 @@ export interface GatewayRequestSample {
   outputDurationMs?: number;
   outputTokensPerSecond?: number;
   context?: ReturnType<typeof measureRequestContext>;
+  reasoningEffort?: { requested: string; reported: string };
+  protocol?: 'openai-responses';
+  model?: string;
+  httpStatus?: number;
+  stopReason?: string;
+  toolCalls?: number;
   usage: UsageTotal;
 }
 
@@ -41,6 +47,7 @@ export interface GatewayActivity {
   retry(): void;
   headers(status: number): void;
   stopReason(reason: unknown): void;
+  effort(requested: string, reported: string): void;
   failure(error: unknown, disconnected: boolean): void;
   assistant(id: unknown): void;
   toolCall(block: unknown): void;
@@ -63,7 +70,7 @@ function toolResultIds(body: unknown): string[] {
 
 export function beginGatewayActivity({
   onModelActivity, onRequest, onReceipt, body, upstreamBody = body,
-}: GatewayActivityOptions): GatewayActivity | undefined {
+}: GatewayActivityOptions, responses?: { model: string; subagent: boolean }): GatewayActivity | undefined {
   if (!onModelActivity && !onRequest && !onReceipt) return undefined;
   const requestId = randomUUID();
   const start = performance.now();
@@ -71,9 +78,13 @@ export function beginGatewayActivity({
   let attemptAt = startedAt;
   let headersAt: number | undefined;
   let diagnostic: string | undefined;
+  let httpStatus: number | undefined;
+  let stopReason: string | undefined;
+  let toolCalls = 0;
   let firstOutput: number | undefined;
   let lastOutput: number | undefined;
   let assistantId: string | undefined;
+  let reasoningEffort: GatewayRequestSample['reasoningEffort'];
   let reported = false;
   let nextOutputAt = 0;
   let previousOutputKind: GatewayActivityOutputKind | undefined;
@@ -89,10 +100,15 @@ export function beginGatewayActivity({
     },
     headers(status) {
       headersAt = performance.now();
+      httpStatus = status;
       if (status === 408 || status === 504) diagnostic = 'headers-timeout';
+    },
+    effort(requested, reported) {
+      if (requested !== reported) reasoningEffort = { requested, reported };
     },
     stopReason(reason) {
       if (reason === 'max_tokens') diagnostic = 'output-limit';
+      if (typeof reason === 'string' && ['end_turn', 'tool_use', 'max_tokens', 'refusal'].includes(reason)) stopReason = reason;
     },
     failure(error, disconnected) {
       const record = propertyRecord(error);
@@ -111,7 +127,8 @@ export function beginGatewayActivity({
     toolCall(value) {
       const block = propertyRecord(value);
       const toolUseId = block?.type === 'tool_use' ? workerMessageId(block.id) : undefined;
-      if (toolUseId) emit({ type: 'tool-call', requestId, at: timestamp(performance.now()), toolUseId,
+      if (toolUseId) toolCalls++;
+      if (toolUseId && !responses?.subagent) emit({ type: 'tool-call', requestId, at: timestamp(performance.now()), toolUseId,
         ...(assistantId && { assistantId }) });
     },
     output(now, outputKind) {
@@ -135,8 +152,11 @@ export function beginGatewayActivity({
         complete: complete && usage.inputTokens !== undefined && usage.outputTokens !== undefined,
       };
       safelyNotify(onRequest, {
-        ...(complete && { context: measureRequestContext(upstreamBody, usage.inputTokens) }),
+        ...(complete && !responses?.subagent && { context: measureRequestContext(upstreamBody, usage.inputTokens) }),
+        ...(responses && { protocol: 'openai-responses' as const, model: responses.model, toolCalls,
+          ...(httpStatus && { httpStatus }), ...(stopReason && { stopReason }) }),
         requestId, startedAt: timestamp(start), finishedAt: timestamp(performance.now()),
+        ...(reasoningEffort && { reasoningEffort }),
         ...(assistantId && { assistantId }),
         ...(firstOutput !== undefined && lastOutput !== undefined && {
           firstOutputAt: timestamp(firstOutput), lastOutputAt: timestamp(lastOutput),

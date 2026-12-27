@@ -9,8 +9,8 @@ import {
 import { apiError, forwardUpstreamError, json, upstreamError } from './gateway-errors.js';
 import { fetchModel, removeExcludedTools, requestBody, type GatewayForwardOptions } from './gateway-http.js';
 import { hasText, objectRecord, safelyNotify } from './gateway-values.js';
+import { createStreamRefresh } from './stream-refresh.js';
 
-const reasoningUpdateInterval = 100;
 const maxReplayReasoning = 2 * 1024 * 1024;
 
 export interface ChatForwardOptions extends GatewayForwardOptions {
@@ -24,38 +24,39 @@ export interface ChatForwardOptions extends GatewayForwardOptions {
   ) => unknown;
 }
 
-function observeChatReasoning(
+export function observeChatReasoning(
   previousTools: ReadonlySet<string> | undefined,
   onReasoning: ChatForwardOptions['onReasoning'],
   finishReasoning: ChatForwardOptions['finishReasoning'],
   signal: AbortSignal,
-): ChatReasoningSink {
+): ChatReasoningSink & { cancel(): void } {
   let text = '';
   let reportedText = '';
-  let nextUpdate = 0;
+  let messageId: string | undefined;
   const displayText = () => text.replace(/[\uD800-\uDBFF]$/u, '');
-  function notify(id: string | undefined, display: string): void {
-    if (display === reportedText) return;
+  const refresh = createStreamRefresh(() => {
+    const display = displayText();
+    if (signal.aborted || display === reportedText) return false;
     reportedText = display;
-    safelyNotify(onReasoning, { id, text: display });
-  }
+    safelyNotify(onReasoning, { id: messageId, text: display });
+    return true;
+  });
   return {
     fragment(id, fragment) {
+      messageId = id;
       text += fragment;
-      const now = performance.now();
-      if (now >= nextUpdate) {
-        nextUpdate = now + reasoningUpdateInterval;
-        notify(id, displayText());
-      }
+      if (onReasoning) refresh.update();
     },
+    flush: refresh.flush,
+    cancel: refresh.cancel,
     async complete(id, toolIds) {
-      const display = displayText();
-      notify(id, display);
+      signal.throwIfAborted();
+      refresh.flush();
       if (previousTools && toolIds.length) {
         validateReplayToolIds(toolIds, previousTools);
         if (text.length > maxReplayReasoning) throw new Error('Model reasoning is too large to replay.');
       }
-      await finishReasoning?.(id, display, toolIds, previousTools && toolIds.length ? text : undefined, signal);
+      await finishReasoning?.(id, displayText(), toolIds, previousTools && toolIds.length ? text : undefined, signal);
     },
   };
 }
@@ -67,7 +68,7 @@ function mergeSystemMessages(messages: ChatCompletionMessage[]): ChatCompletionM
 
 export async function forwardChat(request: IncomingMessage, response: ServerResponse, {
   upstream, model, apiKey, maxTokens, acceptsImages, scope, onUsage, onModelActivity, onRequest, onReceipt,
-  reasoning, reasoningReplay, onReasoning, finishReasoning, onReasoningRejection, excludedTools, chatFormat,
+  reasoning, reasoningReplay, onReasoning, finishReasoning, onReasoningRejection, excludedTools, canUseSkill, chatFormat,
 }: ChatForwardOptions): Promise<void> {
   const disconnect = new AbortController();
   const signal = AbortSignal.any([scope, disconnect.signal]);
@@ -77,9 +78,10 @@ export async function forwardChat(request: IncomingMessage, response: ServerResp
   let completed = false;
   let usage: WorkerChatUsage = {};
   let activity: GatewayActivity | undefined;
+  let thinking: ReturnType<typeof observeChatReasoning> | undefined;
 
   try {
-    const input = await requestBody(request);
+    const input = await requestBody(request, canUseSkill);
     removeExcludedTools(input, excludedTools);
     const body = toChatRequest(input, model, upstream, maxTokens, acceptsImages, { reasoning, reasoningReplay });
     signal.throwIfAborted();
@@ -87,7 +89,7 @@ export async function forwardChat(request: IncomingMessage, response: ServerResp
       ? new Set(body.messages.flatMap(message =>
         message.role === 'assistant' ? message.tool_calls?.map(call => call.id) ?? [] : []))
       : undefined;
-    const thinking = previousTools || onReasoning || finishReasoning
+    thinking = previousTools || onReasoning || finishReasoning
       ? observeChatReasoning(previousTools, onReasoning, finishReasoning, signal)
       : undefined;
     attempted = true;
@@ -187,6 +189,7 @@ export async function forwardChat(request: IncomingMessage, response: ServerResp
       upstreamError(response);
     }
   } finally {
+    thinking?.cancel();
     response.removeListener('close', onClose);
     activity?.report(usage, false);
     activity?.end(response.statusCode);

@@ -138,3 +138,51 @@ test('cancelled compaction never recovers a stale context sample from metadata',
   assert.equal(await sampleClaudeContext(query, 200_000, signal, { usedTokens: 500 }), undefined);
   assert.equal(await sampleCompactedContext(query, 200_000, signal, { post_tokens: 123 }), null);
 });
+
+test('Responses context distributes real provider inputs across instructions, functions and dialogue', () => {
+  const request = {
+    instructions: '固定系统说明',
+    tools: [{ type: 'function', name: 'read', description: '读取文件', parameters: { type: 'object' }, strict: false }],
+    input: [
+      { role: 'user', content: [{ type: 'input_text', text: '阅读' }] },
+      { type: 'function_call', name: 'read', call_id: 'a', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'a', output: '文件正文' },
+      { role: 'system', content: '提醒' },
+      { role: 'assistant', content: '读完了' },
+    ],
+  };
+  const measure = (options = {}) => measureRequestContext({ ...request, ...options }, 1_200).breakdown;
+  const { messageTokens, toolsTokens, systemTokens } = measure();
+  assert.ok(messageTokens > 0 && toolsTokens > 0 && systemTokens > 0);
+  assert.equal(messageTokens + toolsTokens + systemTokens, 1_200);
+  assert.ok(measure({ instructions: '规则'.repeat(1_000) }).systemTokens > systemTokens);
+  assert.ok(measure({ input: [...request.input, { role: 'developer', content: '规则'.repeat(1_000) }] }).systemTokens > systemTokens);
+  assert.ok(measure({ input: [...request.input, { type: 'function_call_output', call_id: 'b', output: '正文'.repeat(1_000) }] }).messageTokens > messageTokens);
+  assert.equal(measure({ tools: [] }).toolsTokens, 0);
+  assert.deepEqual(measureRequestContext({ input: '你好' }, 1), { usedTokens: 1,
+    breakdown: { systemTokens: 0, toolsTokens: 0, messageTokens: 1 } });
+  for (const invalid of [{ input: [null] }, { input: [{}] }, { input: [{ type: 'remote_extension' }] },
+    { input: [], instructions: '仅系统说明' }, { input: [123] }]) {
+    assert.deepEqual(measureRequestContext(invalid, 1_200), { usedTokens: 1_200 });
+  }
+});
+
+test('Responses image bytes and opaque reasoning do not bias user or tool-result context weights', () => {
+  const measure = (image, screenshot, opaque) => measureRequestContext({
+    instructions: '系统说明',
+    input: [
+      { role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,' + image }] },
+      { type: 'reasoning', id: 'rs', encrypted_content: opaque, summary: [] },
+      { type: 'function_call', call_id: 'a', name: 'capture', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'a', output: [
+        { type: 'input_text', text: '截图' }, { type: 'input_image', image_url: 'data:image/png;base64,' + screenshot },
+      ] },
+    ],
+  }, 20_000);
+  const reference = measure('abc', 'abc', undefined);
+  const large = 'abc'.repeat(40_000);
+  assert.ok(reference.breakdown.systemTokens > 0);
+  assert.deepEqual(measure(large, 'abc', undefined), reference);
+  assert.deepEqual(measure('abc', large, undefined), reference);
+  assert.deepEqual(measure('abc', 'abc', large), reference);
+});

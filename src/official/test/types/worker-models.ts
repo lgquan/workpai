@@ -8,6 +8,8 @@ declare const binding: WorkerModelBinding;
 
 models.list();
 models.listDesktop(selection);
+models.select({ ...selection, reasoningEffort: 'high' });
+resolveWorkerReasoning({ protocol: 'openai-responses', reasoningEfforts: { off: 'none', high: 'high' } }, 'high');
 models.select(selection).then(model => {
   const protocol: 'anthropic-messages' | 'openai-completions' | 'openai-responses' = model.protocol;
   void protocol;
@@ -22,6 +24,8 @@ resolveWorkerReasoning({ protocol: 'openai-completions', model: 'example', baseU
 
 // @ts-expect-error A model selection needs both a provider and model ID.
 models.select({ provider: 'chat' });
+// @ts-expect-error Saved model choices only accept string effort identifiers.
+models.select({ ...selection, reasoningEffort: true });
 // @ts-expect-error A binding cannot claim an unsupported protocol.
 const malformedBinding: WorkerModelBinding = { ...binding, protocol: 'unknown' };
 // @ts-expect-error Reasoning levels are selected by string IDs, not booleans.
